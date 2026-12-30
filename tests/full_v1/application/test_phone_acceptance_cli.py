@@ -161,6 +161,14 @@ def test_phone_acceptance_subcommand_help_and_unknown_action():
     assert unknown.returncode == 2
 
 
+@pytest.mark.parametrize("abbreviation", ["--d", "--drop"])
+def test_phone_stop_requires_the_full_drop_flag(tmp_path, abbreviation):
+    result = _run_cli("stop", abbreviation, "--state-file", str(tmp_path / "absent"),
+                      env={"FV1_DEV_ADMIN_PASSWORD": "fixture"})
+    assert result.returncode == 2 and abbreviation in result.stderr
+    assert not result.stdout
+
+
 def test_offline_loopback_only_audit_hook_blocks_external_and_allows_loopback():
     probe = """
 import socket, sys
@@ -305,6 +313,9 @@ def test_phone_acceptance_stop_drop_db_requires_admin_password_and_preserves_sta
     ({"PGSERVICE": "shared"}, {}, "PG"),
     ({"OTHER_DATABASE_URL": "shared"}, {}, "DATABASE_URL"),
     ({}, {"host": "192.0.2.1"}, "127.0.0.1"),
+    ({}, {"port": 0}, "port"),
+    ({}, {"pid": None}, "程序識別"),
+    ({}, {"pid_start_ticks": None}, "程序識別"),
     ({}, {"db_name": "postgres"}, "FV1_DEV_DB"),
     ({}, {"pg_port": "5432 host=example.invalid"}, "FV1_DEV_PORT"),
 ])
@@ -314,6 +325,8 @@ def test_phone_stop_refuses_unsafe_drop_before_shutdown(tmp_path, monkeypatch, e
     state = _phone_state(tmp_path, **overrides)
     original = state.read_bytes()
     io = Mock()
+    io.identity.return_value = None
+    io.port.return_value = False
     monkeypatch.setattr(rf, "_loopback_request", io.shutdown)
     monkeypatch.setattr(rf, "_read_process_identity", io.identity)
     monkeypatch.setattr(rf.os, "kill", io.kill)
@@ -325,15 +338,71 @@ def test_phone_stop_refuses_unsafe_drop_before_shutdown(tmp_path, monkeypatch, e
     assert state.read_bytes() == original
 
 
+@pytest.mark.parametrize("probe_error", [TimeoutError(), PermissionError()])
+def test_phone_stop_cannot_assume_port_is_free_when_probe_fails(tmp_path, monkeypatch, probe_error):
+    from scripts import run_full_v1 as rf
+
+    state = _phone_state(tmp_path)
+    sock, drop = Mock(), Mock()
+    sock.connect.side_effect = probe_error
+    monkeypatch.setattr(rf.socket, "socket", Mock(return_value=sock))
+    monkeypatch.setattr(rf, "_loopback_request", Mock(side_effect=ConnectionRefusedError()))
+    monkeypatch.setattr(rf, "_read_process_identity", Mock(return_value=None))
+    monkeypatch.setattr(rf.os, "kill", Mock(side_effect=AssertionError("不可對未識別的程序送訊號")))
+    monkeypatch.setattr(rf, "_drop_disposable_db", drop)
+    with pytest.raises(rf.StartupError, match="無法查核埠"):
+        rf._stop_phone_acceptance(state, drop_db=True, env={"FV1_DEV_ADMIN_PASSWORD": "fixture"})
+    sock.close.assert_called_once_with()
+    drop.assert_not_called()
+    assert state.exists()
+
+
+def test_phone_stop_unreadable_identity_is_not_exit_evidence(tmp_path, monkeypatch):
+    from scripts import run_full_v1 as rf
+
+    state = _phone_state(tmp_path)
+    io = Mock()
+    monkeypatch.setattr(rf, "_loopback_request", Mock(side_effect=ConnectionRefusedError()))
+    monkeypatch.setattr(Path, "read_bytes", Mock(side_effect=PermissionError()))
+    monkeypatch.setattr(rf.os, "kill", io.kill)
+    monkeypatch.setattr(rf, "_port_open", Mock(return_value=False))
+    monkeypatch.setattr(rf, "_drop_disposable_db", io.drop)
+    with pytest.raises(rf.StartupError, match="無法查核程序"):
+        rf._stop_phone_acceptance(state, drop_db=True, env={"FV1_DEV_ADMIN_PASSWORD": "fixture"})
+    assert io.mock_calls == []
+    assert state.exists()
+
+
+def test_phone_stop_retains_state_when_disposable_database_check_fails(tmp_path, monkeypatch):
+    from scripts import run_full_v1 as rf
+
+    state = _phone_state(tmp_path)
+    original = state.read_bytes()
+    sock = Mock()
+    sock.connect.side_effect = ConnectionRefusedError()
+    monkeypatch.setattr(rf.socket, "socket", Mock(return_value=sock))
+    monkeypatch.setattr(rf, "_loopback_request", Mock(side_effect=ConnectionRefusedError()))
+    monkeypatch.setattr(rf, "_read_process_identity", Mock(return_value=None))
+    monkeypatch.setattr(rf.os, "kill", Mock(side_effect=AssertionError("不可對未識別的程序送訊號")))
+    # 僅模擬連線及查詢結果，實際執行 _drop_disposable_db 的可拋棄標記檢查。
+    pg = MagicMock()
+    execute = pg.connect.return_value.__enter__.return_value.execute
+    execute.return_value.fetchone.return_value = ("unmarked",)
+    monkeypatch.setitem(sys.modules, "psycopg", pg)
+    with pytest.raises(rf.StartupError, match="未標記為可拋棄"):
+        rf._stop_phone_acceptance(state, drop_db=True, env={"FV1_DEV_ADMIN_PASSWORD": "fixture"})
+    execute.assert_called_once_with(ANY, (BASE_ENV["FV1_DEV_DB"],))
+    assert "shobj_description" in execute.call_args.args[0]
+    assert state.read_bytes() == original
+
+
 @pytest.mark.parametrize("port_busy", [False, True])
 @pytest.mark.parametrize("exited", [False, True])
 def test_phone_stop_verifies_exit_and_port_after_truncated_response(tmp_path, monkeypatch, port_busy, exited):
     from scripts import run_full_v1 as rf
 
     env = {"FV1_DEV_ADMIN_PASSWORD": "fixture"}
-    state = tmp_path / "phone.json"
-    rf._write_state_file(state, dict(pid=42, host="127.0.0.1", port=18999, control_token="fixture",
-                                     db_name=BASE_ENV["FV1_DEV_DB"], pg_port=5432, created_db=True))
+    state = _phone_state(tmp_path, pid=42, control_token="fixture", pg_port=5432)
     shutdown = Mock(side_effect=IncompleteRead(b'{"st', 18))
     identity = Mock(return_value=True)
     wait = Mock(return_value=exited)

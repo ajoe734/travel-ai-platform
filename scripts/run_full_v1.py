@@ -108,6 +108,11 @@ def offline_loopback_only(event, args):
             raise StartupError("已封鎖外連")
 
 
+def _require_phone_endpoint(host, port):
+    require(host == "127.0.0.1", "只允許綁定 127.0.0.1")
+    require(type(port) is int and 1 <= port <= 65535, "port 無效")
+
+
 def phone_acceptance_configuration(
     env,
     *,
@@ -118,8 +123,7 @@ def phone_acceptance_configuration(
     create_db=False,
     state_file=None,
 ):
-    require(host == "127.0.0.1", "只允許綁定 127.0.0.1")
-    require(type(port) is int and 1 <= port <= 65535, "port 無效")
+    _require_phone_endpoint(host, port)
     require(type(lease_hours) is int and 1 <= lease_hours <= 24, "lease_hours 必須介於 1 與 24")
     require(store in ("north", "south"), "FV1_DEV_STORE 無效")
     if create_db:
@@ -300,10 +304,16 @@ def _port_open(port: int) -> bool:
     try:
         sock.connect(("127.0.0.1", port))
         return True
-    except OSError:
+    except ConnectionRefusedError:
         return False
+    except OSError as exc:
+        raise StartupError(f"無法查核埠 {port} 是否釋放") from exc
     finally:
         sock.close()
+
+
+def _require_port_released(port: int) -> None:
+    require(not _port_open(port), f"埠 {port} 尚未釋放")
 
 
 def _read_process_identity(pid: int) -> dict | None:
@@ -315,8 +325,10 @@ def _read_process_identity(pid: int) -> dict | None:
         stat_text = (proc_dir / "stat").read_text(encoding="utf-8", errors="replace")
         fields = stat_text.rsplit(")", 1)[1].split()
         start_ticks = fields[19]
-    except (OSError, IndexError, ValueError):
+    except (FileNotFoundError, ProcessLookupError):
         return None
+    except (OSError, IndexError, ValueError) as exc:
+        raise StartupError(f"無法查核程序 {pid} 的身分") from exc
     cmdline = [part.decode("utf-8", errors="replace") for part in raw_cmdline.split(b"\x00") if part]
     if not cmdline or not start_ticks:
         return None
@@ -387,8 +399,10 @@ def _cleanup_failed_start(cfg: dict, proc, created_resources: dict) -> str | Non
     if proc is not None:
         if not _terminate_child_process(proc):
             return f"程序 {proc.pid} 尚未退出，保留隔離狀態與 {db_name} 供查核"
-        if _port_open(cfg["port"]):
-            return f"埠 {cfg['port']} 尚未釋放，保留隔離狀態與 {db_name} 供查核"
+        try:
+            _require_port_released(cfg["port"])
+        except StartupError as exc:
+            return f"{exc}，保留隔離狀態與 {db_name} 供查核"
 
     # 啟動失敗只回復本次建立的資源，與已啟動後的 stop --drop-db 分開。
     if created_resources.get("created_db"):
@@ -550,9 +564,9 @@ def _phone_acceptance_parser() -> argparse.ArgumentParser:
     pbx_cmd.add_argument("--thread", required=True)
     pbx_cmd.add_argument("--state", required=True)
 
-    stop_cmd = sub.add_parser("stop", help="完整關閉隔離測試環境並可視需要刪除拋棄式資料庫")
+    stop_cmd = sub.add_parser("stop", allow_abbrev=False, help="關閉隔離測試環境，預設保留資料庫")
     add_common(stop_cmd)
-    stop_cmd.add_argument("--drop-db", action="store_true")
+    stop_cmd.add_argument("--drop-db", action="store_true", help="確認程序退出與埠釋放後刪除拋棄式資料庫")
     return parser
 
 
@@ -561,12 +575,15 @@ def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, st
         _require_offline_settings(env)
         require(bool(env.get("FV1_DEV_ADMIN_PASSWORD")), "使用 --drop-db 需要 FV1_DEV_ADMIN_PASSWORD")
     state = _read_state_file(state_file)
+    pid = state.get("pid")
     if drop_db:
-        require(state.get("host") == "127.0.0.1", "只允許清除 127.0.0.1 隔離工作台的資料庫")
+        _require_phone_endpoint(state.get("host"), state.get("port"))
+        start_ticks = state.get("pid_start_ticks")
+        require(type(pid) is int and pid > 0 and isinstance(start_ticks, str) and start_ticks,
+                "缺少有效的程序識別，保留狀態與資料庫")
         common = _dev_database_options(state.get("db_name"), str(state.get("pg_port")))
         admin = dict(common, dbname="postgres", user="postgres", password=env["FV1_DEV_ADMIN_PASSWORD"])
 
-    pid = state.get("pid")
     exit_timeout = 10.0
     try:
         _loopback_request(
@@ -597,7 +614,7 @@ def _stop_phone_acceptance(state_file: Path, *, drop_db: bool, env: dict[str, st
         else:
             require(_wait_for_exit(pid, timeout=exit_timeout, is_same_process=is_same),
                     "隔離工作台程序尚未退出，保留狀態與資料庫")
-    require(not _port_open(state["port"]), f"埠 {state['port']} 尚未釋放")
+    _require_port_released(state["port"])
 
     if drop_db:
         _drop_disposable_db(admin, state["db_name"])
