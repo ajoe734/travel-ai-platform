@@ -53,7 +53,10 @@ class FakeModel:
         """同一題的各步驟給相同結論。單獨核對片段時一律認為相符，所問的事物就寫在片段中。"""
         sent = json.loads(body["input"])
         self.exchanges.request(SimpleNamespace(method="POST", url="local", content=json.dumps(body).encode()))
-        if "passage" in sent:
+        if body["text"]["format"]["name"] == "evidence_support_1_0":
+            status, text = "completed", json.dumps(dict(target=sent["passage"], mention=sent["passage"],
+                                                       relation="SAME", coverage="STATED"))
+        elif "passage" in sent:
             status, text = "completed", json.dumps({"asked": sent["passage"], "about": "", "same": "YES"})
         else:
             answer = self.answers[sent["question"], tuple(item["text"] for item in sent["passages"])]
@@ -391,7 +394,7 @@ def test_budget_leaves_the_rest_not_executed(cases, monkeypatch):
     saved = []
     rows = measurement.judge_all(slow, cases, model.exchanges, 6.0, lambda items: saved.append(len(items)))
     assert [row["outcome"] for row in rows[:3]] == ["valid", "valid", "not_executed"]
-    assert [len(row["exchanges"]) for row in rows[:3]] == [3, 3, 0] and len(model.options) == 6
+    assert [len(row["exchanges"]) for row in rows[:3]] == [4, 4, 0] and len(model.options) == 8
     assert saved == list(range(1, len(cases) + 1))
     report = measurement.build_report(cases, rows)
     assert failed(report) == ["every_case_executed"]
@@ -433,8 +436,15 @@ def _change_status(row):
 
 def _change_response(row):
     """單獨核對片段的回應改為不符，得到的結果就不會是 FOUND。"""
-    content, = row["exchanges"][-1]["response"]["output"][0]["content"]
+    content, = row["exchanges"][-2]["response"]["output"][0]["content"]
     content["text"] = content["text"].replace("YES", "NO")
+
+
+def _change_coverage(row):
+    content, = row["exchanges"][-1]["response"]["output"][0]["content"]
+    reply = json.loads(content["text"])
+    assert reply["coverage"] == "STATED"
+    content["text"] = json.dumps(dict(reply, coverage="UNSPECIFIED"))
 
 
 def _change_last_request(row):
@@ -465,7 +475,7 @@ def _change_request(row):
 
 
 @pytest.mark.parametrize("change", [
-    _change_status, _change_supports, _hide_valid_answer, _change_response, _change_request, _change_instructions,
+    _change_status, _change_supports, _hide_valid_answer, _change_response, _change_coverage, _change_request, _change_instructions,
     _change_model, _change_last_request, lambda row: row["exchanges"].clear(), lambda row: row["exchanges"].pop(),
     lambda row: row["exchanges"].append(row["exchanges"][0]), lambda row: row["exchanges"].reverse(),
     lambda row: row["exchanges"][0].update(http_status=500)])
@@ -490,7 +500,7 @@ def test_each_step_is_sent_once_by_the_official_judge(cases):
     for case, row in zip(cases, rows, strict=True):
         requests = [item["request"] for item in row["exchanges"]]
         assert len({json.dumps(item) for item in requests}) == len(requests) == dict(
-            CONFLICT=1, NO_ANSWER=2, FOUND=2 + len(row["supports"]))[case["expected"]]
+            CONFLICT=1, NO_ANSWER=2, FOUND=2 + 2 * len(row["supports"]))[case["expected"]]
         assert all(item["text"]["format"]["strict"] is True and item["store"] is False for item in requests)
     assert len(model.options) == sum(len(row["exchanges"]) for row in rows)
 
