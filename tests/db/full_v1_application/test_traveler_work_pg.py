@@ -379,19 +379,35 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     from hashlib import sha256
     from connectors.messaging.text import VerifiedTextAttachment
     from tests.db.full_v1_application.test_thread_content_pg import _authorize_event, _revoke_consent
+    from services.application import traveler as traveler_mod
     from services.application.traveler import (
         CONTACT_MESSAGE, CONTACT_READ, CONTACT_VERIFY, ManagedTravelerAttachment,
         TRAVELER_CONTENT_PURPOSE, establish_verified_link,
     )
 
+    assert not hasattr(traveler_mod, "ATTACHMENT_MEDIA_KINDS")
+
     actor, north, south = scenario
     tenant, case = north["store"], north["case"]
     scope = dict(tenant_id=tenant, actor_id=actor)
     read = "traveler:work:read"
-    msg_1, msg_2, msg_3, msg_4 = (uid() for _ in range(4))
+    msg_1, msg_2, msg_3, msg_4, msg_5, msg_6 = (uid() for _ in range(6))
     challenge_id = uid()
     att_booking = uid()
+    att_inquiry = uid()
+    att_complaint = uid()
     att_other_user = uid()
+    att_other_tenant = uid()
+    att_wrong_scope = uid()
+    att_other_case = uid()
+    att_other_work = uid()
+    att_historical = uid()
+    att_identity_proof = uid()
+    att_payment_proof = uid()
+    att_bad_purpose_list = uid()
+    att_bad_purpose_dict = uid()
+    att_bad_visibility_list = uid()
+    att_bad_visibility_mismatch = uid()
     att_missing = uid()
 
     with full_v1.store_transaction(conn, **scope):
@@ -405,13 +421,16 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     def connect():
         return db.connect(app_database_url)
 
-    def make_att(att_id, *, subject_id, purpose, visibility, media_kind="DOCUMENT", label="附件"):
+    def make_att(
+        att_id, *, subject_id, purpose, visibility, media_kind="DOCUMENT", label="附件",
+        tenant_id=tenant, case_id=case, work_id=work, scope_id=None, usage="ACTIVE",
+    ):
         return ManagedTravelerAttachment(
-            tenant_id=tenant, case_id=case, work_id=work, subject_id=subject_id, label=label,
+            tenant_id=tenant_id, case_id=case_id, work_id=work_id, subject_id=subject_id, label=label,
             attachment=VerifiedTextAttachment(
                 attachment_id=att_id,
                 source_id=uid(),
-                scope_id=tenant,
+                scope_id=tenant_id if scope_id is None else scope_id,
                 evidence_ref_id=uid(),
                 external_ref=f"upload:{att_id[:8]}",
                 source_revision="v1",
@@ -422,23 +441,70 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
                 payload_hash=sha256(att_id.encode("utf-8")).hexdigest(),
                 media_kind=media_kind,
                 content_ref_id=uid(),
-                usage="ACTIVE",
+                usage=usage,
             ),
         )
+
+    bad_purpose_list_item = make_att(
+        att_bad_purpose_list, subject_id=customer["actor_id"], purpose="BOOKING_DOCUMENT",
+        visibility="internal", label="異常用途陣列",
+    )
+    object.__setattr__(bad_purpose_list_item.attachment, "purpose", [])
+    bad_purpose_dict_item = make_att(
+        att_bad_purpose_dict, subject_id=customer["actor_id"], purpose="BOOKING_DOCUMENT",
+        visibility="internal", label="異常用途物件",
+    )
+    object.__setattr__(bad_purpose_dict_item.attachment, "purpose", {})
+    bad_visibility_list_item = make_att(
+        att_bad_visibility_list, subject_id=customer["actor_id"], purpose="BOOKING_DOCUMENT",
+        visibility="internal", label="異常可見性陣列",
+    )
+    object.__setattr__(bad_visibility_list_item.attachment, "visibility", [])
+    bad_visibility_mismatch_item = make_att(
+        att_bad_visibility_mismatch, subject_id=customer["actor_id"], purpose="INQUIRY_ATTACHMENT",
+        visibility="traveler_visible", label="可見性不符",
+    )
+    object.__setattr__(bad_visibility_mismatch_item.attachment, "purpose", "BOOKING_DOCUMENT")
 
     attachment_items = [
         make_att(att_booking, subject_id=customer["actor_id"], purpose="BOOKING_DOCUMENT",
                  visibility="internal", label="護照影本"),
+        make_att(att_inquiry, subject_id=customer["actor_id"], purpose="INQUIRY_ATTACHMENT",
+                 visibility="traveler_visible", label="行程補充"),
+        make_att(att_complaint, subject_id=customer["actor_id"], purpose="COMPLAINT_EVIDENCE",
+                 visibility="restricted", label="扣款截圖"),
         make_att(att_other_user, subject_id=uid(), purpose="INQUIRY_ATTACHMENT",
                  visibility="traveler_visible", label="他人文件"),
+        make_att(att_other_tenant, subject_id=customer["actor_id"], tenant_id=south["store"],
+                 purpose="BOOKING_DOCUMENT", visibility="internal", label="他店文件"),
+        make_att(att_wrong_scope, subject_id=customer["actor_id"], scope_id=south["store"],
+                 purpose="BOOKING_DOCUMENT", visibility="internal", label="跨店範圍"),
+        make_att(att_other_case, subject_id=customer["actor_id"], case_id=uid(),
+                 purpose="BOOKING_DOCUMENT", visibility="internal", label="他案文件"),
+        make_att(att_other_work, subject_id=customer["actor_id"], work_id=uid(),
+                 purpose="BOOKING_DOCUMENT", visibility="internal", label="他工作文件"),
+        make_att(att_historical, subject_id=customer["actor_id"], usage="HISTORICAL_ONLY",
+                 purpose="BOOKING_DOCUMENT", visibility="internal", label="歷史附件"),
+        make_att(att_identity_proof, subject_id=customer["actor_id"], purpose="IDENTITY_PROOF",
+                 visibility="restricted", label="身分證件"),
+        make_att(att_payment_proof, subject_id=customer["actor_id"], purpose="PAYMENT_PROOF",
+                 visibility="restricted", label="付款證明"),
+        bad_purpose_list_item,
+        bad_purpose_dict_item,
+        bad_visibility_list_item,
+        bad_visibility_mismatch_item,
     ]
 
     class AttachmentDirectory:
         def list_available(self, tx, ctx, *, work_id, case_id):
-            return list(attachment_items)
+            return [*attachment_items, {"attachment_id": uid()}]
 
         def resolve(self, tx, ctx, *, work_id, case_id, attachment_id):
-            return next((i for i in attachment_items if i.attachment.attachment_id == attachment_id), None)
+            return next(
+                (i for i in attachment_items
+                 if isinstance(i, ManagedTravelerAttachment) and i.attachment.attachment_id == attachment_id),
+                None,
+            )
 
     grants = {}
     state = dict(
@@ -615,7 +681,9 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     assert v_re["verified_at"] == v_res["verified_at"]
     assert verify_counts() == counts_after_ok
     st_get, view = _call(app, base, "guest")
-    assert st_get == 200 and [a["attachment_id"] for a in view["contact"]["attachments"]] == [att_booking]
+    assert st_get == 200 and [a["attachment_id"] for a in view["contact"]["attachments"]] == [
+        att_booking, att_inquiry, att_complaint,
+    ]
 
     # 3. 提問、NUL 400、同鍵重播、同鍵異內容衝突隔離
     ask_body = dict(message="請問含機場接送嗎？")
@@ -638,26 +706,79 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
             "SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s", (tenant,),
         ).fetchone()[0] == 1
 
-    # 4. 更正、受管補件（拒絕查無／他人／用途不符；BOOKING_DOCUMENT 為 internal + EvidenceLink 1.1）、接續
-    assert _call(app, f"{base}/attach", "guest", method="POST",
-                 body=dict(attachment_id=att_missing, purpose="BOOKING_DOCUMENT", note="x"),
-                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
-    assert _call(app, f"{base}/attach", "guest", method="POST",
-                 body=dict(attachment_id=att_other_user, purpose="INQUIRY_ATTACHMENT", note="x"),
-                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
-    assert _call(app, f"{base}/attach", "guest", method="POST",
-                 body=dict(attachment_id=att_booking, purpose="COMPLAINT_EVIDENCE", note="x"),
-                 headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
+    # 4. 更正、受管補件（非法 purpose 型別/值回 400 零寫入；拒絕查無／他人／跨租戶／異常資料／用途不符回 403 零寫入；
+    #    三種合法用途可讀回、同鍵重播 DUPLICATE、同鍵異內容 409）與接續
+    def attach_db_counts():
+        with full_v1.store_transaction(conn, **scope):
+            return (
+                conn.execute(
+                    "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+                    (tenant, thread),
+                ).fetchone()[0],
+                conn.execute("SELECT count(*) FROM evidence_link WHERE tenant_id=%s", (tenant,)).fetchone()[0],
+                conn.execute("SELECT count(*) FROM inbox_event WHERE tenant_id=%s", (tenant,)).fetchone()[0],
+                conn.execute("SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s", (tenant,)).fetchone()[0],
+            )
 
-    for action, body, key in (
-        ("correct", dict(correction="改為 4 人入住"), msg_2),
-        ("attach", dict(attachment_id=att_booking, purpose="BOOKING_DOCUMENT", note="同行護照說明"), msg_3),
-        ("resume", dict(reference="call-prev-1", message="接續前次通話日期"), msg_4),
+    counts_before_attach = attach_db_counts()
+    for bad_purpose in (
+        [], ["BOOKING_DOCUMENT"], {}, {"purpose": "BOOKING_DOCUMENT"},
+        None, True, False, 0, 1, 1.5, "", "   ",
+        "IDENTITY_PROOF", "PAYMENT_PROOF", "MARKETING", "booking_document",
     ):
-        st, res = _call(app, f"{base}/{action}", "guest", method="POST", body=body,
-                        headers={"HTTP_IDEMPOTENCY_KEY": key})
-        assert st == 200 and res["outcome"] == "CREATED"
-        sync_thread_rev()
+        st_bad, err_bad = _call(
+            app, f"{base}/attach", "guest", method="POST",
+            body=dict(attachment_id=att_booking, purpose=bad_purpose, note="同行護照說明"),
+            headers={"HTTP_IDEMPOTENCY_KEY": uid()},
+        )
+        assert st_bad == 400 and err_bad["code"] == "INVALID_REQUEST", (bad_purpose, st_bad, err_bad)
+        assert attach_db_counts() == counts_before_attach, bad_purpose
+
+    for rejected_att_id, rejected_purpose in (
+        (att_missing, "BOOKING_DOCUMENT"),
+        (att_other_user, "INQUIRY_ATTACHMENT"),
+        (att_other_tenant, "BOOKING_DOCUMENT"),
+        (att_wrong_scope, "BOOKING_DOCUMENT"),
+        (att_other_case, "BOOKING_DOCUMENT"),
+        (att_other_work, "BOOKING_DOCUMENT"),
+        (att_historical, "BOOKING_DOCUMENT"),
+        (att_booking, "COMPLAINT_EVIDENCE"),
+        (att_identity_proof, "BOOKING_DOCUMENT"),
+        (att_payment_proof, "BOOKING_DOCUMENT"),
+        (att_bad_purpose_list, "BOOKING_DOCUMENT"),
+        (att_bad_purpose_dict, "BOOKING_DOCUMENT"),
+        (att_bad_visibility_list, "BOOKING_DOCUMENT"),
+        (att_bad_visibility_mismatch, "BOOKING_DOCUMENT"),
+    ):
+        st_rej, err_rej = _call(
+            app, f"{base}/attach", "guest", method="POST",
+            body=dict(attachment_id=rejected_att_id, purpose=rejected_purpose, note="x"),
+            headers={"HTTP_IDEMPOTENCY_KEY": uid()},
+        )
+        assert st_rej == 403 and err_rej["code"] == "SCOPE_DENIED", (rejected_att_id, rejected_purpose, st_rej)
+        assert attach_db_counts() == counts_before_attach, (rejected_att_id, rejected_purpose)
+
+    st_corr, res_corr = _call(app, f"{base}/correct", "guest", method="POST",
+                              body=dict(correction="改為 4 人入住"),
+                              headers={"HTTP_IDEMPOTENCY_KEY": msg_2})
+    assert st_corr == 200 and res_corr["outcome"] == "CREATED"
+    sync_thread_rev()
+    counts_after_correct = attach_db_counts()
+
+    booking_body = dict(attachment_id=att_booking, purpose="BOOKING_DOCUMENT", note="同行護照說明")
+    st_bk, res_bk = _call(app, f"{base}/attach", "guest", method="POST", body=booking_body,
+                          headers={"HTTP_IDEMPOTENCY_KEY": msg_3})
+    assert st_bk == 200 and res_bk == dict(
+        work_id=work, event_id=msg_3, action="attach", outcome="CREATED", channel="WEB",
+    )
+    sync_thread_rev()
+    counts_after_msg3 = attach_db_counts()
+    assert counts_after_msg3 == (
+        counts_after_correct[0] + 1,
+        counts_after_correct[1] + 1,
+        counts_after_correct[2] + 1,
+        counts_after_correct[3],
+    )
 
     with full_v1.store_transaction(conn, **scope):
         ev_vis, ev_links = conn.execute(
@@ -669,7 +790,104 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
         assert ev_links[0]["visibility"] == "internal"
         assert ev_links[0]["source"]["purpose"] == "BOOKING_DOCUMENT"
         assert ev_links[0]["payload_hash"] == sha256(att_booking.encode("utf-8")).hexdigest()
+        assert conn.execute(
+            "SELECT visibility, payload_hash, source->>'purpose' FROM evidence_link WHERE tenant_id=%s AND id=%s",
+            (tenant, msg_3),
+        ).fetchall() == [("internal", sha256(att_booking.encode("utf-8")).hexdigest(), "BOOKING_DOCUMENT")]
+    st_bk_get, bk_view = _call(app, base, "guest")
+    assert st_bk_get == 200
+    assert msg_3 in {r["event_id"] for r in bk_view["contact"]["receipts"]}
+    assert msg_3 not in {e["event_id"] for e in bk_view["contact"]["events"]}
     assert _call(app, f"{base}/events/{msg_3}/text", "guest")[0] == 403
+
+    # 同鍵同內容重播只保留一份事件與證據關聯
+    st_bk_dup, bk_dup = _call(app, f"{base}/attach", "guest", method="POST", body=booking_body,
+                              headers={"HTTP_IDEMPOTENCY_KEY": msg_3})
+    assert (st_bk_dup, bk_dup) == (200, dict(
+        work_id=work, event_id=msg_3, action="attach", outcome="DUPLICATE", channel="WEB",
+    ))
+    assert attach_db_counts() == counts_after_msg3
+    with full_v1.store_transaction(conn, **scope):
+        assert conn.execute(
+            "SELECT count(*) FROM evidence_link WHERE tenant_id=%s AND id=%s", (tenant, msg_3),
+        ).fetchone()[0] == 1
+
+    # 同鍵異內容照原契約回 409 並僅新增衝突隔離紀錄
+    st_bk_conf, bk_conf = _call(
+        app, f"{base}/attach", "guest", method="POST",
+        body=dict(booking_body, note="不同補件說明"),
+        headers={"HTTP_IDEMPOTENCY_KEY": msg_3},
+    )
+    assert st_bk_conf == 409 and bk_conf["code"] == "IDEMPOTENCY_CONFLICT"
+    assert attach_db_counts() == (
+        counts_after_msg3[0],
+        counts_after_msg3[1],
+        counts_after_msg3[2],
+        counts_after_msg3[3] + 1,
+    )
+
+    # 另外兩種合法旅客用途：INQUIRY_ATTACHMENT (traveler_visible) 與 COMPLAINT_EVIDENCE (restricted)
+    inquiry_body = dict(attachment_id=att_inquiry, purpose="INQUIRY_ATTACHMENT", note="行程補充說明")
+    counts_before_msg5 = attach_db_counts()
+    st_inq, res_inq = _call(app, f"{base}/attach", "guest", method="POST", body=inquiry_body,
+                            headers={"HTTP_IDEMPOTENCY_KEY": msg_5})
+    assert st_inq == 200 and res_inq["outcome"] == "CREATED"
+    sync_thread_rev()
+    counts_after_msg5 = attach_db_counts()
+    assert counts_after_msg5 == (
+        counts_before_msg5[0] + 1,
+        counts_before_msg5[1] + 1,
+        counts_before_msg5[2] + 1,
+        counts_before_msg5[3],
+    )
+    with full_v1.store_transaction(conn, **scope):
+        assert conn.execute(
+            "SELECT visibility FROM conversation_event WHERE tenant_id=%s AND id=%s", (tenant, msg_5),
+        ).fetchone() == ("traveler_visible",)
+        assert conn.execute(
+            "SELECT visibility, payload_hash, source->>'purpose' FROM evidence_link WHERE tenant_id=%s AND id=%s",
+            (tenant, msg_5),
+        ).fetchall() == [("traveler_visible", sha256(att_inquiry.encode("utf-8")).hexdigest(), "INQUIRY_ATTACHMENT")]
+    st_inq_get, inq_view = _call(app, base, "guest")
+    assert st_inq_get == 200
+    assert msg_5 in {e["event_id"] for e in inq_view["contact"]["events"]}
+    assert msg_5 in {r["event_id"] for r in inq_view["contact"]["receipts"]}
+    st_inq_dup, inq_dup = _call(app, f"{base}/attach", "guest", method="POST", body=inquiry_body,
+                                headers={"HTTP_IDEMPOTENCY_KEY": msg_5})
+    assert st_inq_dup == 200 and inq_dup["outcome"] == "DUPLICATE"
+    assert attach_db_counts() == counts_after_msg5
+
+    complaint_body = dict(attachment_id=att_complaint, purpose="COMPLAINT_EVIDENCE", note="扣款佐證")
+    counts_before_msg6 = attach_db_counts()
+    st_cp, res_cp = _call(app, f"{base}/attach", "guest", method="POST", body=complaint_body,
+                          headers={"HTTP_IDEMPOTENCY_KEY": msg_6})
+    assert st_cp == 200 and res_cp["outcome"] == "CREATED"
+    sync_thread_rev()
+    assert attach_db_counts() == (
+        counts_before_msg6[0] + 1,
+        counts_before_msg6[1] + 1,
+        counts_before_msg6[2] + 1,
+        counts_before_msg6[3],
+    )
+    with full_v1.store_transaction(conn, **scope):
+        assert conn.execute(
+            "SELECT visibility FROM conversation_event WHERE tenant_id=%s AND id=%s", (tenant, msg_6),
+        ).fetchone() == ("restricted",)
+        assert conn.execute(
+            "SELECT visibility, payload_hash, source->>'purpose' FROM evidence_link WHERE tenant_id=%s AND id=%s",
+            (tenant, msg_6),
+        ).fetchall() == [("restricted", sha256(att_complaint.encode("utf-8")).hexdigest(), "COMPLAINT_EVIDENCE")]
+    st_cp_get, cp_view = _call(app, base, "guest")
+    assert st_cp_get == 200
+    assert msg_6 in {r["event_id"] for r in cp_view["contact"]["receipts"]}
+    assert msg_6 not in {e["event_id"] for e in cp_view["contact"]["events"]}
+    assert _call(app, f"{base}/events/{msg_6}/text", "guest")[0] == 403
+
+    st_res, res_res = _call(app, f"{base}/resume", "guest", method="POST",
+                            body=dict(reference="call-prev-1", message="接續前次通話日期"),
+                            headers={"HTTP_IDEMPOTENCY_KEY": msg_4})
+    assert st_res == 200 and res_res["outcome"] == "CREATED"
+    sync_thread_rev()
 
     # 5. PG 0017 RLS：只有 TRAVELER_SELF_REVIEW 同意才允許旅客讀取，CASE_REVIEW 不可越權
     with full_v1.store_transaction(conn, **scope):
@@ -700,6 +918,23 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     _revoke_consent(admin_database_url, tenant, traveler_consent)
     assert _call(app, f"{base}/events/{msg_1}/text", "guest")[0] == 403
 
+    # INQUIRY_ATTACHMENT (traveler_visible) 補件正文亦受 TRAVELER_SELF_REVIEW RLS 把關
+    with full_v1.store_transaction(conn, **scope):
+        seq_5, cref_5, chash_5 = conn.execute(
+            "SELECT sequence, envelope#>>'{content_ref,id}', envelope->>'content_hash' "
+            "FROM conversation_event WHERE tenant_id=%s AND id=%s",
+            (tenant, msg_5),
+        ).fetchone()
+    assert _call(app, f"{base}/events/{msg_5}/text", "guest")[0] == 403
+    inq_consent = _authorize_event(
+        admin_database_url, tenant, thread, case, session, msg_5, cref_5, chash_5,
+        actor, "TEXT", inquiry_body["note"].encode(), purpose=TRAVELER_CONTENT_PURPOSE, sequence=seq_5,
+    )
+    st_inq_txt, inq_txt = _call(app, f"{base}/events/{msg_5}/text", "guest")
+    assert st_inq_txt == 200 and inq_txt == dict(event_id=msg_5, text=inquiry_body["note"])
+    _revoke_consent(admin_database_url, tenant, inq_consent)
+    assert _call(app, f"{base}/events/{msg_5}/text", "guest")[0] == 403
+
     # 6. 撤銷新建立的 identity_link 後，同一旅客 GET 與 ask 再次 403；同挑戰重送回 FAILED 且不新增列
     with full_v1.store_transaction(conn, **scope):
         full_v1.append_identity(
@@ -715,3 +950,97 @@ def test_traveler_conversation_messages_content_rls_and_verify_pg(conn, scenario
     assert _call(app, base, "guest")[0] == 403
     assert _call(app, f"{base}/ask", "guest", method="POST", body=dict(message="撤銷後再問"),
                  headers={"HTTP_IDEMPOTENCY_KEY": uid()})[0] == 403
+
+
+@pytest.mark.parametrize("bad_purpose", [
+    [], {}, None, True, False, 0, "IDENTITY_PROOF", "PAYMENT_PROOF", "MARKETING",
+])
+def test_traveler_attach_rejects_invalid_purpose_json_types_zero_writes_pg(
+    conn, scenario, app_database_url, bad_purpose,
+):
+    from hashlib import sha256
+    from connectors.messaging.text import VerifiedTextAttachment
+    from services.application.traveler import CONTACT_MESSAGE, CONTACT_READ, ManagedTravelerAttachment
+
+    actor, north, _ = scenario
+    tenant, case = north["store"], north["case"]
+    scope = dict(tenant_id=tenant, actor_id=actor)
+    read = "traveler:work:read"
+    att_booking = uid()
+
+    with full_v1.store_transaction(conn, **scope):
+        link, binding, customer, work, session, thread = _active_booking(conn, north)
+        grants = {
+            purpose: grant_for_work(conn, link, binding, work=work, resource=work, purpose=purpose)
+            for purpose in (read, CONTACT_READ, CONTACT_MESSAGE)
+        }
+
+    item = ManagedTravelerAttachment(
+        tenant_id=tenant, case_id=case, work_id=work, subject_id=customer["actor_id"], label="護照影本",
+        attachment=VerifiedTextAttachment(
+            attachment_id=att_booking,
+            source_id=uid(),
+            scope_id=tenant,
+            evidence_ref_id=uid(),
+            external_ref=f"upload:{att_booking[:8]}",
+            source_revision="v1",
+            observed_at=END.replace("2099", "2026"),
+            purpose="BOOKING_DOCUMENT",
+            visibility="internal",
+            retention="RETAINED",
+            payload_hash=sha256(att_booking.encode("utf-8")).hexdigest(),
+            media_kind="DOCUMENT",
+            content_ref_id=uid(),
+            usage="ACTIVE",
+        ),
+    )
+
+    class SingleAttachmentDirectory:
+        def list_available(self, tx, ctx, *, work_id, case_id):
+            return [item]
+
+        def resolve(self, tx, ctx, *, work_id, case_id, attachment_id):
+            return item if attachment_id == att_booking else None
+
+    def connect():
+        return db.connect(app_database_url)
+
+    context = AuthenticatedContext(tenant, customer, "TRAVELER", frozenset(grants), session_id=session)
+    app = create_application(
+        sessions=StaticSessionResolver(dict(guest=context)),
+        environment="MOCK",
+        repository=PostgresWorkbenchRepository(connect, actor_id=actor),
+        connector=OtaDelayedPublicationMock(),
+        threads=ThreadRuntime(
+            connect,
+            lambda _, ctx, tid, purpose: ctx == context and tid == thread and purpose in {CONTACT_READ, CONTACT_MESSAGE},
+            "MOCK",
+        ),
+        traveler_binding=lambda *_, purpose: grants.get(purpose),
+        traveler_attachments=SingleAttachmentDirectory(),
+    )
+    base = f"/v1/traveler/works/{work}"
+
+    st_get, view = _call(app, base, "guest")
+    assert st_get == 200 and [a["attachment_id"] for a in view["contact"]["attachments"]] == [att_booking]
+
+    def db_counts():
+        with full_v1.store_transaction(conn, **scope):
+            return (
+                conn.execute(
+                    "SELECT count(*) FROM conversation_event WHERE tenant_id=%s AND thread_id=%s",
+                    (tenant, thread),
+                ).fetchone()[0],
+                conn.execute("SELECT count(*) FROM evidence_link WHERE tenant_id=%s", (tenant,)).fetchone()[0],
+                conn.execute("SELECT count(*) FROM inbox_event WHERE tenant_id=%s", (tenant,)).fetchone()[0],
+                conn.execute("SELECT count(*) FROM inbox_event_conflict WHERE tenant_id=%s", (tenant,)).fetchone()[0],
+            )
+
+    counts_before = db_counts()
+    st_bad, err_bad = _call(
+        app, f"{base}/attach", "guest", method="POST",
+        body=dict(attachment_id=att_booking, purpose=bad_purpose, note="合法補件說明"),
+        headers={"HTTP_IDEMPOTENCY_KEY": uid()},
+    )
+    assert st_bad == 400 and err_bad["code"] == "INVALID_REQUEST"
+    assert db_counts() == counts_before
