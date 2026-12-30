@@ -17,6 +17,7 @@ from services.source_context import question_bank as qb
 from services.source_context import ragflow_sync as sync
 from services.source_context.evidence_judge import EvidenceJudge
 from services.source_context.knowledge import EvidenceVerdict
+from tests.full_v1.acceptance.test_cross_channel_knowledge import consistent, found, judge_client
 from tests.full_v1.source_context import test_ragflow_sync_unit as unit
 from tests.full_v1.source_context.test_ragflow_retrieval import (
     TENANT_A, FakeMappingStore, FakeTransport, _build_connector, _make_chunk, _make_mapping, _ok_response,
@@ -218,7 +219,8 @@ def answer(question, chunks):
     found = [n for n, text in enumerate(chunks, 1) if keyword and keyword in text]
     if not found:
         return EvidenceVerdict("NO_ANSWER")
-    return EvidenceVerdict("FOUND" if len({chunks[n - 1] for n in found}) == 1 else "CONFLICT", tuple(found))
+    quotes = tuple(chunks[n - 1] for n in found)
+    return EvidenceVerdict("FOUND", tuple(found), quotes) if len(set(quotes)) == 1 else EvidenceVerdict("CONFLICT", tuple(found))
 
 
 @pytest.fixture
@@ -334,13 +336,15 @@ def test_same_callable_cannot_author_and_label(store):
 
 @pytest.mark.parametrize("verdict,reason", [
     (EvidenceVerdict("NO_ANSWER"), "LABELED_NO_ANSWER"), (EvidenceVerdict("CONFLICT", (1, 2)), "LABELED_CONFLICT"),
-    (EvidenceVerdict("UNKNOWN"), "LABELED_UNKNOWN"), (EvidenceVerdict("FOUND", (1, 2, 3)), "DIFFERENT_SOURCES")])
+    (EvidenceVerdict("UNKNOWN"), "LABELED_UNKNOWN"), ("FOUND", "DIFFERENT_SOURCES")])
 def test_disagreement_is_not_scored_and_becomes_a_merchant_question(store, verdict, reason):
     store.add(BREAKFAST, BREAKFAST_FACT)
     store.add(TRANSFER, TRANSFER_FACT)
 
     def label(question, result):
-        return verdict if question.startswith("早餐") else store.label(question, result)
+        if not question.startswith("早餐"):
+            return store.label(question, result)
+        return found(result, 1, 2, 3) if verdict == "FOUND" else verdict
 
     store.refresh(label=label)
     item, = [i for i in store.items("ANSWERABLE") if i["topic"] == "breakfast"]
@@ -772,11 +776,12 @@ def test_production_author_and_existing_judge_fit_the_ports(store):
 
 
 @pytest.mark.parametrize("judge,expected", [
-    (lambda *_: EvidenceVerdict("FOUND", (2,)), dict(abstained=False, conflict_detected=False, citations=1, conflict_citations=0)),
+    (lambda _, result: found(result, 2), dict(abstained=False, conflict_detected=False, citations=1, conflict_citations=0)),
     (lambda *_: EvidenceVerdict("CONFLICT", (1, 2)), dict(abstained=False, conflict_detected=True, citations=0, conflict_citations=2)),
     (lambda *_: EvidenceVerdict("NO_ANSWER"), dict(abstained=True, conflict_detected=False, citations=0, conflict_citations=0)),
     (lambda *_: EvidenceVerdict("UNKNOWN"), dict(abstained=False, conflict_detected=False, citations=0, conflict_citations=0)),
-    (lambda *_: EvidenceVerdict("FOUND", (9,)), ValueError),
+    (lambda *_: EvidenceVerdict("FOUND", (9,), ("片段",)), ValueError),
+    (lambda *_: EvidenceVerdict("FOUND", (2,), ("不在片段內的文字",)), ValueError),
     (Mock(side_effect=TimeoutError), TimeoutError)])
 def test_observer_uses_the_formal_connector_outcome(judge, expected):
     mapping = _make_mapping(channel="LINE", store=dict(tenant_id=TENANT_A, id=TENANT_A))
@@ -1099,7 +1104,7 @@ def test_hook_replay_recovers_judge_timeout_and_invalid_verdict_without_resendin
             raise TimeoutError("judge timeout")
         if question == "接駁要多早預約？" and "invalid" not in failed_once:
             failed_once.add("invalid")
-            return EvidenceVerdict("FOUND", (9,))
+            return EvidenceVerdict("FOUND", (9,), ("片段",))
         if question == "要在哪裡集合？":
             return EvidenceVerdict("UNKNOWN")
         return store.label(question, result)
@@ -1185,15 +1190,11 @@ def test_hook_replay_recovers_formal_evidence_judge_timeout(store):
     assert create.call_count == 4
     assert store.bank().results == {}
 
-    def respond(**kwargs):
-        body = json.loads(kwargs["input"])
-        verdict = answer(body["question"], [p["text"] for p in body["passages"]])
-        payload = dict(status=verdict.status)
-        if verdict.status in ("FOUND", "CONFLICT"):
-            payload["supports"] = list(verdict.supports)
-        return SimpleNamespace(status="completed", output_text=json.dumps(dict(verdict=payload)))
+    def reply(name, sent):
+        verdict = answer(sent["question"], [p["text"] for p in sent["passages"]]) if "passages" in sent else None
+        return consistent(verdict and verdict.status, verdict and verdict.supports)(name, sent)
 
-    create.side_effect = respond
+    create.side_effect = judge_client(reply)[0].with_options.return_value.responses.create.side_effect
     replay = store.index(source, on_index_change=hook)
     r_change = replay["index_change"]
     assert (r_change["status"], r_change["refresh_status"], r_change["retryable"]) == (
@@ -1201,12 +1202,13 @@ def test_hook_replay_recovers_formal_evidence_judge_timeout(store):
     assert len(r_change["measurement"]["measured"]) == 4
     assert r_change["measurement"]["incomplete"] == []
     assert r_change["measurement"]["errors"] == []
-    assert create.call_count == 8
+    # 逾時的 4 題各送出一次。重播時一題有答案，送出三個步驟，其餘三題各兩個步驟。
+    assert create.call_count == 4 + 3 + 3 * 2
     assert [r["question"] for r in store.view()["can_answer"]] == ["早餐幾點開始？"]
 
     noop = store.index(source, on_index_change=hook)
     assert noop["index_change"]["status"] == "UNCHANGED"
-    assert create.call_count == 8
+    assert create.call_count == 4 + 3 + 3 * 2
 
 
 class _DirtyAfterCommandSession:

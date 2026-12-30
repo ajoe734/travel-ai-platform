@@ -9,8 +9,10 @@ from jsonschema import ValidationError
 
 from services.conversations.knowledge import read_tools
 from services.source_context.evidence_judge import EvidenceJudge
-from services.source_context.knowledge import EvidenceVerdict, search_work
-from tests.full_v1.acceptance.test_cross_channel_knowledge import REQUEST, _access, accept_all, judged
+from services.source_context.knowledge import search_work
+from tests.full_v1.acceptance.test_cross_channel_knowledge import (
+    REQUEST, _access, accept_all, consistent, judge_client, judged,
+)
 from tests.full_v1.source_context.test_ragflow_retrieval import (
     FakeMappingStore, FakeTransport, TENANT_A, _build_connector, _make_chunk, _make_mapping, _ok_response,
 )
@@ -154,15 +156,14 @@ def test_deadline_covers_retrieval_and_judgement(monkeypatch, deadline_in, expec
         clock[0] += 1
         return _ok_response([_make_chunk(mapping)])
 
-    client = Mock()
-    client.with_options.return_value.responses.create.return_value = SimpleNamespace(
-        status="completed", output_text=json.dumps(dict(verdict=dict(status="FOUND", supports=[1]))))
+    client, sent = judge_client(consistent("FOUND", [1]))
     result = invoke(_access(mapping, channel="LINE"),
                     _build_connector(FakeMappingStore([[mapping]]), FakeTransport(answer)),
                     EvidenceJudge(client, "synthetic", 4.0),
                     **({} if deadline_in is None else dict(deadline=1000.0 + deadline_in)))["result"]
     assert [c.kwargs["timeout"] for c in client.with_options.call_args_list] == (
-        [] if expected is None else [pytest.approx(expected)])
+        [] if expected is None else [pytest.approx(expected)] * 3)
+    assert len(sent) == (0 if expected is None else 3)
     assert result["status"] == ("UNKNOWN" if expected is None else "FOUND")
     assert len(result["citations"]) == (expected is not None)
 
@@ -176,7 +177,7 @@ def test_authority_is_reread_before_passages_leave():
         access.link["revoked_at"] = access.now
         return _ok_response([_make_chunk(mapping)])
 
-    judge = Mock(return_value=EvidenceVerdict("FOUND", (1,)))
+    judge = Mock(side_effect=accept_all)
     result = invoke(access, _build_connector(FakeMappingStore([[mapping]]), FakeTransport(answer)), judge)["result"]
     assert (result["status"], result["citations"]) == ("UNKNOWN", [])
     judge.assert_not_called()

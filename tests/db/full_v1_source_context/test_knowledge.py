@@ -9,13 +9,14 @@ from db.repository import conversation_repository as threads
 from db.repository.full_v1 import thread_scope
 from services.conversations import agent, knowledge
 from services.source_context import ragflow_sync as sync
+from services.source_context.evidence_judge import EvidenceJudge
 from services.source_context.knowledge import EvidenceVerdict, RegisteredRetrieval, WorkPolicy, search_work
 from tests.db.full_v1_schema.test_thread import END, grant, inbound, ref, room, uid
 from tests.db.full_v1_source_context.test_ragflow_isolation import (
     EFF_FROM, EFF_UNTIL, _FakeRetrievalTransport, _FakeSyncTransport, _bound_cfg, _boundary,
     _remote_doc, _ret_ok, _seed_source, _seed_sync_approval, _sync_ok, install, stores,
 )
-from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all
+from tests.full_v1.acceptance.test_cross_channel_knowledge import accept_all, consistent, found, judge_client
 
 REQUEST = dict(tool="knowledge.search", query="幾點入住？")
 
@@ -91,7 +92,7 @@ def test_work_verdict_runs_outside_transactions_and_rechecks_source(stores):
         def judge(query, evidence):
             states.append(session.conn.info.transaction_status.name)
             during(evidence)
-            return verdict
+            return verdict(evidence, 1) if verdict is found else verdict
 
         result = search_work(REQUEST, case_id=x["case"], session=session, selected=selected, work_id=x["work"],
                              authorize=internal_policy(x, retrieval), connector=retrieval, judge_evidence=judge)
@@ -108,9 +109,41 @@ def test_work_verdict_runs_outside_transactions_and_rechecks_source(stores):
 
     assert ask(EvidenceVerdict("NO_ANSWER")) == ("NO_ANSWER", 0)
     assert ask(EvidenceVerdict("CONFLICT", (1,))) == ("CONFLICT", 0)
-    assert ask(EvidenceVerdict("FOUND", (1,))) == ("FOUND", 1)
-    assert ask(EvidenceVerdict("FOUND", (1,)), withdraw) == ("UNKNOWN", 0)
+    assert ask(found) == ("FOUND", 1)
+    assert ask(found, withdraw) == ("UNKNOWN", 0)
     assert len(withdrawn) == 1 and states == ["IDLE"] * 4
+
+
+@pytest.mark.parametrize("withdrawn", [False, True])
+def test_work_judgement_rechecks_source_before_each_request(stores, withdrawn):
+    """正式判定器分多次外送，每次都不持有交易。第一次送出後來源撤回，不再送出後面的步驟。"""
+    from services.data_governance import access as governance
+
+    session, x, _, _ = stores
+    selected = session.switch(x["store"])
+    retrieval = indexed(session, selected, x, "internal")
+    states, sources = [], []
+
+    def reply(name, sent):
+        states.append(session.conn.info.transaction_status.name)
+        if withdrawn and len(states) == 1:
+            with session.command(selected) as ctx:
+                revision, = ctx.conn.execute("SELECT max(revision) FROM source_version WHERE tenant_id=%s AND id=%s",
+                                             (ctx.tenant, sources[0])).fetchone()
+                governance.withdraw(ctx, sources[0], "internal_note", revision=revision, reason="synthetic")
+        return consistent("FOUND", [1])(name, sent)
+
+    client, sent = judge_client(reply)
+    formal = EvidenceJudge(client, "synthetic", 30.0)
+
+    def judge(query, evidence):
+        sources.append(evidence["citations"][0]["mapping"]["source"]["id"])
+        return formal(query, evidence)
+
+    result = search_work(REQUEST, case_id=x["case"], session=session, selected=selected, work_id=x["work"],
+                         authorize=internal_policy(x, retrieval), connector=retrieval, judge_evidence=judge)
+    assert (result["status"], len(result["citations"])) == (("UNKNOWN", 0) if withdrawn else ("FOUND", 1))
+    assert states == ["IDLE"] * len(sent) and len(sent) == (1 if withdrawn else 3)
 
 
 def test_agent_response_reuses_verified_evidence(stores):
