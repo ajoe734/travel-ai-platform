@@ -4,15 +4,14 @@ from __future__ import annotations
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime
 from types import SimpleNamespace
 from unittest.mock import Mock
 from uuid import uuid4
 
 import pytest
 
-from db.repository import insight_repository, work_repository
-from services.application.http import AuthenticatedContext
+from db.repository import execution_repository, insight_repository, work_repository
 from services.authorization import canonical_json
 from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import AuthorizationError
@@ -26,6 +25,7 @@ from tests.full_v1.improvement.test_improvement_workflow import (
     _mk_readback_evidence,
     _run_aggregate_with_stub_repos,
 )
+from tests.full_v1.improvement.test_planning_and_review import _pair_results
 from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
 
 
@@ -520,14 +520,14 @@ def test_service_revision_regression_and_pair_isolation(selected, expected):
     assert out["status"] == expected
 
 
-def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypatch):
+def _approved_batch(monkeypatch, second_channel=None):
     target_app, _, _, _ = _awaiting_review()
     service = target_app._workbench
     repo = service._repo
     case_id = str(uuid4())
     service_id = str(uuid4())
     version_id = str(uuid4())
-    direct_account, ota_account = str(uuid4()), str(uuid4())
+    direct_account, ota_account = sorted((str(uuid4()), str(uuid4())))
     ai_principal = {"actor_kind": "AI_AGENT", "actor_id": str(uuid4())}
     expiry = "2026-12-21T02:00:00+00:00"
     created_works: dict[str, dict] = {}
@@ -610,10 +610,11 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
         "resource_ref": target_ref, "resource_revision": 1, "expires_at": expiry,
     }
     item_b = {
-        "item_id": f"publish:{version_id}:OTA:{ota_account}:1", "operation": "publication.update",
-        "purpose": "CONTENT_UPDATE", "account": ota_account, "channel": "OTA",
+        "item_id": f"publish:{version_id}:{second_channel}:{ota_account}:1", "operation": "publication.update",
+        "purpose": "CONTENT_UPDATE", "account": ota_account, "channel": second_channel,
         "resource_ref": target_ref, "resource_revision": 1, "expires_at": expiry,
     }
+    items = [item_a, item_b] if second_channel else [item_a]
     launched = workflow.launch_improvement_work(
         _StubConn(), tenant_id=TENANT, case_id=case_id,
         business_key="improvement:two-item-wb", objective="雙渠道集合處說明更新",
@@ -623,7 +624,7 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
         principal=ai_principal, operation="publication.update", purpose="CONTENT_UPDATE",
         data_purpose="channel_update", target_type="SERVICE", target_id=target_ref,
         target_revision=1, service_or_policy_version="content-v1",
-        manifest_items=[item_a, item_b], expires_at=expiry, now=NOW,
+        manifest_items=items, expires_at=expiry, now=NOW,
         customer_impact="說明集合處", commercial_commitment_change=True,
         publication_batch=True, authorization_service=_StubAuthSvc(),
         decision_options=[{"option_id": "approve", "description": "核准"}, {"option_id": "defer", "description": "暫不採用"}],
@@ -652,10 +653,7 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
     PostgresWorkbenchRepository._review_improvement(
         review_conn, TENANT, wid, 3, did, dec["display_payload"], case_id, ai_principal
     )
-    assert seen_review_targets == [
-        (direct_account, "DIRECT", version_id),
-        (ota_account, "OTA", version_id),
-    ]
+    assert seen_review_targets == [(item["account"], item["channel"], version_id) for item in items]
 
     context = replace(target_app._sessions.resolve("Bearer merchant"), session_id=str(uuid4()))
     cmd = SimpleNamespace(role="MANAGER", actor=ACTOR["actor_id"], tenant=TENANT, conn=None)
@@ -671,11 +669,213 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
     validate_work(running)
     tasks = repo.list_tasks_for_work(TENANT, wid)
     actions = [t for t in tasks if t["kind"] == "ACTION"]
-    assert len(actions) == 2
+    assert len(actions) == len(items)
     by_item = {t["postcondition"]["item_id"]: t for t in actions}
-    assert by_item[item_a["item_id"]]["business_key"] == f"improvement:two-item-wb:{item_a['item_id']}"
-    assert by_item[item_b["item_id"]]["business_key"] == f"improvement:two-item-wb:{item_b['item_id']}"
+    for item in items:
+        assert by_item[item["item_id"]]["business_key"] == f"improvement:two-item-wb:{item['item_id']}"
 
+    # UI-15 以同一批次的執行快照及實際聚合所得的完成條件查回分項。
+    proposal = dict(launched["proposal"], tenant_id=TENANT, case_id=case_id, status="DISCUSSING")
+    binding = {"tenant_id": TENANT, "case_id": case_id, "work_id": wid, "proposal_id": proposal["id"], "revision": 1}
+    monkeypatch.setattr(insight_repository, "lock_observation_binding", Mock(return_value=binding))
+    monkeypatch.setattr(insight_repository, "observation_event", Mock(return_value=None))
+
+    group, = [t for t in tasks if t["kind"] == "GROUP"]
+    approved = repo.get_decision(TENANT, did)
+    assert approved["status"] == "APPROVED" and approved["payload_hash"] == group["request_hash"]
+    authority = running["authority_context"]["execution_authorization_id"]
+    authorization = dict(
+        authority, work_id=wid, root_business_key=group["business_key"],
+        manifest_hash=payload_hash(approved["display_payload"]["manifest_items"]),
+        policy_versions=[approved["display_payload"]["service_or_policy_version"]],
+        capabilities=["publication.update"], approval_refs=[{"tenant_id": TENANT, "id": str(uuid4())}],
+    )
+    original = {
+        "proposal_id": proposal["id"], "proposal_revision": 1, "authorization_id": authority["id"],
+        "use_id": str(uuid4()), "root_task_id": group["id"], "request_hash": approved["payload_hash"],
+        "environment": "TEST", "items": {
+            key: {"task": {"tenant_id": TENANT, "id": t["id"]}, "request_hash": t["request_hash"]}
+            for key, t in by_item.items()
+        },
+    }
+
+    stored = [
+        dict(t, work_id=wid, parent_task_id=t.get("parent_task_id", {}).get("id"),
+             authorization_use_id=original["use_id"], manifest_item_id=t["postcondition"].get("item_id"))
+        for t in tasks
+    ]
+    return {
+        "work": dict(running, case_id=case_id), "tasks": stored, "proposal": proposal, "publications": [],
+        "evidence": [], "decisions": [approved], "authorizations": [authorization], "publication_binding": original,
+    }
+
+
+def _effect(monkeypatch, state, revision=1):
+    monkeypatch.setattr(insight_repository, "read_proposal_execution_state", Mock(return_value=state))
+    effect = workflow.review_improvement_effect(
+        SimpleNamespace(transaction=nullcontext), tenant_id=TENANT, proposal_id=state["proposal"]["id"],
+        revision=revision, now=NOW,
+    )
+    assert effect["causality"] == "not_established"
+    assert effect["proposal_id"] == state["proposal"]["id"]
+    result = effect["execution"]
+    assert result["work_id"] == state["work"]["id"] and result["work_status"] == state["work"]["status"]
+    assert [e["id"] for e in result["evidence_refs"]] == [e["id"] for e in state["evidence"]]
+    return effect
+
+
+@pytest.fixture
+def readback_batch(monkeypatch):
+    state = _approved_batch(monkeypatch)
+    work = state["work"]
+    action, = [t for t in state["tasks"] if t["kind"] == "ACTION"]
+    action["status"] = "DONE"
+    proof = _mk_readback_evidence(str(uuid4()), action["id"], action["request_snapshot"]["account"], "ext-a", NOW)
+    state["evidence"] = [dict(proof, tenant_id=TENANT, work_id=work["id"])]
+    state["publication_binding"]["trusted_refs"] = {action["id"]: ["ext-a"]}
+    state["work"] = _run_aggregate_with_stub_repos(
+        tenant_id=TENANT, case_id=work["case_id"], work_state={"work": work},
+        tasks_state=state["tasks"], evidence_state=state["evidence"], now=NOW,
+    )
+    assert state["work"]["status"] == "COMPLETED"
+    return state
+
+
+def test_single_channel_original_key_readback(monkeypatch, readback_batch):
+    effect = _effect(monkeypatch, readback_batch)
+    assert effect["summary_state"] == "UPDATED_AWAITING_OBSERVATION"
+    execution = effect["execution"]
+    assert execution["channels"] == []
+    assert (execution["live_channels"], execution["unfinished_channels"]) == (["DIRECT"], [])
+
+
+def test_policy_batch_requires_proposal_on_both_group_and_action(monkeypatch, readback_batch):
+    state = readback_batch
+    group, action = sorted(state["tasks"], key=lambda t: t["kind"] == "ACTION")
+    auth, = state["authorizations"]
+    auth["grant_refs"] = auth.pop("approval_refs")
+    state["decisions"] = []
+    group["request_snapshot"]["work_revision"] = 1
+    group["request_hash"] = state["publication_binding"]["request_hash"] = payload_hash(group["request_snapshot"])
+    group["postcondition"] = {"proposal_id": state["proposal"]["id"], "item_count": 1}
+    action["postcondition"]["proposal_id"] = state["proposal"]["id"]
+    view = _effect(monkeypatch, state)["execution"]
+    assert view["authorization_mode"] == "STANDING_POLICY" and view["live_channels"] == ["DIRECT"]
+    for task in (group, action):
+        with monkeypatch.context() as patch:
+            patch.setitem(task["postcondition"], "proposal_id", str(uuid4()))
+            assert _effect(patch, state)["execution"]["live_channels"] == []
+
+
+def test_original_authority_wins_in_both_orders_and_fails_closed(monkeypatch, readback_batch):
+    state = readback_batch
+    original, = state["authorizations"]
+    other = dict(original, id=str(uuid4()), approval_refs=[], grant_refs=[{"tenant_id": TENANT, "id": str(uuid4())}])
+    for rows in ([other, original], [original, other]):
+        view = _effect(monkeypatch, dict(state, authorizations=rows))["execution"]
+        assert view["authorization_mode"] == "COMMERCIAL_DECISION" and view["live_channels"] == ["DIRECT"]
+    for rows in ([], [other], [dict(original, approval_refs=[])], [dict(original, work_id=str(uuid4()))],
+                 [dict(original, tenant_id=str(uuid4()))], [original, original]):
+        view = _effect(monkeypatch, dict(state, authorizations=rows))["execution"]
+        assert view["authorization_mode"] == "NONE" and view["live_channels"] == []
+
+
+def test_readback_requires_original_batch_proposal_and_tasks(monkeypatch, readback_batch):
+    state = readback_batch
+    other = str(uuid4())
+    binding, work, proposal = state["publication_binding"], state["work"], state["proposal"]
+    auth, = state["authorizations"]
+    group, action = sorted(state["tasks"], key=lambda t: t["kind"] == "ACTION")
+    for change in (
+        {"publication_binding": None},
+        *({"publication_binding": dict(binding, **{field: value})} for field, value in (
+            ("proposal_id", other), ("proposal_revision", 2), ("authorization_id", other), ("use_id", other),
+            ("root_task_id", other), ("request_hash", "0" * 64), ("environment", None),
+        )),
+        {"work": dict(work, authority_context=None)},
+        {"work": dict(work, authority_context={"execution_authorization_id": {"tenant_id": other, "id": auth["id"]}})},
+        {"work": dict(work, case_id=other)},
+        {"proposal": dict(proposal, tenant_id=other)},
+        {"proposal": dict(proposal, work_id=other)},
+        {"proposal": dict(proposal, content_diff={"description": "另一份內容"})},
+        {"authorizations": [dict(auth, capabilities=["publication.read"])]},
+        {"authorizations": [dict(auth, policy_versions=["other"])]},
+        {"authorizations": [dict(auth, approval_refs=[{"tenant_id": other, "id": str(uuid4())}])]},
+        {"authorizations": [dict(auth, manifest_hash="0" * 64)]},
+        {"tasks": [dict(group, authorization_use_id=other), action]},
+        {"tasks": [dict(group, request_snapshot=dict(group["request_snapshot"], purpose="OTHER")), action]},
+        {"tasks": [group, action, action]},
+        {"tasks": [group]},
+        *({"tasks": [group, dict(action, **{field: value})]} for field, value in (
+            ("tenant_id", other), ("work_id", other), ("parent_task_id", other), ("business_key", other),
+            ("postcondition_version", "improvement-v1"), ("request_hash", "0" * 64), ("kind", "GROUP"),
+            ("postcondition", dict(action["postcondition"], channel="OTA")),
+            ("request_snapshot", dict(action["request_snapshot"], resource_revision=2)),
+        )),
+    ):
+        execution = _effect(monkeypatch, state | change)["execution"]
+        assert (execution["live_channels"], execution["unfinished_channels"]) == ([], []), change
+
+    # 觀察期仍可查歷史版次；不能把最新提案改標為舊版來取得發布進度。
+    proposal["revision"] = 2
+    insight_repository.lock_observation_binding.return_value["revision"] = 2
+    for revision in (1, 2):
+        effect = _effect(monkeypatch, state, revision)
+        assert effect["proposal_revision"] == revision and effect["execution"]["live_channels"] == []
+
+
+def test_done_cannot_replace_an_item_receipt_or_readback(monkeypatch, readback_batch):
+    state = readback_batch
+    other = str(uuid4())
+    binding, work = state["publication_binding"], state["work"]
+    condition, = work["completion_conditions"]
+    proof, = state["evidence"]
+    group, action = sorted(state["tasks"], key=lambda t: t["kind"] == "ACTION")
+    for change in (
+        {"evidence": []},
+        *({"evidence": [dict(proof, **{field: value})]} for field, value in (
+            ("tenant_id", other), ("work_id", other), ("task_id", other), ("id", other),
+            ("source_account", other), ("environment", "PRODUCTION"), ("source_revision", "2"),
+            ("verified_at", None), ("external_ref", "ext-b"), ("payload_hash", None),
+            ("verifier_version", ""), ("evidence_type", "CHANNEL_PUBLICATION_MANUAL_REPORT"),
+        )),
+        {"publication_binding": dict(binding, items={})},
+        {"publication_binding": dict(binding, environment="PRODUCTION")},
+        {"publication_binding": dict(binding, events=[{"event_type": "execution.dispatch_started",
+            "payload": {"task_id": action["id"], "bound_account_id": other}}])},
+        {"work": dict(work, completion_conditions=[dict(condition, evidence_ref=other)])},
+        {"work": dict(work, completion_conditions=[dict(condition, satisfied=False)])},
+        {"work": dict(work, completion_record={"evidence_refs": [{"tenant_id": TENANT, "id": other}]})},
+        *({"tasks": [group, dict(action, **{field: value})]} for field, value in (
+            ("manifest_item_id", other), ("authorization_use_id", other), ("status", "FAILED"),
+            ("status", "UNKNOWN"), ("status", "WAITING"), ("status", "VERIFYING"),
+        )),
+    ):
+        execution = _effect(monkeypatch, state | change)["execution"]
+        assert (execution["live_channels"], execution["unfinished_channels"]) == ([], ["DIRECT"]), change
+
+
+def test_official_publications_keep_their_own_progress_and_time(monkeypatch, readback_batch):
+    pending = {"id": str(uuid4()), "channel": "DIRECT", "status": "PENDING",
+               "desired_version": "2", "observed_version": "1", "failure_reason": None}
+    live = dict(pending, id=str(uuid4()), channel="OTA", status="LIVE", observed_version="2")
+    state = dict(readback_batch, publications=[pending, live])
+    effect = _effect(monkeypatch, state)
+    assert effect == _effect(monkeypatch, dict(state, publication_binding=None))
+    execution = effect["execution"]
+    assert (execution["live_channels"], execution["unfinished_channels"]) == (["OTA"], ["DIRECT"])
+    assert execution["partial_execution"] is True and execution["effective_at"] == NOW
+    assert [p["publication_id"] for p in execution["channels"]] == [pending["id"], live["id"]]
+
+
+@pytest.mark.parametrize("second_channel", ["OTA", "DIRECT"])
+def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypatch, second_channel):
+    state = _approved_batch(monkeypatch, second_channel)
+    running, tasks = state["work"], state["tasks"]
+    case_id = running["case_id"]
+    by_item = {t["postcondition"]["item_id"]: t for t in tasks if t["kind"] == "ACTION"}
+    item_a, item_b = [by_item[k]["request_snapshot"] for k in sorted(by_item)]
+    direct_account, ota_account = item_a["account"], item_b["account"]
     # Aggregate: DONE+NEW preserves RUNNING rev 3; DONE+FAILED -> PARTIAL without borrowing proof; both DONE -> COMPLETED.
     ev_a_id, ev_b_id = str(uuid4()), str(uuid4())
     ev_a = _mk_readback_evidence(ev_a_id, by_item[item_a["item_id"]]["id"], direct_account, "ext-a", NOW)
@@ -706,6 +906,90 @@ def test_multi_item_managed_improvement_approval_and_partial_completion(monkeypa
     )
     assert done["status"] == "COMPLETED"
     assert {c["evidence_ref"] for c in done["completion_conditions"]} == {ev_a_id, ev_b_id}
+
+    def channels(work, executed, evidence):
+        proofs = [dict(e, tenant_id=TENANT, work_id=work["id"]) for e in evidence]
+        view = dict(state, work=work, tasks=executed, evidence=proofs)
+        result = _effect(monkeypatch, view)["execution"]
+        return result["live_channels"], result["unfinished_channels"], result["partial_execution"]
+
+    if second_channel == "OTA":
+        assert channels(partial, p_tasks, [ev_a]) == (["DIRECT"], ["OTA"], True)
+        assert channels(done, t_list, [ev_a, ev_b]) == (["DIRECT", "OTA"], [], False)
+        assert channels(done, t_list[::-1], [ev_b, ev_a]) == (["DIRECT", "OTA"], [], False)
+        assert channels(done, t_list, [ev_a, dict(ev_b, source_revision="9")]) == (["DIRECT"], ["OTA"], True)
+    else:
+        assert channels(partial, p_tasks, [ev_a]) == ([], ["DIRECT"], True)
+        assert channels(done, t_list, [ev_a, ev_b]) == (["DIRECT"], [], False)
+        assert channels(done, t_list, [ev_a, dict(ev_b, task_id=ev_a["task_id"])]) == ([], ["DIRECT"], True)
+        assert channels(done, t_list, [dict(ev_b, source_account=direct_account), ev_a]) == ([], ["DIRECT"], True)
+
+    # 觀察已記錄時仍可能有分項待審，跨渠道和同渠道都須標記部分執行。
+    waiting = deepcopy(p_tasks)
+    next(t for t in waiting if t["id"] == ev_b["task_id"])["status"] = "WAITING"
+    pending = _run_aggregate_with_stub_repos(
+        tenant_id=TENANT, case_id=case_id, work_state={"work": deepcopy(running)},
+        tasks_state=waiting, evidence_state=[ev_a], now=NOW,
+    )
+    assert pending["status"] == "WAITING_EXTERNAL"
+    monkeypatch.setattr(InsightService, "get_observation_window", Mock(return_value={
+        "state": "RECORDED", "results": _pair_results(3, 7),
+    }))
+    effect = _effect(monkeypatch, dict(
+        state, work=pending, tasks=waiting, evidence=[dict(ev_a, tenant_id=TENANT, work_id=running["id"])],
+    ))
+    assert effect["execution"]["partial_execution"] is True
+    assert effect["execution"]["live_channels"] == (["DIRECT"] if second_channel == "OTA" else [])
+    assert effect["execution"]["unfinished_channels"] == [second_channel]
+    assert effect["execution"]["effective_at"] is None
+    assert effect["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
+    comparison, = effect["observation"]["comparisons"]
+    assert comparison["comparable"] is True and comparison["delta"] == 40
+    assert comparison["caveats"] == ["partial_execution"]
+
+
+@pytest.mark.parametrize("reversed_rows", [False, True])
+def test_review_reads_only_the_original_work_authorization(monkeypatch, reversed_rows):
+    wid, pid, active, other = (str(uuid4()) for _ in range(4))
+    proposal = {"id": pid, "work_id": wid, "case_id": str(uuid4()), "revision": 1,
+                "tenant_id": TENANT, "status": "DISCUSSING"}
+    work = {"work_type": "IMPROVEMENT", "authority_context": {
+        "execution_authorization_id": {"tenant_id": TENANT, "id": active}}}
+    group = {"kind": "GROUP", "postcondition_version": "service-revision-publication-v1"}
+    monkeypatch.setattr(insight_repository, "get_proposal", Mock(return_value=proposal))
+    monkeypatch.setattr(insight_repository, "classify_proposal_evidence_refs", Mock(return_value=([], [])))
+    monkeypatch.setattr(work_repository, "get_work", Mock(return_value=work))
+    monkeypatch.setattr(work_repository, "list_completion_evidence", Mock(return_value=[]))
+    monkeypatch.setattr(execution_repository, "list_tasks_for_work", Mock(return_value=[group]))
+    lookups = []
+
+    def execute(query, args):
+        if "FROM execution_authorization" not in query:
+            return _FakeResult(rows=[])
+        assert args[-2:] == (TENANT, wid)
+        selected = args[0] if len(args) == 4 else None
+        if selected:
+            assert args[1] == pid
+        lookups.append(selected)
+        rows = [(TENANT, key, wid, "improvement:batch", ["publication.update"], [], [], [], [],
+                 "0" * 64, None, NOW, {"authorization_id": key} if key == selected else None)
+                for key in (active, other)]
+        return _FakeResult(rows=rows[::-1] if reversed_rows else rows)
+
+    def read():
+        return insight_repository.read_proposal_execution_state(
+            SimpleNamespace(execute=execute), tenant_id=TENANT, proposal_id=pid)
+
+    state = read()
+    assert state["publication_binding"] == {"authorization_id": active}
+    assert {a["id"] for a in state["authorizations"]} == {active, other}
+    assert all(a["issued_at"] == NOW and "publication_binding" not in a for a in state["authorizations"])
+    proposal["revision"] = 2
+    assert read()["publication_binding"] is None
+    proposal["revision"] = 1
+    group.pop("postcondition_version")
+    assert read()["publication_binding"] is None
+    assert lookups == [active, None, None]
 
 
 def test_unmanaged_improvement_without_channel_safe_read():

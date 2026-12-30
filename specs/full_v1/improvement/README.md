@@ -73,6 +73,88 @@
   - 支援追查、撤權、跨店、稽核、原操作不重做與在途保留：**非 DB 單元測試**已涵蓋 `OPERATOR`／無 `context`／過期／離線／唯讀／跨店、未受管改善、錯配類型、缺 channel 安全讀取、多帳號同渠道狀態保留、`install.sql`/`uninstall.sql` 之 `approval_manager_retained(uuid)` 靜態契約、`WorkbenchAuthority.current` 移除直接 `JOIN store_membership`、`PostgresAuthorizationRepository._current` 唯讀轉傳／其他 authority 三參數契約／不吞 `TypeError`／PR #606 移除替身；**PG 案例**（含 `pg_proc`/權限、RLS 不放寬、`OPERATOR` 名冊不可讀、`VIEWER`/跨店回 `False`、`SET TRANSACTION READ ONLY` 正反預覽 vs 派送鎖列／binding 對照、批准後撤權／降級／撤權再授不復活／批准撤銷／主管到期、另一主管與 `OPERATOR` 派送、同版本 `DIRECT`+`OTA` 分項 `PARTIAL`、新 `service_version` 拒絕重發／提交／派送、決策類型錯配）已寫入 `test_improvement_end_to_end.py`（本機無 PG，略過不計通過；實跑結果以同候選 hosted `ci-full` `db-repository-tests` 為準）。`test_pg_review_digest` 為 mock 測試，不計 PG 證據。沿用 #566 通知復原，支援介面仍由母卡驗收。
   - 刪改清單與舊新結果：已刪除 `_pending_service_decision`、舊三段式 `item_id`、`store.metrics.plan` OR 分支及散落 `SERVICE_REVISION` 限制，未保留平行入口或降級斷言；外部渠道僅用 mock。
 
+## 成效查詢的受管發布進度 v1.4
+
+`FV1-UI-OPERATIONS-DEV-7` 以 `88d036d31ddf37421ce3c6acd5365c7d1120c4eb` 為基線。已核對 Codex 的
+`operations_624.scope_trial.diff`（SHA256 `af2db0bd492dd56c4c27545ceb8d3a80e22493e930be3dad061c558e542bcc07`）。
+這份差異以 `be109db444a05a65ee7d9ca9ba53247b24ecfd10` 為底，未併入該提交。僅取下列三個實作檔與
+`test_publication_decision.py` 的相關內容，再依現行發布與授權契約修訂。原卡 `FV1-UI-OPERATIONS` 從
+`services/application/journey.py` 呼叫 `review_improvement_effect` 的位置接回 J-12／J-13、UI-15 的
+HTTP、工作台、窄屏、鍵盤、瀏覽器與外部驗收。商家前置仍由 `FV1-UI-MERCHANT` 負責。
+
+### 讀取與判定
+
+1. `db/repository/insight_repository.py::read_proposal_execution_state` 依租戶、提案與 Work 讀取。
+   `_read_work_authorizations` 在同一次查詢保留完整清單供 `workflow.py::_rebuild_idempotent_result`
+   依原交辦快照重播，只有 `Work.authority_context.execution_authorization_id` 指向的同店、同工作授權
+   可取得內部 `publication_binding`。以原業務鍵串接 `improvement.launch_work`、`authorization.issue`、
+   `authorization_use` 與各 `authorization.item` 回執。查詢不消耗授權，驗證時整批讀取工作事件與可信外部參照。
+   - 原批准、授權簽發及消耗須依序發生。`authorization_use.used_at` 及分項回執的建立時間均須早於
+     執行授權、批准及決策的截止時間。未有回執時，僅在授權尚未到期且 `approval_manager_retained`
+     仍成立時顯示待派送渠道。派送前仍由工作台與授權服務重驗當下資格。
+   - 已有回執的批次依原批准版本和分項證據查回。日後到期、原批准主管離職或帳號到期，已讀回的渠道
+     仍列為上線，待審的渠道仍列為未完成。原決策須為最新 `APPROVED` 版本且雜湊相符，明確撤回生效後
+     不再用此批次推定渠道進度。
+   - 查詢者仍須為本店有效的 `MANAGER` 或 `OPERATOR`。由 migration `0014` 的 `own_membership` RLS
+     核對本人、登入與期限。`VIEWER` 不取得受管批次推導的渠道清單，正式發布列沿用原讀取規則。
+2. 初版限制來自 migration `0010` 的 `change_proposal`、`launch_improvement_work` 建立的
+   `work_context.purpose=change_proposal` 與 `PostgresWorkbenchRepository._review_improvement` 的派送契約。
+   目前只有 `publication_batch=true`、`DISCUSSING`、`revision=1` 可綁定這批次。
+   `revise_proposal` 或狀態更新推進版次後，即使內容相同也不能沿用初版進度。
+   `services/insights/workflow.py::review_improvement_effect` 仍按指定版本讀取觀察期，歷史查詢不轉用當前批次。
+3. `services/insights/review.py::build_effect_review` 保留公開呼叫方式，新增可省略的內部參數
+   `publication_binding`。`_review_authority` 取代原本掃過所有授權、任一政策授權即可改變模式的判斷。
+   未綁定的舊流程沿用原模式。授權模式描述原執行依據，撤回後仍保留歷史證據，但無法據此宣告渠道上線。
+4. 有正式 `channel_publication` 時，`execution.channels`、已上線與未完成清單完全依正式列。
+   無正式列時 `channels` 維持空陣列。`_managed_channel_progress` 核對原 GROUP、完整 manifest、政策版本、
+   ACTION、分項鍵、帳號及資源版本。常設授權的 GROUP 與 ACTION 均須指向原提案，商業決定則由原批准及交辦紀錄綁定。
+   `_item_read_back` 要求各自的派送回執、`DONE` 與 `item:<item_id>` 完成條件一致，沿用 execution 的
+   `extract_task_correlation_context` 及 `verify_stored_completion_evidence` 核對同一分項的帳號、環境、
+   來源版本與外部參照。只憑 Work 完成、提交成功、`UNKNOWN` 或已知審核中，均不能宣告上線。
+5. 同渠道每個必要分項均通過才列入 `live_channels`，其餘已確認歸屬的渠道列入 `unfinished_channels`。
+   各清單排序且去重。先計算分項進度再建立觀察比較。部分分項查回時，`execution.partial_execution`
+   為真，`RECORDED` 的每筆比較也帶 `partial_execution` 註記，即使分項屬於同一渠道。
+   這項註記本身不取消可比較的差值。上述情境若 Work 仍為 `WAITING_EXTERNAL` 且沒有正式發布列，
+   `effective_at` 仍為空，摘要維持 `EXECUTING_NOT_EFFECTIVE`。
+   不新增發布列、不派送、不新增費用或 Work。生效時間、摘要、觀察期控制、比較與
+   `OBSERVED_CHANGE_ONLY_NO_CAUSAL_CLAIM` 沿用原規則。已反查 `InsightService` 轉接、公開匯出、
+   應用查詢及交辦重播，未變更共用入口、HTTP 或資料表。
+
+### FV1-UI-OPERATIONS-DEV-7 驗收與證據（§0.7）
+
+`02998121` 只在基線加入重現案例。`0cf1d347` 選取隔離稿，`464981ce` 補原鍵及逐項核對，
+`d0cab6ff` 擴充既有 PG 案例，`66837688`、`86d0655b` 補齊反例與常設授權驗證。
+下列單元測試模擬儲存層與外部回應，實際呼叫成效查詢、聚合及證據驗證。PG 案例使用正式 migration、
+StoreSession、repository 與 worker，外部渠道為 mock。
+
+| Finding／驗收項 | 依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、版本與證據 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1 原鍵查回與部分進度 | `review_improvement_effect`、`build_effect_review` | 單渠道由兩個空清單變為 DIRECT 上線。跨渠道由兩個空清單變為 DIRECT 上線、OTA 未完成。同渠道一項失敗由空白變為 DIRECT 未完成，兩例均為部分完成 | 下方命令一在 `02998121` 三例失敗（exit 1），在 `86d0655b` 通過（exit 0） | 單元未連外 |
+| 2 原授權與完整分項 | `_read_work_authorizations`、`_review_authority`、`_managed_channel_progress` | 多授權交換順序仍取原授權，常設與商業批次皆有正例。相同渠道兩帳號須各自查回 | 命令二在 `86d0655b` 通過 43 項（exit 0） | 持久化另由命令四驗證 |
+| 3 錯置、錯版、跨店、撤回、正式列與觀察期 | `_item_read_back`、`test_publication_decision.py`、既有觀察期回歸 | 缺回執、錯帳號／環境／來源版本、借用他項、缺授權、歷史版次均不能新增上線判定。正式列有無批次資料結果相同 | 命令三在 `86d0655b` 通過 1,642 項（exit 0，含命令二） | 撤回及主管失效另由 PG 查核 |
+| 4 隔離 PG 重播 | `test_managed_improvement_workbench_decision_execution_and_guards_in_pg` | 單次提交後依原鍵查核未知、審核中、完成，另驗 OTA 完成與 DIRECT 失敗。每階段連查兩次比對派送、工作、嘗試、授權使用、發布、outbox、證據與費用筆數及金額 | 命令四在 `86d0655b` 本機 6 項略過（exit 0）。實跑結果以交審 PR 的 `db-repository-tests` 為準 | 本機未設定 `ENG02_ADMIN_DATABASE_URL`、`DATABASE_URL`，略過不計通過 |
+| 5 契約、刪改與交審 | 上述呼叫端、原授權判斷及接回界線 | 保留交辦重播需要的清單與既有觀察規則，移除受管模式對授權順序與其他批次的依賴 | `git diff --check 88d036d3`、`python3 scripts/validate_repository.py` 在 `86d0655b` 均 exit 0。最終 SHA 及快速檢查見原卡 handoff | 同版完整 CI、Claude2 獨審與合併以候選紀錄為準。正式供應商、上線及母卡外部驗收未執行 |
+
+#### PR #627 首輪退修
+
+Claude2 審查 `3a560cebef7a9c1476a45caae95dbd5eb8280a17`。下表承接該輪兩項退修。
+本輪交審 SHA、快速檢查與合併檢出 SHA 見原卡 handoff，完整檢查與獨審依該候選分別記錄。
+
+| 退修與驗收項 | 依據與修改位置 | 舊版重現與修正判準 | 命令、版本與結果 | 未驗項與限制 |
+| --- | --- | --- | --- | --- |
+| 1 批准到期、主管異動與查詢角色（驗收 1、2、3、4） | `insight_repository.py::_PUBLICATION_BINDING`、`services/organization/install.sql::approval_manager_retained`、`PostgresAuthorizationRepository.command` 與 `_child` | 舊 SQL 以查詢時鐘判定批准期限。以 `readback_batch` 呼叫 `_effect`，模擬到期後缺少 `publication_binding`，已完成的 DIRECT 由上線變空白（`05f27901`，原 SQL，斷言失敗 exit 1）。`85e04dae` 加入以資料庫時鐘跨過同一截止時間的回歸，要求已完成及待審結果不變，未送出者不能派送，撤回仍不顯示上線。另驗主管離職、帳號屆期與三種讀取角色。 | `4c77104f` 改採消耗時間及逐項回執。命令四本機 6 項略過（exit 0）。以 pglast 6.17 解析 psycopg 轉換後的兩種查詢（2／4 個參數，exit 0）。 | 舊版缺綁定為模擬，SQL 解析只驗語法。本機無 PG 連線，`test_managed_improvement_workbench_decision_execution_and_guards_in_pg` 以新候選 hosted PG16 實跑為準。 |
+| 2 部分執行缺少比較註記（驗收 1、3） | `review.py::build_effect_review`、`test_multi_item_managed_improvement_approval_and_partial_completion` | 以正式聚合產生 `WAITING_EXTERNAL`，提供已記錄的觀察結果。跨渠道及同渠道的比較原為空註記，修正後均為 `[partial_execution]`，保留可比較的 40 個百分點差值、未生效摘要及歸因限制。 | 命令二加 `-k multi_item_managed`，在 `3a560ceb` 加入新斷言後兩例失敗（exit 1），`05f27901` 兩例通過（exit 0）。 | 模擬儲存、觀察視窗讀取及外部回應，實際呼叫 `review_improvement_effect` 與 `_build_comparisons`。 |
+| 整體回歸與交審（驗收 1～5） | 保留原授權選取、正式發布、逐項證據與觀察期控制。移除比較完成後才覆寫部分執行狀態的順序，未改共用資格函式或派送路徑。 | `4c77104f` 重跑命令一、二、三，分別通過 3、43、1,642 項，含重疊案例。 | 上述命令、`py_compile`、`git diff --check 88d036d3`、`validate_repository.py`、`full_v1_inventory.py`、`check_secret_hygiene.py` 均 exit 0。 | 前版 `3a560ceb` 的完整流程 `52634495890` 因更新分支取消，未作為本版 PG 或完整 CI 證據。未操作真實渠道或部署。 |
+
+依表列順序重跑，從儲存庫根目錄設定 `PYTHONPATH=.` 並使用專案測試環境。
+
+```bash
+python -m pytest tests/full_v1/improvement/test_publication_decision.py -k 'single_channel_original_key_readback or multi_item_managed' -q --tb=short --disable-warnings
+python -m pytest tests/full_v1/improvement/test_publication_decision.py -q --tb=short --disable-warnings
+python -m pytest tests/full_v1/{improvement,execution,publication,workbench,authorization,application} tests/{insight,publication,workbench}_service_test.py -q --disable-warnings --tb=short
+python -m pytest tests/db/full_v1_improvement/test_improvement_end_to_end.py -q -rs --disable-warnings
+```
+
 ## 接回邊界與模組
 
 | 模組 | 職責 | 主要入口 |

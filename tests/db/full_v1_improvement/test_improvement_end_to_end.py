@@ -1347,6 +1347,22 @@ def test_improvement_two_item_aggregate_precheck_and_completion_in_pg(stores):
         ]
 
 
+def _effect_side_effects(conn, tenant):
+    """以同一店的持久紀錄核對查詢前後，包含尚未交給外部的派送。"""
+    return conn.execute(
+        """SELECT (SELECT count(*) FROM work WHERE tenant_id=%(tenant)s),
+                  (SELECT count(*) FROM execution_task WHERE tenant_id=%(tenant)s),
+                  (SELECT count(*) FROM execution_attempt WHERE tenant_id=%(tenant)s),
+                  (SELECT count(*) FROM authorization_use WHERE tenant_id=%(tenant)s),
+                  (SELECT count(*) FROM channel_publication WHERE tenant_id=%(tenant)s),
+                  (SELECT count(*) FROM outbox_event WHERE tenant_id=%(tenant)s),
+                  (SELECT count(*) FROM completion_evidence WHERE tenant_id=%(tenant)s),
+                  count(*), sum(amount_minor_units)
+           FROM business_fee_charge WHERE tenant_id=%(tenant)s""",
+        {"tenant": tenant},
+    ).fetchone()
+
+
 def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     stores, app_database_url, admin_database_url
 ):
@@ -1674,6 +1690,7 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         north["account"]: ota_connector,
         direct_account: direct_connector,
     }
+    p_child = next(t for t in policy_run["execution_tasks"] if t["kind"] == "ACTION")
     writes: list[tuple[str, str, str]] = []
     for conn_obj in connectors_by_account.values():
         orig_submit = conn_obj.submit_publication
@@ -1681,6 +1698,8 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         def _make_spy(orig):
             def _spy_submit(tenant, key, channel, *args, **kwargs):
                 writes.append((tenant, key, channel))
+                if key == p_child["business_key"]:
+                    kwargs["simulate_response_lost"] = True
                 return orig(tenant, key, channel, *args, **kwargs)
             return _spy_submit
 
@@ -1739,11 +1758,53 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         t_b, manager_actor, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=_uid(),
     )
 
+    def approve_managed(launch, wb, context):
+        decision = launch["decision"]
+        binding = {"decision_id": decision["id"], "if_match_revision": decision["revision"],
+                   "if_match_payload_hash": decision["payload_hash"]}
+        _, _, nonce = wb.request_decision_with_nonce(
+            t_a, launch["work"]["id"], _db_now(), decision["expires_at"],
+            actor=context.actor, binding=binding, context=context,
+        )
+        return wb.submit_decision(
+            t_a, decision["id"], _db_now(), "approve", decision["revision"], decision["payload_hash"],
+            approved_by=context.actor, verified_actor_ref="session:manager", nonce_id=nonce,
+            idempotency_key=_uid(), context=context,
+        )
+
+    def review_twice(launch, live, unfinished, *, partial=False, revision=1, reader=session):
+        sent = list(writes)
+        with reader.command(reader.switch(t_a)) as ctx:
+            before = _effect_side_effects(ctx.conn, t_a)
+            args = dict(tenant_id=t_a, proposal_id=launch["proposal"]["id"], revision=revision,
+                        now=(now + timedelta(minutes=5)).isoformat())
+            effect = ins.review_improvement_effect(ctx.conn, **args)
+            assert ins.review_improvement_effect(ctx.conn, **args) == effect
+            assert _effect_side_effects(ctx.conn, t_a) == before
+        assert sent == writes
+        execution = effect["execution"]
+        assert execution["work_id"] == launch["work"]["id"] and execution["channels"] == []
+        assert (execution["live_channels"], execution["unfinished_channels"]) == (live, unfinished)
+        assert execution["partial_execution"] is partial
+        assert effect["causality"] == "not_established"
+        assert effect["attribution_limit"] == "OBSERVED_CHANGE_ONLY_NO_CAUSAL_CLAIM"
+        assert effect["observation"]["comparisons"] == []
+        assert effect["observation"]["plan"] == (launch["observation_plan"] if revision == 1 else None)
+        return effect
+
+    initial = review_twice(policy_run, [], ["OTA"])
+    assert initial["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
+    assert initial["execution"]["effective_at"] is None
+    assert review_twice(approved_case, [], [])["summary_state"] == "AWAITING_DECISION"
+    with session.command(session.switch(t_b)) as ctx:
+        with pytest.raises(InsightError, match="PROPOSAL_NOT_FOUND"):
+            ins.review_improvement_effect(ctx.conn, tenant_id=t_b, proposal_id=policy_run["proposal"]["id"],
+                                          revision=1, now=now_iso)
+
     # Policy-authorized work (approved by manager_1): preview in SET TRANSACTION READ ONLY first,
     # then dispatch via OPERATOR and complete on readback.
     pw_id = policy_run["work"]["id"]
     p_auth_id = policy_run["authorization"]["id"]
-    p_child = next(t for t in policy_run["execution_tasks"] if t["kind"] == "ACTION")
     p_child_item_id = p_child["request_snapshot"]["item_id"]
     with repo_db.connect(app_database_url) as ro_conn:
         with ro_conn.transaction():
@@ -1769,23 +1830,45 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
                 (t_a, p_child["id"]),
             ).fetchone() == (None, None)
             assert ro_auth.repository.get_idempotency(t_a, p_use["id"], "item", p_child_item_id) is None
-    after_dispatch = wb_op.run_worker_tick(t_a, pw_id, _db_now())
-    assert after_dispatch["status"] == "WAITING_EXTERNAL"
-    assert writes == [(t_a, p_child["business_key"], "OTA")]
-    wb_op.run_worker_tick(t_a, pw_id, _db_now(add_seconds=10))
-    assert len(writes) == 1
+    # 回覆遺失與已知審核中分開查核，兩次重建 worker 都沿用原 ACTION。
+    assert p_child["business_key"] == f"improvement:pg-policy-1:{p_child_item_id}"
+    for delay, reason in ((0, "RESULT_UNKNOWN"), (120, "KNOWN_PENDING")):
+        waiting = wb_op.run_worker_tick(t_a, pw_id, _db_now(add_seconds=delay))
+        assert waiting["status"] == "WAITING_EXTERNAL" and waiting["waiting_external"]["waiting_reason"] == reason
+        assert writes == [(t_a, p_child["business_key"], "OTA")]
+        pending = review_twice(policy_run, [], ["OTA"])
+        assert pending["execution"]["evidence_refs"] == [] and pending["execution"]["effective_at"] is None
+        assert pending["observation"] == initial["observation"]
+        assert pending["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
     ota_connector.advance_review(t_a, p_child["business_key"], "LIVE_VERIFIED")
-    done_policy = wb_op.run_worker_tick(t_a, pw_id, _db_now(add_seconds=120))
+    done_policy = wb_op.run_worker_tick(t_a, pw_id, _db_now(add_seconds=240))
     assert done_policy["status"] == "COMPLETED"
-
+    assert writes == [(t_a, p_child["business_key"], "OTA")]
+    effect = review_twice(policy_run, ["OTA"], [])
+    assert effect["summary_state"] == "UPDATED_AWAITING_OBSERVATION"
+    assert effect["observation"] == initial["observation"]
+    assert effect["execution"]["authorization_mode"] == "STANDING_POLICY"
     with session.command(session.switch(t_a)) as ctx:
-        effect = InsightService().review_improvement_effect(
-            ctx.conn, tenant_id=t_a, proposal_id=policy_run["proposal"]["id"], revision=1,
-            now=(now + timedelta(minutes=3)).isoformat(),
+        attempts = execution_repository.list_attempts_for_task(ctx.conn, tenant_id=t_a, task_id=p_child["id"])
+        assert [a["attempt_kind"] for a in attempts] == ["DISPATCH", "RECONCILE", "RECONCILE"]
+        state = insight_repository.read_proposal_execution_state(
+            ctx.conn, tenant_id=t_a, proposal_id=policy_run["proposal"]["id"],
         )
-        assert effect["summary_state"] == "UPDATED_AWAITING_OBSERVATION"
-        assert effect["causality"] == "not_established"
-        assert effect["execution"]["authorization_mode"] == "STANDING_POLICY"
+        assert state["publication_binding"]["authorization_id"] == p_auth_id
+        assert state["publication_binding"]["use_id"] == p_use["id"]
+        proof, = state["evidence"]
+        assert proof["evidence_type"] == "CHANNEL_PUBLICATION_READBACK" and proof["task_id"] == p_child["id"]
+        assert [e["id"] for e in effect["execution"]["evidence_refs"]] == [proof["id"]]
+        # 即使內容未變，下一版也不能使用初版的發布進度。
+        original = state["proposal"]
+        revised = ins.revise_proposal(
+            ctx.conn, tenant_id=t_a, proposal_id=original["id"], expected_revision=1,
+            content_diff=original["content_diff"], cost_impact=original["cost_impact"],
+            shared_resource_impact=original["shared_resource_impact"], required_material=[],
+        )
+        assert revised["revision"] == 2
+    assert review_twice(policy_run, [], [], revision=2)["observation"]["state"] == "NOT_SCHEDULED"
+    assert review_twice(policy_run, [], [])["observation"] == initial["observation"]
 
     # Commercial decision: OPERATOR, missing context, and cross-store rejected.
     aw_id, a_dec = approved_case["work"]["id"], approved_case["decision"]
@@ -1896,33 +1979,28 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
         assert dispatch_auth.repository.get_idempotency(t_a, a_use["id"], "item", a_child_item_id) is not None
     wb_mgr2.run_worker_tick(t_a, aw_id, _db_now())
     assert writes[-1] == (t_a, a_child["business_key"], "OTA") and len(writes) == 2
+    assert review_twice(approved_case, [], ["OTA"])["summary_state"] == "EXECUTING_NOT_EFFECTIVE"
     ota_connector.advance_review(t_a, a_child["business_key"], "LIVE_VERIFIED")
     done_approved = wb_mgr2.run_worker_tick(t_a, aw_id, _db_now(add_seconds=120))
     assert done_approved["status"] == "COMPLETED"
     with session.command(session.switch(t_a)) as ctx:
-        eff_app = InsightService().review_improvement_effect(
-            ctx.conn, tenant_id=t_a, proposal_id=approved_case["proposal"]["id"], revision=1,
-            now=(now + timedelta(minutes=3)).isoformat(),
+        # 用正式 repository 加入同 Work 未消耗的另一筆政策授權，不得取代原商業決定。
+        auth_repo = PostgresAuthorizationRepository(ctx.conn, tenant_id=t_a, authority=auth_source)
+        unrelated = dict(policy_run["authorization"], id=_uid(), work_id=ref(t_a, aw_id),
+                         root_business_key="improvement:other-batch")
+        auth_repo.put_authorization(unrelated)
+        state = insight_repository.read_proposal_execution_state(
+            ctx.conn, tenant_id=t_a, proposal_id=approved_case["proposal"]["id"],
         )
-        assert eff_app["execution"]["authorization_mode"] == "COMMERCIAL_DECISION"
-        assert eff_app["causality"] == "not_established"
+        assert {a["id"] for a in state["authorizations"]} == {a_auth_id, unrelated["id"]}
+        assert state["publication_binding"]["authorization_id"] == a_auth_id
+    eff_app = review_twice(approved_case, ["OTA"], [])
+    assert eff_app["execution"]["authorization_mode"] == "COMMERCIAL_DECISION"
 
     # Same-version two-channel (DIRECT + OTA, both access_revision=1): approve -> OPERATOR dispatches ->
     # OTA DONE + DIRECT FAILED -> PARTIAL without borrowing evidence.
-    tcw_id, tc_dec = two_chan_case["work"]["id"], two_chan_case["decision"]
-    tc_binding = {
-        "decision_id": tc_dec["id"],
-        "if_match_revision": tc_dec["revision"],
-        "if_match_payload_hash": tc_dec["payload_hash"],
-    }
-    _, _, tc_nonce = wb_mgr.request_decision_with_nonce(
-        t_a, tcw_id, now_iso, tc_dec["expires_at"], actor=manager_actor, binding=tc_binding, context=mgr_ctx,
-    )
-    tc_running = wb_mgr.submit_decision(
-        t_a, tc_dec["id"], now_iso, "approve", tc_dec["revision"], tc_dec["payload_hash"],
-        approved_by=manager_actor, verified_actor_ref="session:mgr", nonce_id=tc_nonce,
-        idempotency_key=_uid(), context=mgr_ctx,
-    )
+    tcw_id = two_chan_case["work"]["id"]
+    tc_running = approve_managed(two_chan_case, wb_mgr2, mgr2_ctx)
     assert tc_running["status"] == "RUNNING" and tc_running["revision"] == 3
     tc_actions = {
         t["request_snapshot"]["channel"]: t
@@ -1943,6 +2021,22 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     assert "evidence_ref" not in conds[f"item:{direct_item['item_id']}"]
     tc_status = wb_mgr.get_work_status(t_a, tcw_id, context=mgr_ctx)
     assert tc_status["channels"] == {"DIRECT": "rejected", "OTA": "live"}
+    partial = review_twice(two_chan_case, ["OTA"], ["DIRECT"], partial=True)
+    assert partial["execution"]["work_status"] == "PARTIAL"
+    assert [e["id"] for e in partial["execution"]["evidence_refs"]] == [
+        conds[f"item:{ota_item['item_id']}"]["evidence_ref"]
+    ]
+    assert partial["observation"]["state"] == "NOT_SCHEDULED"
+    assert len(writes) == 4
+    with session.command(session.switch(t_a)) as ctx:
+        approval_repository.revoke_approval(
+            ctx.conn, tenant_id=t_a, revocation_id=_uid(), approval_id=a_approval_id,
+            revoked_by=manager_actor, reason="停止使用先前批准",
+            effective_at=ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat(),
+        )
+    revoked = review_twice(approved_case, [], [])
+    assert revoked["execution"]["evidence_refs"] == eff_app["execution"]["evidence_refs"]
+    assert revoked["observation"] == eff_app["observation"]
     writes_before_guards = len(writes)
 
     # Defer path cancels with zero tasks and zero external writes.
@@ -2002,31 +2096,20 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
     assert wb_mgr._repo.list_tasks_for_work(t_a, mm_work_id) == []
 
     # Approve revoke_case by manager_2 and demote_case by manager_3, then revoke/demote them -> zero dispatch.
-    rw_id, r_dec = revoke_case["work"]["id"], revoke_case["decision"]
-    _, _, r_nonce = wb_mgr2.request_decision_with_nonce(
-        t_a, rw_id, now_iso, r_dec["expires_at"], actor=manager_2_actor,
-        binding={"decision_id": r_dec["id"], "if_match_revision": r_dec["revision"], "if_match_payload_hash": r_dec["payload_hash"]},
-        context=mgr2_ctx,
-    )
-    wb_mgr2.submit_decision(
-        t_a, r_dec["id"], now_iso, "approve", r_dec["revision"], r_dec["payload_hash"],
-        approved_by=manager_2_actor, verified_actor_ref="session:mgr2", nonce_id=r_nonce,
-        idempotency_key=_uid(), context=mgr2_ctx,
-    )
-    dmw_id, dm_dec = demote_case["work"]["id"], demote_case["decision"]
-    _, _, dm_nonce = wb_mgr3.request_decision_with_nonce(
-        t_a, dmw_id, now_iso, dm_dec["expires_at"], actor=manager_3_actor,
-        binding={"decision_id": dm_dec["id"], "if_match_revision": dm_dec["revision"], "if_match_payload_hash": dm_dec["payload_hash"]},
-        context=mgr3_ctx,
-    )
-    wb_mgr3.submit_decision(
-        t_a, dm_dec["id"], now_iso, "approve", dm_dec["revision"], dm_dec["payload_hash"],
-        approved_by=manager_3_actor, verified_actor_ref="session:mgr3", nonce_id=dm_nonce,
-        idempotency_key=_uid(), context=mgr3_ctx,
-    )
+    rw_id, dmw_id = revoke_case["work"]["id"], demote_case["work"]["id"]
+    approve_managed(revoke_case, wb_mgr2, mgr2_ctx)
+    approve_managed(demote_case, wb_mgr3, mgr3_ctx)
     with session.command(session.switch(t_a)) as ctx:
         change_member(ctx, manager_2_id)
         change_member(ctx, manager_3_id, login=login, role="OPERATOR")
+    for inactive in (revoke_case, demote_case):
+        assert review_twice(inactive, [], [])["execution"]["effective_at"] is None
+    # 原批准主管離職不抹除已派送批次的逐項結果。查詢者仍須具備本店營運權限。
+    assert review_twice(two_chan_case, ["OTA"], ["DIRECT"], partial=True) == partial
+    operator = StoreSession(session.conn, organization_id=session.org, actor_id=operator_actor_id)
+    assert review_twice(two_chan_case, ["OTA"], ["DIRECT"], partial=True, reader=operator) == partial
+    viewer = StoreSession(session.conn, organization_id=session.org, actor_id=viewer_actor_id)
+    review_twice(two_chan_case, [], [], partial=True, reader=viewer)
     # Negative preview in SET TRANSACTION READ ONLY after approver revocation: False, no locks/writes.
     r_auth_id = wb_mgr._repo.get_work_row(t_a, rw_id)["authority_context"]["execution_authorization_id"]["id"]
     r_child = next(t for t in wb_mgr._repo.list_tasks_for_work(t_a, rw_id) if t["kind"] == "ACTION")
@@ -2089,22 +2172,45 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             wb.run_worker_tick(t_a, raw_id, _db_now())
     assert len(writes) == writes_before_guards
 
-    # Approver membership expiry after approval blocks approval_manager_retained and dispatch.
+    # 以同一個資料庫截止時間分別驗證批准到期與主管帳號到期，避免改寫不可變的批准紀錄。
     with session.command(session.switch(t_a)) as ctx:
         mgr4_now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0].astimezone(timezone.utc)
-        mgr4_expiry = mgr4_now + timedelta(seconds=4.0)
+        mgr4_expiry = mgr4_now + timedelta(seconds=12)
         change_member(ctx, manager_4_id, login=login, role="MANAGER", expires_at=mgr4_expiry)
+
+        def launch_expiring(label, deadline):
+            return ins.launch_improvement_work(
+                ctx.conn, business_key=f"improvement:pg-expiry-{label}", objective=f"Expiry {label}",
+                content_diff={"description": label}, commercial_commitment_change=True,
+                **dict(common, now=mgr4_now.isoformat(), expires_at=deadline,
+                       manifest_items=[dict(ota_item, expires_at=deadline)]),
+            )
+
+        completed, pending, unsent = (
+            launch_expiring(label, mgr4_expiry.isoformat()) for label in ("completed", "pending", "unsent")
+        )
+        member_completed = launch_expiring("member", expiry)
+
+    for launch in (completed, pending, unsent):
+        approve_managed(launch, wb_mgr, mgr_ctx)
+    for launch in (exp_mgr_case, member_completed):
+        approve_managed(launch, wb_mgr4, mgr4_ctx)
+    for launch, finish in ((completed, True), (member_completed, True), (pending, False)):
+        work_id = launch["work"]["id"]
+        waiting = wb_op.run_worker_tick(t_a, work_id, _db_now())
+        assert waiting["status"] == "WAITING_EXTERNAL"
+        assert waiting["waiting_external"]["waiting_reason"] == "KNOWN_PENDING"
+        if finish:
+            child, = [t for t in wb_op._repo.list_tasks_for_work(t_a, work_id) if t["kind"] == "ACTION"]
+            ota_connector.advance_review(t_a, child["business_key"], "LIVE_VERIFIED")
+            assert wb_op.run_worker_tick(t_a, work_id, _db_now())["status"] == "COMPLETED"
+    assert len(writes) == writes_before_guards + 3
+    writes_before_guards = len(writes)
+    completed_view = review_twice(completed, ["OTA"], [])
+    member_view = review_twice(member_completed, ["OTA"], [])
+    pending_view = review_twice(pending, [], ["OTA"])
+    assert review_twice(unsent, [], ["OTA"])["execution"]["evidence_refs"] == []
     emw_id, em_dec = exp_mgr_case["work"]["id"], exp_mgr_case["decision"]
-    _, _, em_nonce = wb_mgr4.request_decision_with_nonce(
-        t_a, emw_id, mgr4_now.isoformat(), em_dec["expires_at"], actor=manager_4_actor,
-        binding={"decision_id": em_dec["id"], "if_match_revision": em_dec["revision"], "if_match_payload_hash": em_dec["payload_hash"]},
-        context=mgr4_ctx,
-    )
-    wb_mgr4.submit_decision(
-        t_a, em_dec["id"], mgr4_now.isoformat(), "approve", em_dec["revision"], em_dec["payload_hash"],
-        approved_by=manager_4_actor, verified_actor_ref="session:mgr4", nonce_id=em_nonce,
-        idempotency_key=_uid(), context=mgr4_ctx,
-    )
     with session.command(session.switch(t_a)) as ctx:
         em_approval_id = ctx.conn.execute(
             """SELECT id::text FROM approval_record
@@ -2117,6 +2223,13 @@ def test_managed_improvement_workbench_decision_execution_and_guards_in_pg(
             time.sleep(0.1)
         time.sleep(0.1)
         assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (em_approval_id,)).fetchone()[0] is False
+    assert review_twice(completed, ["OTA"], []) == completed_view
+    assert review_twice(pending, [], ["OTA"]) == pending_view
+    assert review_twice(member_completed, ["OTA"], []) == member_view
+    assert review_twice(unsent, [], [])["execution"]["effective_at"] is None
+    assert review_twice(exp_mgr_case, [], [])["execution"]["effective_at"] is None
+    with pytest.raises(AuthorizationError):
+        wb_op.run_worker_tick(t_a, unsent["work"]["id"], _db_now())
     for wb in (wb_mgr, wb_op):
         with pytest.raises(AuthorizationError):
             wb.run_worker_tick(t_a, emw_id, (mgr4_expiry + timedelta(seconds=1)).isoformat())
