@@ -518,6 +518,10 @@ def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withd
 
 
 @pytest.mark.parametrize("query,passage,asked,about,support,status", [
+    ("Can I visit on Sunday?", "參觀時段\n週日休館。", "visit", "參觀",
+     dict(mention="參觀時段", relation="SAME", coverage="DENIED"), "FOUND"),
+    ("Can I visit on Sunday?", "參觀時段\n週一開放。", "visit", "參觀",
+     dict(mention="參觀時段", relation="SAME", coverage="UNSPECIFIED"), "NO_ANSWER"),
     # 前三步為 run 52131259880 對 st-en-crib-none 的回應。片段只寫加床，沒有寫嬰兒床。
     ("Is there a charge for a crib in the family room?",
      "Extra Beds\nAn extra bed in the family room costs USD 25 per night.",
@@ -533,7 +537,7 @@ def test_unsupported_subject_reaches_neither_channel(monkeypatch, query, passage
     """步驟 3 認為相符，但片段沒有寫出所問的名稱。佐證由替身回答，這裡不驗模型品質。"""
     texts = ["Slippers\nSlippers are provided in every room.", passage]
     outputs = dict(zip(STEPS, (judge_output("FOUND", [2]), judge_reviews([("", ""), (passage.split("\n")[1], "Yes")], "FOUND", [2]),
-                               dict(asked=asked, about=about, same="YES"), dict(target=asked, **support))))
+                               dict(asked=asked, about=about, same="YES"), dict(target=asked, coverage="STATED") | support)))
     assert _both_channels(monkeypatch, texts, lambda name, _: outputs[name], query) == (
         status, [passage] * (status == "FOUND"), int(status == "FOUND"), STEPS)
 
@@ -575,3 +579,15 @@ def test_text_reports_no_answer_when_nothing_is_retrieved(monkeypatch):
     connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response([])))
     body, written = _text_turn(monkeypatch, _access(mapping, channel="LINE"), connector, judged("FOUND", 1))
     assert (body, written) == (dict(status="NO_ANSWER", tool="knowledge.search"), [])
+
+
+def test_same_service_without_condition_check_is_not_evidence(monkeypatch):
+    """舊佐證只認出服務，未說明時段是否適用。兩個渠道均不得引用或寫入。"""
+    passage = "參觀時段\n週一開放。"
+    outputs = dict(zip(STEPS, (
+        judge_output("FOUND", [1]), judge_reviews([("週一開放。", "Yes")], "FOUND", [1]),
+        dict(asked="visit", about="參觀", same="YES"),
+        dict(target="visit", mention="參觀時段", relation="SAME"),
+    )))
+    assert _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], "Can I visit on Sunday?") == (
+        "UNKNOWN", [], 0, STEPS)
