@@ -1483,6 +1483,9 @@ def persist_external_conversation_close(
 
     # 收件前仍須核對來源綁定。只有可套用的收據才建立關單投影。
     current_thread = load_text_thread_state(conn, thread_id=thread_id)
+    if not current_thread["events"]:
+        # 讀取時容許尚無事件的主線，關單前仍須通過原本的 ConversationThread 契約。
+        _validate_thread(current_thread, adapter)
     _external_close_session(current_thread, adapter, envelope, session_id)
     close_binding: dict[str, Any] = {
         "tenant_id": tenant,

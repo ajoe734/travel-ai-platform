@@ -105,11 +105,13 @@ def test_interrupted_message_rollback_and_concurrent_recovery(conn, stores, app_
     with full_v1.store_transaction(conn, **store):
         session, account, conversation = room(conn, north, "WEB", thread, [north["case"]])
         event = inbound(north, session, 1)
-        message = Message(Subject(tenant, "WEB", "guest"), event["source_event_id"],
+        ids = IdentityIds(uid(), conversation, uid(), event["actor"]["actor_id"], uid(), uid())
+        append_verified_identity(conn, tenant_id=tenant, case_id=north["case"], ids=ids)
+        message = Message(Subject(tenant, "WEB", ids.subject_id), event["source_event_id"],
                           conversation, "", "hello", north["case"])
         payload = {
             "source": {"text": message.text},
-            "receipt": dict(tenant_id=tenant, channel="WEB", subject_id="guest",
+            "receipt": dict(tenant_id=tenant, channel="WEB", subject_id=ids.subject_id,
                             source_event_id=message.source_event_id, conversation_id=conversation,
                             case_id=message.case_id),
         }
@@ -127,8 +129,9 @@ def test_interrupted_message_rollback_and_concurrent_recovery(conn, stores, app_
                 raw_hash=capture["raw_hash"], event=event,
             ) == "CREATED"
 
+        resolver = PersistentIdentityResolver(connection, lambda subject: ids if subject == message.subject else None)
         return receive_inbound_message(
-            connection, resolver=PersistentIdentityResolver(connection, lambda _: None), message=message,
+            connection, resolver=resolver, message=message,
             inbox_event_id=uid(), processed_at=event["received_at"], before_processed=project, **capture,
         )
 
@@ -156,9 +159,12 @@ def test_interrupted_message_rollback_and_concurrent_recovery(conn, stores, app_
     with ThreadPoolExecutor(max_workers=2) as pool:
         attempts = [pool.submit(retry) for _ in range(2)]
         results = [attempt.result() for attempt in attempts]
-    assert sorted((r.outcome, r.inbox_event_id) for r in results) == [
+    recovered, duplicate = sorted(results, key=lambda r: r.outcome)
+    assert [(r.outcome, r.inbox_event_id) for r in (recovered, duplicate)] == [
         ("CREATED", original), ("DUPLICATE", original),
     ]
+    assert recovered.continuation == CaseView(tenant, north["case"], ids.traveler_id, (north["order"],), (north["work"],))
+    assert duplicate.continuation is None
     with full_v1.store_transaction(conn, **store):
         row, = outbox_inbox_repository.list_inbox_events(conn, tenant_id=tenant)
         assert (row["id"], row["processing_status"]) == (original, "PROCESSED")

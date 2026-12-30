@@ -50,7 +50,7 @@ def _receive(monkeypatch, *, result, mark=None, message=MESSAGE, payload=None, e
         monkeypatch.setattr(outbox_inbox_repository, "mark_inbox_processed", mark)
     payload = _payload(message) if payload is None else payload
     return receive_inbound_message(
-        object(), resolver=resolver or _resolver(), message=message, inbox_event_id="inbox-1",
+        object(), resolver=_resolver() if resolver is None else resolver, message=message, inbox_event_id="inbox-1",
         connector_account_id=None, environment=environment, producer=producer,
         raw_hash=_canonical_hash(payload), raw_payload=payload,
         processed_at="2026-12-20T00:00:00+00:00", before_processed=before_processed,
@@ -70,6 +70,8 @@ inbox_replay_cases = pytest.mark.parametrize(("outcome", "row", "expected", "err
     pytest.param("duplicate", dict(_RECEIVED, id=UUID(int=850)), None, _NO_ID, id="raw-uuid"),
     pytest.param("created", dict(_RECEIVED, id=""), None, _NO_ID, id="created-empty-id"),
     pytest.param("conflict", None, None, _NO_ID, id="conflict-missing-row"),
+    pytest.param("duplicate", {"id": None, "processing_status": "PROCESSED"}, None, _NO_ID, id="processed-null-id"),
+    pytest.param("duplicate", {"id": " ", "processing_status": "QUARANTINED"}, None, _NO_ID, id="quarantined-blank-id"),
     pytest.param("duplicate", {"id": STORED_ID}, None, _INELIGIBLE, id="missing-status"),
     pytest.param("duplicate", dict(_RECEIVED, processing_status="DEAD_LETTER"), None, _INELIGIBLE, id="dead-letter"),
     pytest.param("duplicate", dict(_RECEIVED, processing_status="OTHER"), None, _INELIGIBLE, id="unknown-status"),

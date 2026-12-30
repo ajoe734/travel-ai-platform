@@ -90,9 +90,10 @@ def _validate_receipt(
 
 
 def _inbox_replay(
-    result: InboxOutcome, *, event_name: str = "event",
+    result: InboxOutcome, *, event_name: Literal["event", "close event"] = "event",
 ) -> tuple[str, Literal["DUPLICATE", "CONFLICT"] | None]:
     """訊息與外部關單都只套用新收件或中斷的 RECEIVED，已隔離者不可重播。"""
+    # 先以 repository 契約取得原識別，連衝突與已處理的收據也不能拿重送 ID 代替。
     row = InboxOutcome.require_row(result)
     recorded_id = row["id"]
     if result.outcome == InboxOutcome.CONFLICT:

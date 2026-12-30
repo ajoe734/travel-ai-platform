@@ -573,6 +573,7 @@ def test_cross_channel_same_thread_date_change_revocation_and_external_close_pre
             RawWebhookRequest("WEB", "web", _signed_headers("WEB", close_body, timestamp=LATER), close_body, LATER),
             now=LATER,
         )
+
         def close(connection, envelope=close_env):
             return persist_external_conversation_close(
                 connection, adapter=web_adapter, envelope=envelope, thread_id=thread_id,
