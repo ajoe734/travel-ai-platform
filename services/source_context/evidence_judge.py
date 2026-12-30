@@ -375,14 +375,10 @@ class EvidenceJudge:
         reply = yield from self._ask(instructions, "evidence_subject_1_0", _SUBJECT, query, dict(passage=text), limit)
         if reply["same"] != "YES":
             return False
-        passage = _normalize_name(text)
-        asked = reply["asked"]
-        if _contains_name(passage, asked) or (_joined(asked) != asked and _contains_name(passage, _joined(asked))):
-            return True
-        # 名稱沒有出現在片段，可能是翻譯、同義詞或類別，也可能只是相近的東西，不能只憑上一步的結論採用。
+        # 名稱即使逐字相符，規定仍可能只適用於其他時段或條件。
         reply = yield from self._ask(_SUPPORT_CHECK, "evidence_support_1_0", _SUPPORT, query, dict(passage=text), limit)
         return (reply["relation"] in ("SAME", "CATEGORY") and reply["coverage"] in ("STATED", "DENIED")
-                and _contains_name(passage, reply["mention"]))
+                and _contains_name(_normalize_name(text), reply["mention"]))
 
     def _ask(self, instructions, name, schema, query, evidence, limit):
         """各步驟共用同一個時限，重驗授權的時間也計入。"""

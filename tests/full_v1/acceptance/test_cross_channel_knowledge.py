@@ -91,13 +91,15 @@ def consistent(status, supports):
             return judge_reviews([(item["text"], f"答案 {item['n'] if status == 'CONFLICT' else ''}")
                                   if item["n"] in (supports or ()) else ("", "") for item in sent["passages"]],
                                  status, supports)
-        return subject(sent)
+        return subject(name, sent)
     return reply
 
 
-def subject(sent, same="YES"):
-    """步驟 3 的回應。所問的事物就寫在片段中，不需要另行佐證。"""
-    return dict(asked=sent["passage"], about="", same=same)
+def subject(name, sent):
+    """模擬對象與規定均相符。"""
+    if name == "evidence_support_1_0":
+        return dict(target=sent["passage"], mention=sent["passage"], relation="SAME", coverage="STATED")
+    return dict(asked=sent["passage"], about="", same="YES")
 
 
 def _for_tenant(value, tenant_id):
@@ -368,8 +370,7 @@ def test_text_and_voice_share_the_formal_judge(monkeypatch, texts, status, liste
             (c["chunk"], c["chunk_hash"], c["citation"], c["mapping"]["source"], c["mapping"]["source_revision"],
              c["mapping"]["source_hash"]) for c in citations]
     steps = [body["text"]["format"]["name"] for body in sent["LINE"]]
-    assert steps == ["evidence_verdict_1_1", "evidence_reviews_1_0", "evidence_subject_1_0"][
-        :dict(FOUND=3, CONFLICT=1).get(status, 2)]
+    assert steps == STEPS[:dict(FOUND=4, CONFLICT=1).get(status, 2)]
     assert sent["LINE"] == sent["VOICE"] and results["LINE"] == results["VOICE"]
     assert (results["LINE"][0], [c[0] for c in results["LINE"][1]]) == (status, [texts[n - 1] for n in kept])
 
@@ -420,7 +421,7 @@ def test_recorded_judgements_through_both_channels(monkeypatch, channel, questio
     mapping = _make_mapping(channel=channel)
     chunks = [_make_chunk(mapping, chunk_id=f"c-{i}", content=text) for i, text in enumerate(texts)]
     connector = _build_connector(FakeMappingStore([[mapping]]), FakeTransport(_ok_response(chunks)))
-    client, _ = judge_client(lambda name, sent: outputs[name] if name in outputs else subject(sent))
+    client, _ = judge_client(lambda name, sent: outputs[name] if name in outputs else subject(name, sent))
     args = (_access(mapping, channel=channel), connector, EvidenceJudge(client, "synthetic", 5.0),
             dict(REQUEST, query=question))
     if channel == "VOICE":
@@ -491,8 +492,8 @@ def test_a_passage_that_contradicts_itself_reaches_neither_channel(monkeypatch, 
             for passage in (fact + other, other + fact):
                 outputs = dict(zip(STEPS, (judge_output("FOUND", [1]), judge_reviews([(fact, answer)], "FOUND", [1]))))
                 seen = _both_channels(monkeypatch, [passage],
-                                      lambda name, sent: outputs[name] if name in outputs else subject(sent), query)
-                assert seen == (status, [passage] * (status == "FOUND"), int(status == "FOUND"), STEPS[:3])
+                                      lambda name, sent: outputs[name] if name in outputs else subject(name, sent), query)
+                assert seen == (status, [passage] * (status == "FOUND"), int(status == "FOUND"), STEPS)
 
 
 WITHDRAWALS = {
@@ -504,7 +505,7 @@ WITHDRAWALS = {
 
 
 @pytest.mark.parametrize("withdraw", [None, *WITHDRAWALS])
-@pytest.mark.parametrize("after", [1, 2, 3])
+@pytest.mark.parametrize("after", [1, 2, 3, 4])
 def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withdraw, after):
     """第 after 次外送後才撤回、改版或到期。後面的步驟都不再送出問題與片段，兩個渠道都不得採用。"""
     def change(count, access):
@@ -514,7 +515,7 @@ def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withd
     status, cited, written, steps = _both_channels(
         monkeypatch, [CHECK_IN], consistent("FOUND", [1]), change=change)
     assert (status, len(cited), written) == (("UNKNOWN", 0, 0) if withdraw else ("FOUND", 1, 1))
-    assert steps == STEPS[:after if withdraw else 3]
+    assert steps == STEPS[:after if withdraw else 4]
 
 
 @pytest.mark.parametrize("query,passage,asked,about,support,status", [
@@ -550,7 +551,7 @@ def test_refused_numbers_reach_neither_channel(monkeypatch, step, supports, name
     refused = dict(verdict=dict(status=name, supports=supports))
     outputs = {STEPS[0]: refused if step == 1 else judge_output("FOUND", [1]),
                STEPS[1]: dict(judge_reviews([(CHECK_IN, "下午三點")], "FOUND", [1]), **(refused if step == 2 else {}))}
-    assert _both_channels(monkeypatch, [CHECK_IN], lambda name, sent: outputs[name] if name in outputs else subject(sent)) == (
+    assert _both_channels(monkeypatch, [CHECK_IN], lambda name, sent: outputs[name] if name in outputs else subject(name, sent)) == (
         "UNKNOWN", [], 0, STEPS[:step])
 
 
@@ -591,3 +592,21 @@ def test_same_service_without_condition_check_is_not_evidence(monkeypatch):
     )))
     assert _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], "Can I visit on Sunday?") == (
         "UNKNOWN", [], 0, STEPS)
+
+
+@pytest.mark.parametrize("query,asked", [("週日可以參觀嗎？", "參觀"), ("Can I visit on Sunday?", "visit")])
+@pytest.mark.parametrize("fact,answer,coverage,status", [
+    ("週一開放。", "Yes", "UNSPECIFIED", "NO_ANSWER"),
+    ("週日開放。", "Yes", "STATED", "FOUND"),
+    ("週日關閉。", "No", "DENIED", "FOUND"),
+])
+def test_subject_match_still_needs_applicable_conditions(monkeypatch, query, asked, fact, answer, coverage, status):
+    passage = "參觀時段\n" + fact
+    outputs = dict(zip(STEPS, (
+        judge_output("FOUND", [1]), judge_reviews([(fact, answer)], "FOUND", [1]),
+        dict(asked=asked, about="參觀", same="YES"),
+        dict(target=asked, mention="參觀時段", relation="SAME", coverage=coverage),
+    ), strict=True))
+    seen = _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], query)
+    assert seen[:3] == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"))
+    assert seen[3] == STEPS

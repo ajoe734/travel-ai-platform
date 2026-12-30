@@ -30,6 +30,8 @@ def steps(first, second=None, third=SUBJECT, fourth=None):
         if name == STEPS[2]:
             output = output if "same" in output else output[sent["passage"]]
             return output if fourth or output["asked"] else dict(output, asked=sent["passage"])
+        if name == STEPS[3] and fourth is None:
+            return dict(SUPPORT, mention=sent["passage"])
         return output
     return reply
 
@@ -74,11 +76,11 @@ def test_only_question_passages_and_numbers_reach_the_model():
     client, sent = judge_client(consistent("FOUND", [2]))
     result = turn(client)["result"]
     assert (result["status"], [c["chunk"] for c in result["citations"]]) == ("FOUND", [TEXTS[1]])
-    assert [c.kwargs for c in client.with_options.call_args_list] == [dict(timeout=pytest.approx(5.0, abs=0.5), max_retries=0)] * 3
+    assert [c.kwargs for c in client.with_options.call_args_list] == [dict(timeout=pytest.approx(5.0, abs=0.5), max_retries=0)] * 4
     whole = dict(version="1.0", question=REQUEST["query"], passages=[dict(n=1, text=TEXTS[0]), dict(n=2, text=TEXTS[1])])
-    # 最後一步只送準備引用的片段，其他片段的內容影響不到它。
+    # 最後兩步只送準備引用的片段，其他片段的內容影響不到它。
     assert [json.loads(args["input"]) for args in sent] == [
-        whole, whole, dict(version="1.0", question=REQUEST["query"], passage=TEXTS[1])]
+        whole, whole, *[dict(version="1.0", question=REQUEST["query"], passage=TEXTS[1])] * 2]
     citation = result["citations"][0]
     mapping = citation["mapping"]
     for args in sent:
@@ -95,8 +97,8 @@ def test_strict_schema_only_allows_this_rounds_numbers():
     client, sent = judge_client(consistent("FOUND", [2]))
     turn(client)
     formats = [args["text"]["format"] for args in sent]
-    assert [(item["type"], item["strict"], item["name"]) for item in formats] == [("json_schema", True, name) for name in STEPS[:3]]
-    first, second, third = (Draft202012Validator(item["schema"]) for item in formats)
+    assert [(item["type"], item["strict"], item["name"]) for item in formats] == [("json_schema", True, name) for name in STEPS]
+    first, second, third, fourth = (Draft202012Validator(item["schema"]) for item in formats)
     reviews = judge_reviews([("", "")] * 2, "NO_ANSWER", None)
     valid = (verdict("FOUND", 1), verdict("FOUND", 1, 2), verdict("NO_ANSWER"), verdict("CONFLICT", 1),
              verdict("CONFLICT", 1, 2), verdict("UNKNOWN"))
@@ -111,6 +113,7 @@ def test_strict_schema_only_allows_this_rounds_numbers():
     for item in (verdict("NO_ANSWER"), dict(reviews, reviews={"1": dict(fact="", answer="")}),
                  dict(reviews, reviews=dict(reviews["reviews"], **{"3": dict(fact="", answer="")}))):
         assert not second.is_valid(item)  # 每一筆片段都須核對，不得略過或多列
+    assert fourth.is_valid(SUPPORT) and not fourth.is_valid(dict(SUPPORT, coverage="MAYBE"))
     assert third.is_valid(SUBJECT) and not third.is_valid(dict(SUBJECT, same="MAYBE"))
     assert not third.is_valid(dict(SUBJECT, supports=[1]))
 
@@ -149,7 +152,7 @@ FACT = ("入住時間為下午三點。", "下午三點")
 def test_steps_must_agree_before_a_passage_is_cited(first, facts, second, expected, asked):
     seen, names = judge(steps(judge_output(*first), judge_reviews(facts, *second)))
     assert seen == expected
-    assert names == [*STEPS[:2], *[STEPS[2]] * (asked - 2)]
+    assert names == [*STEPS[:2], *STEPS[2:] * (asked - 2)]
 
 
 def test_passage_about_something_else_is_not_cited():
@@ -164,7 +167,7 @@ def test_passage_about_something_else_is_not_cited():
             ({texts[0]: other, texts[1]: same}, [2], EvidenceVerdict("FOUND", (2,), (texts[1],))),
             ({texts[0]: same, texts[1]: same}, [2], EvidenceVerdict("CONFLICT", (2, 1)))):
         seen, names = judge(steps(verdict("NO_ANSWER"), judge_reviews(facts, "FOUND", supports), third), texts)
-        assert (seen, len(names)) == (expected, 4)
+        assert (seen, len(names)) == (expected, 4 + sum(item["same"] == "YES" for item in third.values()))
 
 
 def test_fact_must_come_from_the_cited_passage():
@@ -207,32 +210,32 @@ def test_reviews_with_refused_numbers_are_unknown(name, supports, first):
 BED = "Extra Beds\nAn extra bed in the family room costs USD 25 per night."
 
 
-@pytest.mark.parametrize("passage,asked,support,expected,asked_again", [
+@pytest.mark.parametrize("passage,asked,support,expected", [
     # 名稱沒有寫在片段中，步驟 3 仍稱相符。另行確認是不同的東西時不引用。
-    (BED, "charge for a crib", dict(mention="extra bed", relation="OTHER"), "NO_ANSWER", True),
-    (BED, "", dict(mention="extra bed", relation="OTHER"), "NO_ANSWER", True),
+    (BED, "charge for a crib", dict(mention="extra bed", relation="OTHER"), "NO_ANSWER"),
+    (BED, "", dict(mention="extra bed", relation="OTHER"), "NO_ANSWER"),
     # 稱為相符卻指不出片段中的名稱，也不算佐證。
-    (BED, "crib", dict(mention="", relation="SAME"), "NO_ANSWER", True),
-    (BED, "crib", dict(mention="crib", relation="CATEGORY"), "NO_ANSWER", True),
+    (BED, "crib", dict(mention="", relation="SAME"), "NO_ANSWER"),
+    (BED, "crib", dict(mention="crib", relation="CATEGORY"), "NO_ANSWER"),
     # 子字串不能讓同名檢查跳過佐證，也不能冒充抄錄的名稱。
-    ("Cottage rental\nA cottage costs USD 90.", "cot", dict(mention="Cottage", relation="OTHER"), "NO_ANSWER", True),
-    ("Cottage rental\nA cottage costs USD 90.", "crib", dict(mention="cot"), "NO_ANSWER", True),
-    ("A cot.\nRental costs USD 5.", "cot", None, "FOUND", False),
-    ("Checkout hours\nCheckout ends at noon.", "check out", None, "FOUND", False),
+    ("Cottage rental\nA cottage costs USD 90.", "cot", dict(mention="Cottage", relation="OTHER"), "NO_ANSWER"),
+    ("Cottage rental\nA cottage costs USD 90.", "crib", dict(mention="cot"), "NO_ANSWER"),
+    ("A cot.\nRental costs USD 5.", "cot", dict(mention="cot"), "FOUND"),
+    ("Checkout hours\nCheckout ends at noon.", "check out", dict(mention="Checkout"), "FOUND"),
     # 同義詞、類別與翻譯不要求字面相同。
-    ("Cots\nA cot can be added for USD 5.", "crib", dict(mention="Cots", relation="SAME"), "FOUND", True),
-    ("寵物規定\n寵物每晚加收五百元。", "狗", dict(mention="寵物", relation="CATEGORY"), "FOUND", True),
-    ("嬰兒床\n嬰兒床每晚五百元。", "charge for a crib", dict(mention="嬰兒床", relation="SAME"), "FOUND", True),
-    # 片段已寫出名稱時不另外送出。大小寫、空白與全形不影響。
-    ("Cribs\nA ＣＲＩＢ costs USD 5.", "a crib", None, "FOUND", False),
+    ("Cots\nA cot can be added for USD 5.", "crib", dict(mention="Cots", relation="SAME"), "FOUND"),
+    ("寵物規定\n寵物每晚加收五百元。", "狗", dict(mention="寵物", relation="CATEGORY"), "FOUND"),
+    ("嬰兒床\n嬰兒床每晚五百元。", "charge for a crib", dict(mention="嬰兒床", relation="SAME"), "FOUND"),
+    # 直接命中仍須核對。大小寫、空白與全形不影響。
+    ("Cribs\nA ＣＲＩＢ costs USD 5.", "a crib", dict(mention="a crib"), "FOUND"),
 ])
-def test_unnamed_subject_needs_separate_support(passage, asked, support, expected, asked_again):
+def test_each_subject_needs_separate_support(passage, asked, support, expected):
     fact = passage.split("\n")[1]
     reply = steps(verdict("FOUND", 1), judge_reviews([(fact, "Yes")], "FOUND", [1]),
-                  dict(SUBJECT, asked=asked), dict(SUPPORT, **(support or {})))
+                  dict(SUBJECT, asked=asked), dict(SUPPORT, **support))
     seen, names = judge(reply, [passage])
     assert seen == (EvidenceVerdict("FOUND", (1,), (fact,)) if expected == "FOUND" else EvidenceVerdict(expected))
-    assert names == STEPS[:4 if asked_again else 3]
+    assert names == STEPS
 
 
 @pytest.mark.parametrize("question,passage,asked,mention", [
@@ -335,11 +338,12 @@ def test_time_limit(monkeypatch, timeout, deadline, sent):
         assert client.mock_calls == []
     else:
         assert complete(ask, "問題", evidence, deadline=deadline) == EvidenceVerdict("FOUND", (1,), (TEXTS[1],))
-        assert [c.kwargs for c in client.with_options.call_args_list] == [dict(timeout=sent, max_retries=0)] * 3
+        assert [c.kwargs for c in client.with_options.call_args_list] == [dict(timeout=sent, max_retries=0)] * 4
     assert evidence == before
 
 
-@pytest.mark.parametrize("seconds,timeouts", [(2.1, [2.0]), (1.5, [2.0, 0.5]), (0.7, [2.0, 1.3, 0.6]), (0.6, [2.0, 1.4, 0.8])])
+@pytest.mark.parametrize("seconds,timeouts", [(2.1, [2.0]), (1.5, [2.0, 0.5]), (0.7, [2.0, 1.3, 0.6]), (0.6, [2.0, 1.4, 0.8, 0.2]),
+                                             (0.4, [2.0, 1.6, 1.2, 0.8])])
 def test_steps_share_one_deadline(monkeypatch, seconds, timeouts):
     """每一步只能使用剩餘時間。逾時的回應不採用，也不再送出下一步。"""
     clock = [1000.0]
@@ -352,7 +356,7 @@ def test_steps_share_one_deadline(monkeypatch, seconds, timeouts):
 
     client, _ = judge_client(late)
     ask, evidence = EvidenceJudge(client, "synthetic", 5.0), dict(citations=[dict(chunk=TEXTS[1])])
-    if seconds * 3 <= 2:
+    if seconds * 4 <= 2:
         assert complete(ask, "問題", evidence, deadline=1002.0).status == "FOUND"
     else:
         with pytest.raises(TimeoutError):
@@ -439,7 +443,7 @@ def test_unselected_passage_can_contradict_the_answer(about, reverse):
     reply = steps(verdict("FOUND", chosen), judge_reviews(facts, "FOUND", [chosen]),
                   {FACT[0]: SUBJECT, other: dict(SUBJECT, same=about)})
     seen, names = judge(reply, texts)
-    assert len(names) == 4
+    assert names == STEPS + STEPS[2:4 if about == "YES" else 3]
     assert seen == (EvidenceVerdict("CONFLICT", (1, 2)) if about == "YES" else
                     EvidenceVerdict("FOUND", (chosen,), (FACT[0],)))
 
@@ -474,7 +478,7 @@ def test_each_passage_is_checked_alone_at_most_once():
                   {FACT[0]: SUBJECT, other: dict(SUBJECT, same="NO")})
     seen, names = judge(reply, (FACT[0], other))
     assert seen == EvidenceVerdict("FOUND", (1,), (FACT[0],))
-    assert names == [*STEPS[:2], STEPS[2], STEPS[2]]
+    assert names == [*STEPS, STEPS[2]]
 
 
 @pytest.mark.parametrize("passage,fact,expected", [
@@ -490,7 +494,7 @@ def test_inference_is_not_a_stated_fact(passage, fact, expected):
     reply = steps(verdict("FOUND", 1), judge_reviews([(fact, "Yes")], "FOUND", [1]))
     seen, names = judge(reply, (passage,))
     assert seen == (EvidenceVerdict("FOUND", (1,), (fact,)) if expected == "FOUND" else EvidenceVerdict("NO_ANSWER"))
-    assert names == list(STEPS[:3 if expected == "FOUND" else 2])
+    assert names == list(STEPS[:4 if expected == "FOUND" else 2])
 
 
 @pytest.mark.parametrize("second,kept", [("YES", (1, 2)), ("NO", (1,))])
@@ -504,9 +508,9 @@ def test_independent_parts_of_question_keep_only_confirmed_sources(second, kept)
     assert complete(EvidenceJudge(client, "synthetic", 5.0), query, evidence) == EvidenceVerdict(
         "FOUND", kept, tuple(passages[n - 1] for n in kept))
     assert [json.loads(body["input"]) for body in sent[2:]] == [
-        dict(version="1.0", question=query, passage=p) for p in passages]
-    assert all("獨立回答其中一項" in body["instructions"] for body in sent[2:])
-    for body in sent[2:]:
+        dict(version="1.0", question=query, passage=p) for p in passages for _ in range(1 + (third[p]["same"] == "YES"))]
+    assert all("獨立回答其中一項" in body["instructions"] for body in sent[2::2])
+    for body in sent[2::2]:
         assert "逐一比對所有子問" in body["instructions"]
         assert "只看這一筆 passage 能否得知 question 的答案" not in body["instructions"]
 
@@ -520,8 +524,8 @@ def test_independent_parts_distinguish_unmet_threshold_from_other_offer():
     evidence = dict(citations=[dict(chunk=p) for p in passages])
     result = complete(EvidenceJudge(client, "synthetic", 5.0), "身高一百四十公分可以參加攀岩體驗嗎？", evidence)
     assert result == EvidenceVerdict("FOUND", (1,), (passages[0],))
-    assert len(sent) == 4
-    for body in sent[2:]:
+    assert len(sent) == 5
+    for body in sent[2::2]:
         assert "未達門檻" in body["instructions"]
         assert "判斷的是能否作答" in body["instructions"]
         assert "其他對象" in body["instructions"]
