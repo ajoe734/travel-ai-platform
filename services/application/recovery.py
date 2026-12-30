@@ -6,18 +6,24 @@ from typing import TYPE_CHECKING
 from uuid import UUID
 
 from db.repository.errors import VersionConflict
-from db.repository.execution_repository import get_execution_task
+from db.repository.execution_repository import get_execution_task, list_tasks_for_work
 from db.repository.ops_repository import assemble_trace, recovery_backlog
 from db.repository.work_repository import get_work
+from services.authorization.canonical_json import payload_hash
 from services.delivery.orders import CONTRACT
 from services.delivery.receipt_replay import NOTIFICATION_OPERATION
 from services.delivery.service import review
 from services.execution.policy import SENT_OPEN
 from services.fulfillment.errors import FulfillmentError
+from services.ops.recovery import RecoveryWorker
 from services.organization.effective_scope import ResourceKind
+from services.publication import schedule, worker as publications
+from services.workbench.repository import parse_managed_publication_item_id
+from services.workbench.service import WorkbenchService
 from services.workbench.errors import VersionConflictError, WorkNotFoundError
 
 from .booking import BookingAuthority
+from .connection import connections
 from .http import AuthenticatedContext, InvalidApplicationRequest, _HttpError, require_store_session, store_session_time
 from .journey import _request, _save
 
@@ -51,7 +57,7 @@ class Recovery:
     context: AuthenticatedContext
     refresh: Callable
 
-    def require(self, conn, work=None, *, manager=False):
+    def require(self, conn, work=None, *, manager=False, write=False):
         if not self.refresh or not self.store.threads:
             raise PermissionError
         if work and self.store.threads.authorize(conn, self.context, work, "work.trace") is not True:
@@ -62,7 +68,7 @@ class Recovery:
             with self.store.session(self.context):
                 pass
         require_store_session(conn, self.context, self.store.repository, self.store.environment,
-                              write=manager, manager=manager)
+                              write=write or manager, manager=manager)
 
     def task(self, conn, task_id, *, original=None):
         task = get_execution_task(conn, tenant_id=self.context.tenant_id, task_id=task_id)
@@ -105,6 +111,7 @@ class Recovery:
             detail = dict(task_id=task["id"], work_id=work, operation=task["operation"], status=task["status"],
                           revision=task["revision"], attempts=attempts, fees=_fees(conn, tenant, work),
                           available_actions=[])
+            detail["source"] = _source(task, self.store.environment)
             try:
                 action, _ = self.prepare(command, task)
             except (PermissionError, WorkNotFoundError, VersionConflictError, FulfillmentError, ValueError):
@@ -198,6 +205,8 @@ class Recovery:
             action, run = self.notification(command, task)
         elif task["status"] not in SENT_OPEN:
             return None, None
+        elif operation == "publication.update":
+            run = Publication(self, task["work_id"], task).prepare(command)
         elif operation in ("booking.create", "aftercare.refund") and task["status"] != "VERIFYING":
             service = self.store.booking if operation == "booking.create" else self.store.refunds
             if not service:
@@ -214,6 +223,8 @@ class Recovery:
         conn, work, snapshot = command.conn, task["work_id"], task["request_snapshot"]
         if task["operation"] == NOTIFICATION_OPERATION:
             self.delivery_route(conn, task)
+        elif task["operation"] == "publication.update":
+            Publication(self, work, task).account(command, task, "publication.read")
         elif task["operation"] == "booking.create":
             booking = self.store.booking
             if not booking:
@@ -308,3 +319,220 @@ class _Resend:
         recovery.require(conn, task["work_id"], manager=True)
         self.send = self.delivery.send
         return True
+
+
+def _source(task, environment):
+    """即使來源失聯也只呈現耐久任務中的帳號。不得用目前替代帳號改寫歷史。"""
+    data, operation = task["request_snapshot"], task["operation"]
+    if operation == "booking.create":
+        account = data.get("quote", {}).get("inventory_source", {}).get("account", {}).get("id")
+    elif operation == "aftercare.refund":
+        account = data.get("plan", {}).get("source", {}).get("connector")
+    elif operation == NOTIFICATION_OPERATION:
+        account = data.get("connector_account_id")
+    elif operation in ("publication.update", "publication.read"):
+        account = data.get("account")
+    else:
+        return None
+    if not isinstance(account, str) or not account:
+        return None
+    return dict(account_id=account, environment=data.get("environment", environment))
+
+
+def _scheduled(task):
+    return "publication_id" in task["request_snapshot"]
+
+
+def _group_dispatch(command, task, environment):
+    """工作台 GROUP 沒有獨立發布單。原批准分項及派送事件必須同時指向這筆嘗試。"""
+    item = task["request_snapshot"]
+    if (not task["parent_task_id"] or task["postcondition_version"] != "service-revision-publication-v1"
+            or item.get("operation") != task["operation"] or payload_hash(item) != task["request_hash"]):
+        return False
+    row = command.conn.execute("""
+        SELECT w.work_type,g.business_key
+          FROM execution_task t
+          JOIN work w ON (w.tenant_id,w.id)=(t.tenant_id,t.work_id)
+          JOIN execution_task g ON (g.tenant_id,g.work_id,g.id)=(t.tenant_id,t.work_id,t.parent_task_id)
+          JOIN authorization_use u ON (u.tenant_id,u.root_task_id,u.id)=(g.tenant_id,g.id,g.authorization_use_id)
+         WHERE t.tenant_id=%(tenant)s AND t.work_id=%(work)s AND t.id=%(task)s
+           AND t.kind='ACTION' AND t.operation='publication.update' AND t.business_key=%(key)s
+           AND t.request_hash=%(hash)s AND t.revision=%(revision)s
+           AND g.kind='GROUP' AND g.parent_task_id IS NULL AND g.operation=t.operation
+           AND g.business_key=u.root_business_key AND g.request_snapshot->'target_id'=t.request_snapshot->'resource_ref'
+           AND g.request_hash=u.request_hash AND t.authorization_use_id=u.id
+           AND t.manifest_item_id=t.request_snapshot->>'item_id'
+           AND g.request_snapshot->'work_id'=jsonb_build_object('tenant_id',t.tenant_id,'id',t.work_id)
+           AND EXISTS (
+               SELECT FROM jsonb_array_elements(g.request_snapshot->'manifest_items') AS approved(item)
+               WHERE approved.item=t.request_snapshot)
+           AND NOT EXISTS (SELECT FROM channel_publication p
+                           WHERE p.tenant_id=t.tenant_id AND p.business_key=t.business_key)
+           AND EXISTS (
+               SELECT FROM execution_attempt AS a JOIN work_event e
+                 ON (e.tenant_id,e.work_id)=(t.tenant_id,t.work_id)
+                AND e.event_type='execution.dispatch_started' AND e.schema_version='1.0'
+                AND e.payload->>'task_id'=t.id::text AND e.payload->>'attempt_id'=a.id::text
+                AND e.payload->>'business_key'=t.business_key AND e.payload->>'bound_account_id'=%(account)s
+                AND e.payload->>'bound_environment'=%(environment)s
+                WHERE (a.tenant_id,a.task_id)=(t.tenant_id,t.id)
+                  AND a.attempt_kind='DISPATCH' AND a.request_hash=t.request_hash)
+        """, dict(tenant=command.tenant, work=task["work_id"], task=task["id"], key=task["business_key"],
+                  hash=task["request_hash"], revision=task["revision"], account=item["account"],
+                  environment=environment)).fetchone()
+    if not row:
+        return False
+    kind, root = row
+    if kind == "IMPROVEMENT":
+        parse_managed_publication_item_id(item.get("item_id"), channel=item["channel"], account=item["account"])
+        return task["business_key"] == f"{root}:{item['item_id']}"
+    return (kind == "SERVICE_REVISION"
+            and task["business_key"] == f"publication.update:{task['work_id']}:{item['channel'].lower()}")
+
+
+@dataclass
+class Publication:
+    """查核只認原 ACTION。排程由 publication.worker 領取，一般操作由 RecoveryWorker 領取。"""
+    recovery: Recovery
+    work: str
+    original: dict | None = None
+    resolved: dict = field(default_factory=dict, init=False)
+
+    def require(self, conn, task, operation, connector):
+        store, context = self.recovery.store, self.recovery.context
+        if (task["work_id"] != self.work or task["tenant_id"] != context.tenant_id or task["kind"] != "ACTION"
+                or self.original and operation != "publication.read"
+                or store.threads.authorize(conn, context, self.work, operation) is not True):
+            raise PermissionError
+        store.threads.require_provider(conn, context, operation, connector)
+        self.recovery.require(conn, self.work, manager=self.original is not None, write=True)
+        if store.onboarding.connectors.get(task["request_snapshot"]["account"]) is not connector:
+            raise PermissionError
+
+    def account(self, command, task, operation):
+        store, context = self.recovery.store, self.recovery.context
+        plan = task["request_snapshot"]
+        account = identifier(plan.get("account"))
+        command.bind(ResourceKind.TOOL_ACCOUNT, account)
+        connector = store.onboarding.connectors.get(account)
+        if (not connector or payload_hash(plan) != task["request_hash"]
+                or store.threads.authorize(command.conn, context, self.work, operation) is not True):
+            raise PermissionError
+        accounts = connections(command, context, store, target=account)["accounts"]
+        if (len(accounts) != 1 or accounts[0]["account_id"] != account or accounts[0]["channel"] != plan.get("channel")
+                or not any(op["operation"] == operation and not op["gaps"]
+                           and (operation == "publication.read" or op.get("publication_enabled") is True)
+                           for op in accounts[0]["operations"])):
+            raise PermissionError
+        self.require(command.conn, task, operation, connector)
+        return connector, accounts[0]
+
+    def prepare(self, command):
+        task = self.original
+        if _scheduled(task):
+            if not self.recovery.store.selected_store:
+                raise PermissionError
+            self.in_flight(command, task)
+            connector, _ = self.account(command, task, "publication.read")
+            return partial(self.tick, connector)
+        connector, account = self.account(command, task, "publication.read")
+        if not any(item["task_id"] == task["id"] and item["work_id"] == self.work
+                   and item["operation"] == task["operation"] and item["task_status"] == task["status"]
+                   and item["source_status"] in ("UNKNOWN", "DISPATCHING", "PENDING")
+                   for item in account["affected_works"]) and not _group_dispatch(command, task, account["environment"]):
+            raise PermissionError
+        return partial(self.reconcile, connector, store_session_time(command.conn, self.recovery.context).isoformat())
+
+    def reconcile(self, connector, now):
+        store, context = self.recovery.store, self.recovery.context
+        worker = RecoveryWorker(store.repository._connection_factory, actor_id=context.actor["actor_id"],
+                                connector=connector, policies=store.operation_policies)
+
+        def after_quota(conn):
+            self.require(conn, self.original, "publication.read", connector)
+            self.recovery.guard_claim(self.original, conn)
+
+        worker._storage = _CheckedAttempts(worker._storage, after_quota)
+        result = worker.reconcile_task(context.tenant_id, self.original["id"], holder="support", now=now)
+        if result and (result.get("action") == "BLOCK" or result.get("outcome") == "LEASE_CONTENDED"):
+            raise VersionConflictError("原發布來源或查核條件已變更")
+
+    def in_flight(self, command, task):
+        current, row, _, _, due, now = schedule.load(command, self.original["id"])
+        if (task["id"] != self.original["id"] or current["revision"] != self.original["revision"]
+                or current["request_hash"] != self.original["request_hash"] or current["work_id"] != self.work
+                or current["business_key"] != self.original["business_key"] or current["status"] not in SENT_OPEN
+                or row["status"] not in ("PENDING", "UNKNOWN", "DISPATCHING") or due > now):
+            raise VersionConflictError("排程目前無待查的原操作")
+
+    def authorize(self, command, work, task, operation, now):
+        if (not work or work["tenant_id"] != command.tenant or work["id"] != self.work
+                or task["request_snapshot"].get("environment") != self.recovery.store.environment
+                or operation not in {"publication.update", "publication.read"}):
+            raise PermissionError
+        if self.original:
+            if operation != "publication.read":
+                raise PermissionError
+            self.in_flight(command, task)
+        connector, _ = self.account(command, task, operation)
+        plan = task["request_snapshot"]
+        if self.resolved.get((plan["channel"], plan["account"])) is not connector:
+            raise PermissionError
+        return True
+
+    def tick(self, connector):
+        task = self.original
+        plan = task["request_snapshot"]
+        self.resolved[plan["channel"], plan["account"]] = connector
+        with self.recovery.store.session(self.recovery.context) as (session, scope):
+            return publications.tick(session, scope, task["id"], connector, authorize=self.authorize)
+
+    def resolve(self, tenant, channel, account, environment):
+        store = self.recovery.store
+        if tenant != self.recovery.context.tenant_id or environment != store.environment:
+            raise PermissionError
+        connector = store.onboarding.connectors.get(account)
+        self.resolved[channel, account] = connector
+        return connector
+
+
+@dataclass
+class _CheckedAttempts:
+    """配額鎖可能等待。沿用 _Storage.record_attempt，在同一交易提交前再驗，拒絕即回滾。"""
+    storage: object
+    check: Callable
+
+    def __getattr__(self, name):
+        return getattr(self.storage, name)
+
+    def record_attempt(self, conn, **args):
+        self.storage.record_attempt(conn, **args)
+        self.check(conn)
+
+
+class ManagedWorkbench(WorkbenchService):
+    """受管輪詢不能把有條件的排程誤交給一般發布流程。"""
+
+    def run_worker_tick(self, tenant_id, work_id, now, *, context, refresh):
+        recovery = Recovery(self._store, context, refresh)
+        if tenant_id != context.tenant_id:
+            raise PermissionError
+        with self._store.session(context) as (session, scope):
+            with session.command(scope) as command:
+                tasks = list_tasks_for_work(command.conn, tenant_id=tenant_id, work_id=work_id)
+                actions = [task for task in tasks if task["kind"] == "ACTION"]
+                if not actions or any(t["operation"] not in ("publication.update", "publication.read") for t in actions):
+                    raise VersionConflictError("找不到原發布分項")
+                routes = {_scheduled(t) for t in actions}
+                if len(routes) != 1:
+                    raise VersionConflictError("同一工作不可混用兩種發布途徑")
+                recovery.require(command.conn, work_id, write=True)
+                if self._threads.authorize(command.conn, context, work_id, "publication.tick") is not True:
+                    raise PermissionError
+            if True in routes:
+                if not self._store.selected_store:
+                    raise PermissionError
+                publication = Publication(recovery, work_id)
+                publications.run_due(session, scope, work_id, publication.resolve, authorize=publication.authorize)
+                return self._repo.get_work(tenant_id, work_id)
+            return super().run_worker_tick(tenant_id, work_id, now)

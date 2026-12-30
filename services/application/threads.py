@@ -710,6 +710,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
     from collections.abc import Mapping
     from functools import partial
     from services.workbench.service import WorkbenchService
+    from .recovery import ManagedWorkbench
     from services.workbench.repository import PostgresWorkbenchRepository
     from . import complaints
     from .booking import Booking
@@ -829,9 +830,19 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                 raise PermissionError
             return context
 
+    def ordinary_publication(tenant, task):
+        # 取得一般 worker 的租約前，依它剛重讀的分項再驗一次。分類後新增的排程也不能落入一般途徑。
+        if (task["tenant_id"] != tenant or task["kind"] != "ACTION" or task["operation"] != "publication.update"
+                or "publication_id" in task["request_snapshot"]):
+            raise PermissionError
+        return connector
+
     workspace = Workspace(repository, threads, environment)
+    workbench = (ManagedWorkbench(repository, connector, store=store, threads=threads,
+                                  connector_resolver=ordinary_publication) if store and threads
+                 else WorkbenchService(repository, connector, store=store, threads=threads))
     return Application(sessions=BoundSessions() if environment == "PRODUCTION" else sessions,
-                       workbench=WorkbenchService(repository, connector, store=store, threads=threads),
+                       workbench=workbench,
                        threads=threads,
                        source_reader=source_reader, ai_owner=ai_owner,
                        onboarding_command=store.onboard if store else None,

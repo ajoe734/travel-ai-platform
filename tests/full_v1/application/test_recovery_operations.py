@@ -27,6 +27,13 @@ from tests.full_v1.application.test_merchant_settings import merchant as merchan
 from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
 
 
+@pytest.fixture(autouse=True)
+def future_clock(managed_store):
+    # 目前登入由工廠以 UTC 核對，資料庫另用可控制的 clock_timestamp 模擬等候。
+    db = managed_store[1]
+    db.today = db.today.replace(year=2090)
+
+
 def inspect(app, task):
     return call(app, "GET", "/v1/support?task_id=" + task)[:2]
 
@@ -96,7 +103,6 @@ def recovery_trace(merchant, monkeypatch, operation="booking.create", *, workben
     task, work, order, note = (str(uuid4()) for _ in range(4))
     account = SimpleNamespace(tenant_id=TENANT, account_id=ACCOUNT, environment="PRODUCTION")
     connector = Mock(account=account)
-    db.today = db.today.replace(year=2090)
     db.effects, db.audit, db.allowed, db.provider, db.receipt = [], [], True, True, True
     db.synced = []
     db.resent, db.authorized, db.race = "RESEND_NOTIFICATION", True, False
@@ -152,7 +158,7 @@ def recovery_trace(merchant, monkeypatch, operation="booking.create", *, workben
             assert params == (TENANT, task)
             return _FakeResult(("UNKNOWN", snapshot, row["status"]))
         if "FROM execution_task t JOIN work w" in query:
-            return _FakeResult((db.case, work, task, operation, key, row["status"]) if params == (TENANT, task) else None)
+            return _FakeResult((db.case, work, task, operation, row["business_key"], row["status"]) if params == (TENANT, task) else None)
         if "FROM execution_task" in query and "lease_fence_token" in query:
             record = tuple(row.get(name) for name in execution_repository._LEASE_COLUMNS)
             return _FakeResult(record if params == (TENANT, task) else None)
@@ -375,7 +381,6 @@ def test_unknown_notification_never_turns_a_read_into_a_send(merchant, monkeypat
 ])
 def test_notification_rechecks_scope_before_sync_or_resend(merchant, monkeypatch, action, change, expected):
     config, db, users = merchant
-    db.today = db.today.replace(year=2090)
     expiry = (db.today + timedelta(minutes=1)).isoformat()
     users["Bearer merchant"] = replace(users["Bearer merchant"], expires_at=expiry)
     session = StoreSession(db, organization_id=config["organization_id"], actor_id=ACTOR["actor_id"])
@@ -467,3 +472,151 @@ def test_resend_cannot_outlive_session_while_checking_channel(merchant, monkeypa
     users["Bearer merchant"] = replace(users["Bearer merchant"], expires_at=None)
     assert submit(app, task, "resend") == inspect(app, task)
     assert not db.effects and len(db.audit) == 1
+
+
+@pytest.mark.parametrize("operation", ["booking.create", "aftercare.refund", "publication.update"])
+@pytest.mark.parametrize("accepted", [False, True])
+def test_original_rechecked_after_provider_wait(connection, monkeypatch, operation, accepted):
+    app, db, task, _ = recovery_trace(connection[:3], monkeypatch, operation)
+    users = connection[2]
+    expiry = db.today + timedelta(seconds=1)
+    users["Bearer merchant"] = replace(users["Bearer merchant"], expires_at=expiry.isoformat())
+    assert inspect(app, task)[1]["available_actions"] == ["reconcile"]
+    runtime = type(connection[0]["threads"])
+    original = runtime.require_provider
+
+    def check_after_wait(self, conn, context, action, route):
+        original(self, conn, context, action, route)
+        if bool(db.keys) == accepted:
+            db.today = expiry
+
+    monkeypatch.setattr(runtime, "require_provider", check_after_wait)
+    assert submit(app, task)[0] == 403
+    assert len(db.audit) == len(db.keys) == int(accepted)
+    assert not db.effects and db.operation["status"] == "UNKNOWN"
+
+
+@pytest.mark.parametrize("kind", ["IMPROVEMENT", "SERVICE_REVISION"])
+@pytest.mark.parametrize("fault", [None, "no_dispatch", "bad_hash", "other_key", "withdrawn"])
+def test_workbench_dispatch_recovery_uses_original_group_evidence(connection, monkeypatch, kind, fault):
+    app, db, task, work = recovery_trace(connection[:3], monkeypatch, "publication.update", workbench_kind=kind)
+    snapshot, key = db.operation["request_snapshot"], db.operation["business_key"]
+    db.access = False, "MERCHANT_PAUSED", 2
+    execute = db.execute
+
+    def sql(query, params=()):
+        # 工作台 GROUP 的分項只記 execution.dispatch_started，沒有另建 channel_publication。
+        if "JOIN LATERAL" in query and "source(status)" in query:
+            return _FakeResult(rows=[])
+        if "execution.dispatch_started" in query:
+            assert (params["tenant"], params["work"], params["task"], params["account"], params["environment"]) == (
+                TENANT, work, task, ACCOUNT, "PRODUCTION")
+            assert params["hash"] == payload_hash(snapshot) and params["key"] == key
+            return _FakeResult(None if fault == "no_dispatch" else (kind, db.root))
+        if "INSERT INTO idempotency_key_record" in query and fault == "withdrawn":
+            db.publication_grants.remove("publication.read")
+        return execute(query, params)
+
+    monkeypatch.setattr(db, "execute", sql)
+    if fault == "bad_hash":
+        db.operation["request_hash"] = "0" * 64
+    if fault == "other_key":
+        db.operation["business_key"] = key = "other:" + key
+    if fault in ("no_dispatch", "bad_hash", "other_key"):
+        assert inspect(app, task)[1]["available_actions"] == []
+        assert submit(app, task)[0] == 403
+        assert not db.audit and not db.effects
+        return
+    assert inspect(app, task)[1]["available_actions"] == ["reconcile"]
+    if fault == "withdrawn":
+        assert submit(app, task)[0] == 403
+        assert db.operation["status"] == "UNKNOWN" and not db.effects
+    else:
+        assert submit(app, task)[1]["status"] == "DONE"
+        assert submit(app, task) == inspect(app, task)
+        assert db.effects == [("reconcile", task, key)]
+    assert len(db.keys) == len(db.audit) == 1
+
+
+def test_publication_reads_the_bound_source_and_never_writes(connection, monkeypatch):
+    config, db, users, _ = connection
+    app, db, task, _ = recovery_trace((config, db, users), monkeypatch, "publication.update")
+    db.degraded = "publication.read"
+    assert inspect(app, task)[1]["available_actions"] == []
+    assert submit(app, task)[0] == 403
+    db.degraded = None
+    assert inspect(app, task)[1]["available_actions"] == ["reconcile"]
+    assert submit(app, task)[1]["status"] == "DONE"
+    assert db.effects == [("reconcile", task, db.operation["business_key"])]
+
+
+@pytest.mark.parametrize("missing", ["work.trace", "publication.read", "provider"])
+def test_publication_lookup_rechecks_original_work_and_provider(connection, monkeypatch, missing):
+    app, db, task, _ = recovery_trace(connection[:3], monkeypatch, "publication.update")
+    assert inspect(app, task)[1]["available_actions"] == ["reconcile"]
+    if missing == "provider":
+        db.provider = False
+    else:
+        db.publication_grants.remove(missing)
+    if missing == "work.trace":
+        assert inspect(app, task)[0] == 403
+    else:
+        assert inspect(app, task)[1]["available_actions"] == []
+    assert submit(app, task)[0] == (422 if missing == "provider" else 403)
+    assert not db.audit and not db.effects
+
+
+def test_publication_revoked_after_acceptance_never_reaches_the_worker(connection, monkeypatch):
+    app, db, task, _ = recovery_trace(connection[:3], monkeypatch, "publication.update")
+    execute = db.execute
+
+    def revoke_after_receipt(query, params=()):
+        result = execute(query, params)
+        if "INSERT INTO idempotency_key_record" in query:
+            db.publication_grants.remove("publication.read")
+        return result
+
+    monkeypatch.setattr(db, "execute", revoke_after_receipt)
+    assert submit(app, task)[0] == 403
+    assert len(db.audit) == 1 and not db.effects
+    assert submit(app, task)[0] == 403
+    assert not db.effects
+
+
+@pytest.mark.parametrize("change, expected", [
+    ("elapsed", 403), ("rebound", 403), ("work.trace", 403), ("publication.read", 403), ("revision", 409),
+])
+def test_publication_rechecks_after_waiting_for_source(connection, monkeypatch, change, expected):
+    config, db, users, connector = connection
+    expiry = (db.today + timedelta(minutes=1)).isoformat()
+    users["Bearer merchant"] = replace(users["Bearer merchant"], expires_at=expiry)
+    app, db, task, _ = recovery_trace(connection[:3], monkeypatch, "publication.update")
+    execute = db.execute
+
+    def change_during_lookup(query, params=()):
+        result = execute(query, params)
+        if db.keys and "JOIN LATERAL" in query and "source(status)" in query:
+            monkeypatch.setattr(db, "execute", execute)
+            if change == "elapsed":
+                db.today += timedelta(minutes=1)
+            elif change == "rebound":
+                config["onboarding"].connectors[ACCOUNT] = Mock(account=connector.account)
+            elif change == "revision":
+                db.operation["revision"] += 1
+            else:
+                db.publication_grants.remove(change)
+        return result
+
+    monkeypatch.setattr(db, "execute", change_during_lookup)
+    assert submit(app, task)[0] == expected
+    assert len(db.keys) == len(db.audit) == 1 and not db.effects
+    assert db.operation["status"] == "UNKNOWN"
+
+
+def test_schedule_without_current_selection_cannot_use_generic_recovery(connection, monkeypatch):
+    config, db, users, _ = connection
+    app, db, task, _ = recovery_trace((config, db, users), monkeypatch, "publication.update")
+    db.operation["request_snapshot"]["publication_id"] = str(uuid4())
+    assert inspect(app, task)[1]["available_actions"] == []
+    assert submit(app, task)[0] == 403
+    assert not db.effects and not db.audit

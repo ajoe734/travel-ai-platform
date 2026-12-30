@@ -950,7 +950,7 @@ class Application:
                    thread_id: str | None = None, session_id: str | None = None, work_id: str | None = None):
         """受管背景工作只接當次登入與原範圍，持久化狀態及操作鍵由原領域重讀。"""
         context = self._context({"HTTP_AUTHORIZATION": authorization})
-        self._check_snapshot(context, store_snapshot)
+        selected = self._check_snapshot(context, store_snapshot)
         self._require(context, "workbench:read", subject=_MERCHANT)
         self._require(context, "workbench:write", subject=_MERCHANT)
         if operation not in ("turn", "publication", "booking", "payment-lookup", "refund"):
@@ -972,12 +972,17 @@ class Application:
             if (context.actor["actor_kind"] != "EMPLOYEE" or not context.session_id
                     or "journeys:offline" in context.capabilities):
                 raise PermissionError
-            if operation == "publication" and self._store is not None and work_id is not None:
+            if operation == "publication" and self._store is not None and self._threads is not None:
                 with self._store.repository.short_tx(tenant) as conn:
                     require_store_session(conn, context, self._store.repository, self._store.environment, write=True)
-                    if self._threads is not None and self._threads.authorize(conn, context, work_id, "publication.tick") is not True:
+                    if self._threads.authorize(conn, context, work_id, "publication.tick") is not True:
                         raise PermissionError
-                return self._workbench.run_worker_tick(tenant, work_id, self._clock())
+                def refresh():
+                    if self._context({"HTTP_AUTHORIZATION": authorization}) != context:
+                        raise PermissionError
+
+                current = replace(context, store_revision=selected.revision) if selected else context
+                return self._workbench.run_worker_tick(tenant, work_id, self._clock(), context=current, refresh=refresh)
             if operation == "refund" and self._refunds is not None and self._refunds.store is None:
                 return self._refunds.consume(tenant, context=context)
             if operation in ("booking", "payment-lookup") and self._booking is not None and self._booking.store is None:
