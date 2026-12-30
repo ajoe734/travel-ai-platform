@@ -1,16 +1,24 @@
 """由同一受管登入讀取角色、交接並查回持久化結果。"""
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
+from time import monotonic, sleep
 from uuid import uuid4
 
+import psycopg
+import pytest
+
+from connectors.idempotency import request_hash
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from db.repository import db, full_v1
 from services.application.http import AuthenticatedContext, StaticSessionResolver
+from services.application.store_selection import StoreSelection
 from services.application.threads import create_application
 from services.data_governance import access as governance
 from services.delivery.policy_events import append_policy_event
 from services.onboarding.service import Onboarding
-from services.organization.context import change_member
+from services.organization.context import StoreSession, change_member
 from services.workbench.repository import PostgresWorkbenchRepository
 from tests.db.full_v1_application.test_application_postgres import _call
 from tests.db.full_v1_organization.test_lifecycle import install, stores
@@ -20,17 +28,111 @@ __all__ = ("install", "stores")
 
 
 def merchant_store(stores, app_database_url, *, connectors=None, member_login=None, operation_policies=None,
-                   authority=None):
+                   authority=None, expires_at=None, session_id=None):
     manager, north, south, _ = stores
     merchant = AuthenticatedContext(north["store"], dict(actor_kind="EMPLOYEE", actor_id=manager.actor),
                                     "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}),
-                                    session_id=str(uuid4()))
-    sessions = StaticSessionResolver(dict(north=merchant, south=replace(merchant, tenant_id=south["store"])))
+                                    expires_at=expires_at, session_id=session_id or str(uuid4()))
+    sessions = StaticSessionResolver(dict(north=merchant, south=replace(merchant, tenant_id=south["store"])),
+                                     clock=lambda: "2000-01-01T00:00:00Z")
     repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=manager.actor)
     return create_application(sessions=sessions, repository=repo, threads=None, environment="MOCK",
                               connector=OtaDelayedPublicationMock(), organization_id=manager.org,
-                              onboarding=Onboarding(connectors=connectors or {}, authority=authority), member_login=member_login,
-                              operation_policies=operation_policies)
+                              onboarding=Onboarding(connectors=connectors or {}, authority=authority),
+                              member_login=member_login, operation_policies=operation_policies)
+
+
+@contextmanager
+def selected_merchant_store(stores, app_database_url, *, connectors=None, member_login=None,
+                            operation_policies=None, authority=None, expires_at=None, session_id=None):
+    manager, north, south, _ = stores
+    merchant = AuthenticatedContext(north["store"], dict(actor_kind="EMPLOYEE", actor_id=manager.actor),
+                                    "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}),
+                                    expires_at=expires_at, session_id=session_id or str(uuid4()))
+    names = {north["store"]: "北店", south["store"]: "南店"}
+    with db.connect(app_database_url) as conn:
+        session = StoreSession(conn, organization_id=manager.org, actor_id=manager.actor)
+        directory = StoreSelection(merchant, session, session.switch(north["store"]),
+                                   directory=lambda _ctx: names, clock=monotonic)
+        sessions = StaticSessionResolver({"merchant": merchant}, clock=lambda: "2000-01-01T00:00:00Z")
+
+        def select_store(context, selection_id):
+            scope = directory.select_store(context, selection_id)
+            sessions._sessions["merchant"] = replace(context, tenant_id=scope.principal.tenant_id)
+            return scope
+
+        sessions.selected_store = directory.selected_store
+        sessions.store_choices = directory.store_choices
+        sessions.select_store = select_store
+        repo = PostgresWorkbenchRepository(lambda: db.connect(app_database_url), actor_id=manager.actor)
+        yield create_application(sessions=sessions, repository=repo, threads=None, environment="MOCK",
+                                 connector=OtaDelayedPublicationMock(), organization_id=manager.org,
+                                 onboarding=Onboarding(connectors=connectors or {}, authority=authority),
+                                 member_login=member_login, operation_policies=operation_policies)
+
+
+def switch_back(app, token="merchant"):
+    status, first = _call(app, "/v1/context", token)
+    assert status == 200
+    option, = first["store_choices"]
+    status, second = _call(app, "/v1/context", token, method="POST",
+                           headers={"HTTP_X_STORE_SNAPSHOT": first["store_snapshot"]},
+                           body={"selection_id": option["selection_id"]})
+    assert status == 200
+    option2, = second["store_choices"]
+    status, again = _call(app, "/v1/context", token, method="POST",
+                          headers={"HTTP_X_STORE_SNAPSHOT": second["store_snapshot"]},
+                          body={"selection_id": option2["selection_id"]})
+    assert status == 200
+    assert again["tenant_id"] == first["tenant_id"] and again["store_snapshot"] != first["store_snapshot"]
+    return first, again
+
+
+def command_lock_key(tenant: str, actor: str, group: str, action: str, key: str) -> str:
+    return "journey:" + request_hash((tenant, actor, f"store.{group}.{action}", key))
+
+
+def wait_until_blocking(conn, *, expected: int = 1, timeout: float = 10.0) -> None:
+    deadline = monotonic() + timeout
+    while conn.execute("""SELECT count(DISTINCT pid) FROM pg_locks
+                          WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))""").fetchone()[0] < expected:
+        assert monotonic() < deadline, "另一連線未等候預期中的交易鎖"
+        sleep(0.01)
+
+
+def run_under_lock_wait(admin_database_url, lock_key, operation, *, mode, tenant_id, actor_id, deadline=None):
+    with ThreadPoolExecutor(1) as pool, psycopg.connect(admin_database_url) as holder:
+        holder.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+        waiting = pool.submit(operation)
+        wait_until_blocking(holder, expected=1)
+        if mode == "revoked":
+            assert holder.execute("""UPDATE store_membership SET revoked_at = greatest(clock_timestamp(), granted_at)
+                WHERE tenant_id=%s AND actor_id=%s AND revoked_at IS NULL""", (tenant_id, actor_id)).rowcount >= 1
+        elif mode == "expiry":
+            assert holder.execute("SELECT %s::timestamptz > clock_timestamp()", (deadline,)).fetchone()[0]
+            holder.execute("SELECT pg_sleep_until(%s::timestamptz + interval '0.1 second')", (deadline,))
+        else:
+            raise ValueError(f"unsupported mode: {mode}")
+    return waiting.result(timeout=10)
+
+
+def run_concurrent_same_key(admin_database_url, lock_key, first_op, second_op):
+    with ThreadPoolExecutor(2) as pool, psycopg.connect(admin_database_url) as holder:
+        holder.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
+        first = pool.submit(first_op)
+        second = pool.submit(second_op)
+        wait_until_blocking(holder, expected=2)
+    return first.result(timeout=10), second.result(timeout=10)
+
+
+def admin_fetchone(admin_database_url, sql, params=()):
+    with psycopg.connect(admin_database_url, autocommit=True) as admin:
+        return admin.execute(sql, params).fetchone()
+
+
+def admin_scalar(admin_database_url, sql, params=()):
+    row = admin_fetchone(admin_database_url, sql, params)
+    return None if row is None else row[0]
 
 
 def test_downgrade_hands_off_open_case_and_work_without_exposing_or_changing_other_store(
@@ -165,3 +267,129 @@ def test_authorized_reference_export_stops_even_same_key_on_withdrawal(stores, a
     retained, = after["sources"]
     assert retained["retain_until"] == allowed["retain_until"] and not retained["can_export"]
     assert [event["action"] for event in after["audit"]] == ["WITHDRAW", "EXPORT", "EXPORT", "CONSENT"]
+
+
+def _seed_operator(stores, login):
+    manager, north, _, _ = stores
+    member = str(uuid4())
+    with manager.command(manager.switch(north["store"])) as ctx:
+        change_member(ctx, member, role="OPERATOR", login=login)
+    return member
+
+
+def test_settings_store_selection_roundtrip_rejects_stale_version_and_records_exact_rows(
+        stores, app_database_url, admin_database_url):
+    manager, north, _, login = stores
+    tenant = north["store"]
+    member = _seed_operator(stores, login)
+    directory = lambda _conn, t, a: login if (t, a) == (tenant, member) else None
+    path = "/v1/settings"
+    with selected_merchant_store(stores, app_database_url, member_login=directory) as app:
+        first = _call(app, "/v1/context", "merchant")[1]
+        snap = lambda view: {"HTTP_X_STORE_SNAPSHOT": view["store_snapshot"]}
+        before = _call(app, path, "merchant", headers=snap(first))[1]
+        _, again = switch_back(app)
+        body = dict(member=member, change="VIEWER", expected_version=before["version"])
+        headers = dict(snap(again), HTTP_IDEMPOTENCY_KEY="settings-aba")
+        assert _call(app, path + "/permissions", "merchant", method="POST", body=body, headers=headers)[0] == 409
+        assert admin_scalar(admin_database_url,
+            "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.settings.permissions' AND idempotency_key='settings-aba'",
+            (tenant,)) == 0
+        assert admin_scalar(admin_database_url,
+            "SELECT count(*) FROM scope_event WHERE tenant_id=%s AND action='MEMBER' AND subject=%s",
+            (tenant, member)) == 1
+        refreshed = _call(app, path, "merchant", headers=snap(again))[1]
+        assert refreshed["version"] != before["version"]
+        body["expected_version"] = refreshed["version"]
+        assert _call(app, path + "/permissions", "merchant", method="POST", body=body, headers=headers)[0] == 200
+        assert admin_scalar(admin_database_url,
+            "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.settings.permissions' AND idempotency_key='settings-aba'",
+            (tenant,)) == 1
+        assert admin_scalar(admin_database_url,
+            "SELECT count(*) FROM scope_event WHERE tenant_id=%s AND action='MEMBER' AND subject=%s",
+            (tenant, member)) == 2
+
+
+@pytest.mark.parametrize("mode", ["revoked", "expiry"])
+def test_settings_lock_wait_revocation_and_expiry_block_write_and_replay(
+        stores, app_database_url, admin_database_url, mode):
+    manager, north, _, login = stores
+    tenant = north["store"]
+    member = _seed_operator(stores, login)
+    directory = lambda _conn, t, a: login if (t, a) == (tenant, member) else None
+    sid = str(uuid4())
+    path = "/v1/settings"
+    # 1. 初次寫入在等鎖期間撤權或到期：403，無 scope_event、無 idempotency_key_record。
+    deadline = (admin_fetchone(admin_database_url, "SELECT clock_timestamp()")[0] + timedelta(seconds=5)).isoformat()
+    app = merchant_store(stores, app_database_url, member_login=directory,
+                         expires_at=deadline if mode == "expiry" else None, session_id=sid)
+    before = _call(app, path, "north")[1]
+    body = dict(member=member, change="VIEWER", expected_version=before["version"])
+    key = f"settings-lock-{mode}"
+    status, _ = run_under_lock_wait(
+        admin_database_url, command_lock_key(tenant, manager.actor, "settings", "permissions", key),
+        lambda: _call(app, path + "/permissions", "north", method="POST", body=body,
+                      headers={"HTTP_IDEMPOTENCY_KEY": key}),
+        mode=mode, tenant_id=tenant, actor_id=manager.actor, deadline=deadline)
+    assert status == 403
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.settings.permissions' AND idempotency_key=%s",
+        (tenant, key)) == 0
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM scope_event WHERE tenant_id=%s AND action='MEMBER' AND subject=%s",
+        (tenant, member)) == 1
+    if mode == "revoked":
+        with psycopg.connect(admin_database_url, autocommit=True) as admin:
+            admin.execute("UPDATE store_membership SET revoked_at=NULL WHERE tenant_id=%s AND actor_id=%s",
+                          (tenant, manager.actor))
+
+    # 2. 先成功寫入，再於等鎖期間撤權或到期重播原鍵：403，筆數維持 1/2。
+    replay_sid = str(uuid4())
+    replay_key = f"settings-replay-{mode}"
+    writer_app = merchant_store(stores, app_database_url, member_login=directory, session_id=replay_sid)
+    writer_before = _call(writer_app, path, "north")[1]
+    replay_body = dict(member=member, change="VIEWER", expected_version=writer_before["version"])
+    assert _call(writer_app, path + "/permissions", "north", method="POST", body=replay_body,
+                 headers={"HTTP_IDEMPOTENCY_KEY": replay_key})[0] == 200
+    replay_deadline = (admin_fetchone(admin_database_url, "SELECT clock_timestamp()")[0] + timedelta(seconds=5)).isoformat()
+    replay_app = merchant_store(stores, app_database_url, member_login=directory,
+                                expires_at=replay_deadline if mode == "expiry" else None, session_id=replay_sid)
+    status, _ = run_under_lock_wait(
+        admin_database_url, command_lock_key(tenant, manager.actor, "settings", "permissions", replay_key),
+        lambda: _call(replay_app, path + "/permissions", "north", method="POST", body=replay_body,
+                      headers={"HTTP_IDEMPOTENCY_KEY": replay_key}),
+        mode=mode, tenant_id=tenant, actor_id=manager.actor, deadline=replay_deadline)
+    assert status == 403
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.settings.permissions' AND idempotency_key=%s",
+        (tenant, replay_key)) == 1
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM scope_event WHERE tenant_id=%s AND action='MEMBER' AND subject=%s",
+        (tenant, member)) == 2
+
+
+def test_settings_concurrent_same_key_replay_and_different_payload_conflict(
+        stores, app_database_url, admin_database_url):
+    manager, north, _, login = stores
+    tenant = north["store"]
+    member = _seed_operator(stores, login)
+    directory = lambda _conn, t, a: login if (t, a) == (tenant, member) else None
+    app = merchant_store(stores, app_database_url, member_login=directory)
+    path = "/v1/settings"
+    before = _call(app, path, "north")[1]
+    body = dict(member=member, change="VIEWER", expected_version=before["version"])
+    key = "settings-concurrent"
+    call_once = lambda: _call(app, path + "/permissions", "north", method="POST", body=body,
+                              headers={"HTTP_IDEMPOTENCY_KEY": key})
+    first, second = run_concurrent_same_key(
+        admin_database_url, command_lock_key(tenant, manager.actor, "settings", "permissions", key),
+        call_once, call_once)
+    assert first == second == (200, {"status": "APPLIED", "reassigned_work_ids": []})
+    assert _call(app, path + "/permissions", "north", method="POST", body=dict(body, change="MANAGER"),
+                 headers={"HTTP_IDEMPOTENCY_KEY": key})[0] == 400
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.settings.permissions' AND idempotency_key=%s",
+        (tenant, key)) == 1
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM scope_event WHERE tenant_id=%s AND action='MEMBER' AND subject=%s",
+        (tenant, member)) == 2

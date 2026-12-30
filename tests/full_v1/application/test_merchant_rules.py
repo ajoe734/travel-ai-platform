@@ -177,6 +177,7 @@ def test_rule_approval_consumes_the_preview_once_and_pause_keeps_only_remaining_
     status, preview = send(app, "preview", draft, "p")
     assert status == 200 and not db.approvals
     assert preview["conditions"] == draft["conditions"] and preview["coverage"] == "SINGLE_EFFECTIVE_RULE"
+    assert preview["overlapping_rules"] == []
     assert preview["nonce"] not in str(db.keys)
     assert send(app, "save", preview, "s", payload_hash="f" * 64)[0] == 409
     assert send(app, "save", dict(preview, nonce="unknown"), "s")[0] == 403
@@ -567,3 +568,133 @@ def test_rules_rejects_same_key_different_payload_and_unconfigured_store(merchan
     for action in ("preview", "save", "pause", "resume", "withdraw"):
         status, problem, _ = call(bare, "POST", f"{PATH}/{action}", headers={"HTTP_IDEMPOTENCY_KEY": "k"}, body={})
         assert (status, problem["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+
+
+def test_preview_preserves_overlapping_cross_version_segments_without_internal_fields(rules):
+    app, db, _, authority = rules
+    v1_draft, = listing(app)
+    v1_secret = db.decisions[v1_draft["rule"]][10]["root_business_key"]
+    _, v1_preview = send(app, "preview", v1_draft, "v1-preview")
+    assert send(app, "save", v1_preview, "v1-save")[0] == 200
+    v1_active, = listing(app)
+
+    # 提案較長期限的 availability-v2，與 v1 同操作、同帳號、同範圍。
+    v2_expiry = (db.today + timedelta(hours=4)).isoformat()
+    v2_payload = dict(
+        v1_active["conditions"],
+        root_business_key="policy:" + str(uuid4()),
+        service_or_policy_version="availability-v2",
+        expires_at=v2_expiry,
+        manifest_items=[dict(v1_active["conditions"]["manifest_items"][0], expires_at=v2_expiry)],
+    )
+    propose(db, authority, v2_payload, db.today)
+    v2_draft = next(r for r in listing(app) if r["conditions"]["service_or_policy_version"] == "availability-v2")
+
+    # 1. v1 ACTIVE（無排定撤回）
+    status, preview = send(app, "preview", v2_draft, "v2-no-sched")
+    assert status == 200 and preview["coverage"] == "SINGLE_EFFECTIVE_RULE"
+    segment, = preview["overlapping_rules"]
+    assert segment["rule"] == v1_active["rule"] and segment["policy_version"] == "availability-v1"
+    assert segment["status"] == "ACTIVE" and segment["effective"] is True
+    assert segment["effective_expires_at"] == v1_active["effective_expires_at"]
+    assert "scheduled_revocation_at" not in segment
+    for hidden in (v1_secret, v1_active["approval_id"], "authorization_id"):
+        assert hidden not in str(preview)
+
+    # 2. v1 ACTIVE（已排定 1 小時後撤回）
+    effective = schedule_withdrawal(db, authority, v1_active["approval_id"])
+    status, preview_sched = send(app, "preview", v2_draft, "v2-sched")
+    assert status == 200 and preview_sched["coverage"] == "SINGLE_EFFECTIVE_RULE"
+    segment, = preview_sched["overlapping_rules"]
+    assert segment["rule"] == v1_active["rule"] and segment["status"] == "ACTIVE" and segment["effective"] is True
+    assert parse_timestamp(segment["scheduled_revocation_at"]) == effective
+    for hidden in (v1_secret, "定時撤回", v1_active["approval_id"], "authorization_id"):
+        assert hidden not in str(preview_sched)
+
+    # 3. v1 PAUSED
+    v1_sched = next(r for r in listing(app) if r["rule"] == v1_active["rule"])
+    assert send(app, "pause", v1_sched, "v1-pause")[0] == 200
+    status, preview_paused = send(app, "preview", v2_draft, "v2-paused")
+    assert status == 200
+    segment, = preview_paused["overlapping_rules"]
+    assert segment["rule"] == v1_active["rule"] and segment["status"] == "PAUSED" and segment["effective"] is False
+    assert parse_timestamp(segment["scheduled_revocation_at"]) == effective
+
+    # 4. v1 WITHDRAWN（排定時間到達）
+    db.today = effective
+    status, preview_withdrawn = send(app, "preview", v2_draft, "v2-withdrawn")
+    assert status == 200 and preview_withdrawn["overlapping_rules"] == []
+
+
+def test_preview_omits_expired_overlapping_rule(rules):
+    app, db, _, authority = rules
+    v1_draft, = listing(app)
+    v1_expiry = db.today + timedelta(minutes=30)
+    decision = db.decisions[v1_draft["rule"]]
+    decision[10]["expires_at"] = v1_expiry.isoformat()
+    decision[10]["manifest_items"][0]["expires_at"] = v1_expiry.isoformat()
+    decision[11] = payload_hash(decision[10])
+    decision[14] = v1_expiry.isoformat()
+    v1_draft, = listing(app)
+    _, v1_preview = send(app, "preview", v1_draft, "v1-p")
+    assert send(app, "save", v1_preview, "v1-s")[0] == 200
+    v2_expiry = (db.today + timedelta(hours=3)).isoformat()
+    v2_payload = dict(
+        v1_draft["conditions"],
+        root_business_key="policy:" + str(uuid4()),
+        service_or_policy_version="availability-v2",
+        expires_at=v2_expiry,
+        manifest_items=[dict(v1_draft["conditions"]["manifest_items"][0], expires_at=v2_expiry)],
+    )
+    propose(db, authority, v2_payload, db.today)
+    db.today = v1_expiry + timedelta(seconds=1)
+    v2_draft = next(r for r in listing(app) if r["conditions"]["service_or_policy_version"] == "availability-v2")
+    status, preview = send(app, "preview", v2_draft, "v2-p")
+    assert status == 200 and preview["overlapping_rules"] == []
+
+
+@pytest.mark.parametrize("mutation", ["schedule_withdraw", "pause", "withdraw", "expire", "consume"])
+def test_save_rejects_when_overlapping_rule_changes_after_preview(rules, mutation):
+    app, db, _, authority = rules
+    v1_draft, = listing(app)
+    if mutation == "expire":
+        short_expiry = db.today + timedelta(minutes=30)
+        decision = db.decisions[v1_draft["rule"]]
+        decision[10]["expires_at"] = short_expiry.isoformat()
+        decision[10]["manifest_items"][0]["expires_at"] = short_expiry.isoformat()
+        decision[11] = payload_hash(decision[10])
+        decision[14] = short_expiry.isoformat()
+        v1_draft, = listing(app)
+    _, v1_preview = send(app, "preview", v1_draft, "v1-p")
+    assert send(app, "save", v1_preview, "v1-s")[0] == 200
+    v1_active, = listing(app)
+    v2_expiry = (db.today + timedelta(hours=4)).isoformat()
+    v2_payload = dict(
+        v1_active["conditions"],
+        root_business_key="policy:" + str(uuid4()),
+        service_or_policy_version="availability-v2",
+        expires_at=v2_expiry,
+        manifest_items=[dict(v1_active["conditions"]["manifest_items"][0], expires_at=v2_expiry)],
+    )
+    propose(db, authority, v2_payload, db.today)
+    v2_draft = next(r for r in listing(app) if r["conditions"]["service_or_policy_version"] == "availability-v2")
+    status, stale_preview = send(app, "preview", v2_draft, "v2-p-old")
+    assert status == 200 and len(stale_preview["overlapping_rules"]) == 1
+
+    if mutation == "schedule_withdraw":
+        schedule_withdrawal(db, authority, v1_active["approval_id"])
+    elif mutation == "pause":
+        assert send(app, "pause", v1_active, "v1-pause")[0] == 200
+    elif mutation == "withdraw":
+        assert send(app, "withdraw", v1_active, "v1-withdraw")[0] == 200
+    elif mutation == "expire":
+        db.today = db.today + timedelta(minutes=31)
+    else:
+        db.consumed = 1
+
+    assert send(app, "save", stale_preview, "v2-save-stale")[0] == 409
+    assert len(db.approvals) == 1
+    status, fresh_preview = send(app, "preview", v2_draft, "v2-p-fresh")
+    assert status == 200
+    assert send(app, "save", fresh_preview, "v2-save-fresh")[0] == 200
+    assert len(db.approvals) == 2

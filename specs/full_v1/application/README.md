@@ -432,8 +432,8 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
 | 讀取／命令路徑 | 職責與關鍵保證 |
 | --- | --- |
 | `GET /v1/settings`、`POST /v1/settings/{permissions,recover,export,notifications}` | 讀取名冊、來源用途與保存、通知彙整與本人渠道偏好、計費及稽核。`permissions`／`recover` 沿用 `change_member`／`recover_expired` 並核對受管登入目錄與名冊版本；`export` 在重播時仍重驗用途、期限與登入；`notifications` 僅限唯一可核實的本人有效渠道，並與派送政策共用同一事件串流。 |
-| `GET /v1/connection`、`POST /v1/connection/{pause,renew}` | 逐操作區分能力支援、帳號授權、商家同意及營運可用性。暫停或改綁後須同時通過 `publication.update` 與 `publication.read` 證據、操作政策及無在途工作檢查；等鎖或查核期間任一條件、供應商或文件綁定改變即回 `409`，維持停寫。 |
-| `GET /v1/rules`、`POST /v1/rules/{preview,save,pause,resume,withdraw}` | 沿用 `AUTHORITY_GRANT` 與 `AuthorizationService`。已批准規則回傳 `effective_expires_at`（可早於決策條件期限）；已排定撤回回傳 `scheduled_revocation_at` 且不公開內部理由。`conditions` 與回應省略內部 `root_business_key`，核准與版本雜湊仍涵蓋完整決策；預覽與恢復前重鎖原訂單並核對版本。 |
+| `GET /v1/connection`、`POST /v1/connection/{pause,renew}` | 逐操作區分能力支援、帳號授權、商家同意及營運可用性。暫停或改綁後須同時通過 `publication.update` 與 `publication.read` 證據、操作政策及無在途工作檢查；宣告 `provider_status` 之 adapter 另須具備與當前 `(provider_id, official_api_document_ref)` 綁定摘要相符的 `capability_evidence.evidence_ref`（格式 `provider-binding:<sha256>:<proof_ref>`，非 `PRODUCTION` 須同時符合 `sandbox_evidence`）。無論先停後綁或先綁後停，任一項改綁均將兩項操作標為 `UNVERIFIED` 並於重啟回 `409`，不對外輸出供應商或文件識別；等鎖或查核期間任一條件、供應商或文件綁定改變即回 `409`，維持停寫。 |
+| `GET /v1/rules`、`POST /v1/rules/{preview,save,pause,resume,withdraw}` | 沿用 `AUTHORITY_GRANT` 與 `AuthorizationService`。已批准規則回傳 `effective_expires_at`（可早於決策條件期限）；已排定撤回回傳 `scheduled_revocation_at` 且不公開內部理由。`preview` 保留跨版本仍有效的重疊段於 `overlapping_rules`（僅含 `rule`、`revision`、`policy_version`、`status`、`effective`、範圍、`remaining`、`effective_expires_at`、去識別化 `referenced_cases` 與選填 `scheduled_revocation_at`，省略 `root_business_key`、內部理由、`authorization_id` 及 `approval_id`）並綁定影響摘要；預覽後重疊規則發生異動（排定撤回、暫停、撤回、到期或耗用）時 `save` 回 `409`。`conditions` 與回應省略內部 `root_business_key`，核准與版本雜湊仍涵蓋完整決策；預覽與恢復前重鎖原訂單並核對版本。 |
 
 ### 選店快照與等鎖重驗
 

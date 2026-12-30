@@ -61,6 +61,37 @@ def _reviewable(d, tenant, rule, actor):
     return True
 
 
+def _overlapping_segment(proj):
+    status = proj["status"]
+    remaining = proj["remaining_uses"]
+    if proj["effective"]:
+        status = "ACTIVE" if remaining else "EXHAUSTED"
+    elif status == "ACTIVE":
+        status = "UNVERIFIED"
+    entry = {
+        "rule": proj["decision_id"],
+        "revision": proj["reviewed_revision"],
+        "policy_version": proj["policy_version"],
+        "status": status,
+        "effective": proj["effective"],
+        "operation": proj["operation"],
+        "purpose": proj["purpose"],
+        "channel": proj["channel"],
+        "account": proj["account"],
+        "resource_scope": proj["resource_scope"],
+        "remaining": remaining,
+        "effective_expires_at": proj["expires_at"],
+        "referenced_cases": [
+            {key: row[key] for key in ("case_id", "work_id", "issued_at", "dispatched")}
+            for row in proj["referenced_cases"]
+        ],
+    }
+    scheduled = proj.get("scheduled_revocation")
+    if scheduled is not None:
+        entry["scheduled_revocation_at"] = scheduled["effective_at"]
+    return entry
+
+
 class Rules:
     def __init__(self, ctx, context, authority):
         ctx.require("MANAGER")
@@ -242,10 +273,29 @@ class Rules:
         if action in ("preview", "save"):
             impact = self.service.preview_standing_rule_impact(tenant_id=tenant, actor=actor, action="CREATE",
                 candidate_payload=p, verified_actor_ref=self.verified)
-            # 只回傳本規則能否生效，不帶其他批准、授權或工作內容。
+            # 僅回傳本規則覆蓋結果及跨版本仍有效的重疊段，不含內部業務鍵、理由或授權識別。
             coverage = impact["auto_coverage"]
             if not impact["can_apply"] or not coverage["candidate_becomes_effective"]:
                 raise VersionConflictError("持續規則已失效或與現有批准衝突")
+            overlapping = sorted(
+                (_overlapping_segment(proj) for proj in impact["overlapping_rules"]),
+                key=lambda row: (row["rule"], row["revision"], row["policy_version"]),
+            )
+            impact_hash = request_hash({
+                "coverage": coverage["after_status"],
+                "overlapping_rules": overlapping,
+                "overlapping_state": sorted(
+                    (
+                        proj["decision_id"],
+                        proj["reviewed_revision"],
+                        proj["control_sequence"],
+                        proj["expires_at"],
+                        proj["approver_authority_valid"],
+                        proj["scheduled_revocation"]["effective_at"] if proj.get("scheduled_revocation") else None,
+                    )
+                    for proj in impact["overlapping_rules"]
+                ),
+            })
         # 清單以 LEFT JOIN 讀取訂單，鎖住的工作和案件無法阻止改期更新訂單版本。
         if action in ("preview", "save", "resume") and p["target_type"] == "ORDER":
             order = self.ctx.conn.execute("""
@@ -261,8 +311,8 @@ class Rules:
         if action == "preview":
             token = self.repo.issue_nonce(tenant, rule, revision, digest)
             self.repo.put_idempotency(tenant, self.ctx.actor, "rule-preview", payload_hash(token),
-                                      item["version"], {"rule": rule})
-            return dict(item, nonce=token, coverage=coverage["after_status"])
+                                      item["version"], {"rule": rule, "impact_hash": impact_hash})
+            return dict(item, nonce=token, coverage=coverage["after_status"], overlapping_rules=overlapping)
         now = checked_at.isoformat()
         if action == "save":
             if (payload["revision"], payload["payload_hash"]) != (revision, digest):
@@ -270,6 +320,8 @@ class Rules:
             preview = self.repo.get_idempotency(tenant, self.ctx.actor, "rule-preview", payload_hash(nonce))
             if not preview or preview["request_hash"] != item["version"] or preview["result_ref"]["rule"] != rule:
                 raise PermissionError
+            if preview["result_ref"].get("impact_hash") != impact_hash:
+                raise VersionConflictError("重疊規則狀態已變更，請重新預覽")
             approval = self.service.approve_decision(
                 tenant_id=tenant, decision_id=rule, expected_revision=revision, nonce_id=nonce,
                 selected_option_id=p["approval_option_id"], approved_by=actor, verified_actor_ref=self.verified,

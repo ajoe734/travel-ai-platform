@@ -11,6 +11,7 @@ from connectors.base import Connector
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.providers.controlled import ControlledProviderAdapter, ProviderAccount, ProviderAdapterConfig, ProviderTransport
 from connectors.types import AuthorizationState, CapabilityVerification, MerchantConsentState, OperationalAvailability
+from services.application.connection import provider_binding_evidence_ref
 from services.application.threads import create_application
 from services.ops.recovery import OperationPolicy
 from tests.full_v1.application.test_http_entrypoint import TENANT, call, managed_store as managed_store
@@ -51,6 +52,7 @@ def connection(merchant, monkeypatch):
 
     config["threads"] = replace(config["threads"], provider_allowed=allowed)
     db.access, db.pending, db.degraded = (True, None, 1), [], None
+    db.evidence = {op: (checked, "proof:plain") for op in (READ, WRITE)}
     db.audit = []
     execute = db.execute
 
@@ -65,10 +67,15 @@ def connection(merchant, monkeypatch):
             assert params[:4] == (TENANT, "OTA", ACCOUNT, "PRODUCTION")
             db.access = (*params[4:], db.access[2] + 1)
             return _FakeResult()
+        if "SELECT evidence_ref FROM capability_evidence" in sql:
+            assert params[:3] == (TENANT, ACCOUNT, "PRODUCTION")
+            recorded_at, evidence_ref = db.evidence[params[3]]
+            return _FakeResult((evidence_ref,) if params[5] == recorded_at else None)
         if "FROM capability_evidence" in sql:
             assert params[:3] == (TENANT, ACCOUNT, "PRODUCTION")
             availability = "DEGRADED" if params[3] == db.degraded else "AVAILABLE"
-            return _FakeResult(rows=[("v1", "api-1", checked, "SUPPORTED", "ACTIVE", "GRANTED", availability, True, True)])
+            recorded_at, _ = db.evidence[params[3]]
+            return _FakeResult(rows=[("v1", "api-1", recorded_at, "SUPPORTED", "ACTIVE", "GRANTED", availability, True, True)])
         if "FROM work_event" in sql and "operation_reserved" in sql:
             return _FakeResult()
         if "JOIN LATERAL" in sql and "source(status)" in sql:
@@ -99,18 +106,41 @@ def post(target, action, before, key="command", **values):
                 headers={"HTTP_IDEMPOTENCY_KEY": key})[:2]
 
 
-def _provider(connection, *, selected=True, injected=True, provider="provider-a"):
+def _record_provider_evidence(connection, ops, *, provider, document, checked_at):
+    config, db, _, _ = connection
+    bound = config["onboarding"].connectors[ACCOUNT]
+    ref = provider_binding_evidence_ref(provider, document, proof_ref=f"check-{checked_at.isoformat()}")
+    ts = checked_at.isoformat()
+    capabilities = dict(bound._capabilities)
+    for op in ops:
+        db.evidence[op] = (checked_at, ref)
+        desc = capabilities[op]
+        capabilities[op] = replace(desc, verification=replace(desc.verification, checked_at=ts))
+    updated_account = replace(bound.account, checked_at=ts)
+    updated_config = replace(bound.config, account=updated_account)
+    config["onboarding"].connectors[ACCOUNT] = ControlledProviderAdapter(
+        updated_config, capabilities, transport=bound._transport)
+
+
+def _provider(connection, *, selected=True, injected=True, provider="provider-a",
+              document="internal-document", update_evidence=True, checked_at=None):
     config, db, _, connector = connection
-    account = ProviderAccount(TENANT, TENANT, ACCOUNT, "production", "v1", "api-1", connector.account.checked_at)
+    ts = checked_at or db.evidence[WRITE][0]
+    account = ProviderAccount(TENANT, TENANT, ACCOUNT, "production", "v1", "api-1", ts.isoformat())
     capabilities = {}
     for op in (WRITE, READ):
         descriptor = connector.describe_capability(op)
-        capabilities[op] = replace(descriptor, verification=replace(descriptor.verification, environment="production"))
+        capabilities[op] = replace(descriptor, verification=replace(
+            descriptor.verification, environment="production", checked_at=ts.isoformat()))
     capabilities[WRITE] = replace(capabilities[WRITE], lookup=replace(capabilities[WRITE].lookup, method=READ))
-    binding = ProviderAdapterConfig(provider, account, selected=selected, official_api_document_ref="internal-document")
+    binding = ProviderAdapterConfig(provider, account, selected=selected, official_api_document_ref=document)
     db.transport = Mock(spec=ProviderTransport)
     config["onboarding"].connectors[ACCOUNT] = ControlledProviderAdapter(
         binding, capabilities, transport=db.transport if injected else None)
+    if update_evidence:
+        ref = provider_binding_evidence_ref(provider, document, proof_ref=f"initial-{ts.isoformat()}")
+        for op in (READ, WRITE):
+            db.evidence[op] = (ts, ref)
     return create_application(**config)
 
 
@@ -137,12 +167,27 @@ def test_renewal_rechecks_provider_after_rebinding_same_account(connection):
     assert post(target, "pause", current(target)[0])[0] == 200
     paused, rows = current(target)
     assert rows[WRITE]["actions"] == ["renew"]
-    rebound = _provider(connection, provider="provider-b")
+    rebound = _provider(connection, provider="provider-b", update_evidence=False)
     assert post(rebound, "renew", paused)[0] == 409
     assert db.access == (False, "MERCHANT_PAUSED", 2)
     refreshed, rows = current(rebound)
     assert refreshed["version"] != paused["version"]
-    assert post(rebound, "renew", refreshed)[0] == 200
+    assert "provider-b" not in str(refreshed) and "internal-document" not in str(refreshed)
+    assert "UNVERIFIED" in rows[READ]["gaps"] and "UNVERIFIED" in rows[WRITE]["gaps"]
+    assert not rows[WRITE]["actions"]
+    assert post(rebound, "renew", refreshed, key="stale-evidence")[0] == 409
+    assert db.access == (False, "MERCHANT_PAUSED", 2)
+    assert db.audit == ["PAUSE_PUBLICATION"]
+    checked = db.today - timedelta(minutes=1)
+    _record_provider_evidence(connection, (WRITE,), provider="provider-b", document="internal-document", checked_at=checked)
+    partial, rows = current(rebound)
+    assert not rows[WRITE]["actions"] and "UNVERIFIED" in rows[READ]["gaps"]
+    assert post(rebound, "renew", partial, key="write-only")[0] == 409
+    assert db.access == (False, "MERCHANT_PAUSED", 2)
+    _record_provider_evidence(connection, (READ,), provider="provider-b", document="internal-document", checked_at=checked)
+    verified, rows = current(rebound)
+    assert rows[WRITE]["actions"] == ["renew"] and not rows[READ]["gaps"] and not rows[WRITE]["gaps"]
+    assert post(rebound, "renew", verified, key="both-verified") == (200, {"status": "RESUMED", "revision": 3})
     assert not db.transport.mock_calls
     assert db.audit == ["PAUSE_PUBLICATION", "RESUME_PUBLICATION"]
 
@@ -156,16 +201,18 @@ def test_renewal_rejects_rebinding_during_pending_check(connection, monkeypatch,
     connectors = config["onboarding"].connectors
     bound = connectors[ACCOUNT]
     execute = db.execute
+    new_provider = "provider-b" if change == "provider" else "provider-a"
+    new_document = "revised-document" if change == "document" else "internal-document"
 
     def query(sql, params=()):
         if "FROM channel_publication " in sql:
             monkeypatch.setattr(db, "execute", execute)
             if change == "provider":
                 connectors[ACCOUNT] = ControlledProviderAdapter(
-                    replace(bound.config, provider_id="provider-b"),
+                    replace(bound.config, provider_id=new_provider),
                     {op: bound.describe_capability(op) for op in (READ, WRITE)}, transport=db.transport)
             else:
-                bound.config = replace(bound.config, official_api_document_ref="revised-document")
+                bound.config = replace(bound.config, official_api_document_ref=new_document)
         return execute(sql, params)
 
     monkeypatch.setattr(db, "execute", query)
@@ -173,10 +220,69 @@ def test_renewal_rejects_rebinding_during_pending_check(connection, monkeypatch,
     assert db.access == (False, "MERCHANT_PAUSED", 2)
     assert db.audit == ["PAUSE_PUBLICATION"]
     refreshed, rows = current(target)
-    assert refreshed["version"] != paused["version"] and "revised-document" not in str(refreshed)
+    assert refreshed["version"] != paused["version"]
+    assert new_provider not in str(refreshed) and new_document not in str(refreshed)
+    assert "UNVERIFIED" in rows[READ]["gaps"] and "UNVERIFIED" in rows[WRITE]["gaps"]
+    assert not rows[WRITE]["actions"]
+    assert post(target, "renew", refreshed, key="after-rebind-old-proof")[0] == 409
+    assert db.access == (False, "MERCHANT_PAUSED", 2)
+    assert db.audit == ["PAUSE_PUBLICATION"]
+    checked = db.today - timedelta(minutes=1)
+    _record_provider_evidence(connection, (READ, WRITE), provider=new_provider, document=new_document, checked_at=checked)
+    verified, rows = current(target)
     assert rows[WRITE]["actions"] == ["renew"]
-    assert post(target, "renew", refreshed)[0] == 200
+    assert post(target, "renew", verified, key="after-rebind-new-proof") == (200, {"status": "RESUMED", "revision": 3})
     assert not db.transport.mock_calls
+
+
+@pytest.mark.parametrize("change", ["provider", "document"])
+@pytest.mark.parametrize("order", ["pause_then_rebind", "rebind_then_pause"])
+@pytest.mark.parametrize("first_only", [WRITE, READ])
+def test_rebinding_matrix_blocks_old_and_partial_evidence_before_renewal(connection, change, order, first_only):
+    _, db, _, _ = connection
+    target = _provider(connection, provider="provider-a", document="doc-a")
+    new_provider = "provider-b" if change == "provider" else "provider-a"
+    new_document = "doc-b" if change == "document" else "doc-a"
+    if order == "pause_then_rebind":
+        assert post(target, "pause", current(target)[0], key="pause")[0] == 200
+        rebound = _provider(connection, provider=new_provider, document=new_document, update_evidence=False)
+    else:
+        rebound = _provider(connection, provider=new_provider, document=new_document, update_evidence=False)
+        assert post(rebound, "pause", current(rebound)[0], key="pause")[0] == 200
+    assert db.access == (False, "MERCHANT_PAUSED", 2)
+    blocked, rows = current(rebound)
+    assert "UNVERIFIED" in rows[READ]["gaps"] and "UNVERIFIED" in rows[WRITE]["gaps"]
+    assert not rows[WRITE]["actions"]
+    assert new_provider not in str(blocked) and new_document not in str(blocked)
+    assert post(rebound, "renew", blocked, key="old-proof")[0] == 409
+    assert db.access == (False, "MERCHANT_PAUSED", 2) and db.audit == ["PAUSE_PUBLICATION"]
+    checked = db.today - timedelta(minutes=1)
+    _record_provider_evidence(connection, (first_only,), provider=new_provider, document=new_document, checked_at=checked)
+    partial, rows = current(rebound)
+    other = READ if first_only == WRITE else WRITE
+    assert "UNVERIFIED" in rows[other]["gaps"] and not rows[WRITE]["actions"]
+    assert post(rebound, "renew", partial, key="partial-proof")[0] == 409
+    assert db.access == (False, "MERCHANT_PAUSED", 2) and db.audit == ["PAUSE_PUBLICATION"]
+    _record_provider_evidence(connection, (other,), provider=new_provider, document=new_document, checked_at=checked)
+    verified, rows = current(rebound)
+    assert not rows[READ]["gaps"] and not rows[WRITE]["gaps"] and rows[WRITE]["actions"] == ["renew"]
+    assert post(rebound, "renew", verified, key="full-proof") == (200, {"status": "RESUMED", "revision": 3})
+    assert db.access == (True, None, 3)
+    assert db.audit == ["PAUSE_PUBLICATION", "RESUME_PUBLICATION"]
+    assert not db.transport.mock_calls
+
+
+def test_unrebound_provider_recovers_normally_with_existing_binding_evidence(connection):
+    _, db, _, _ = connection
+    target = _provider(connection, provider="provider-a", document="doc-a")
+    before, rows = current(target)
+    assert not rows[READ]["gaps"] and not rows[WRITE]["gaps"] and rows[WRITE]["actions"] == ["pause"]
+    assert post(target, "pause", before, key="pause") == (200, {"status": "PAUSED", "revision": 2})
+    paused, rows = current(target)
+    assert rows[WRITE]["actions"] == ["renew"]
+    assert post(target, "renew", paused, key="renew") == (200, {"status": "RESUMED", "revision": 3})
+    assert db.access == (True, None, 3)
+    assert db.audit == ["PAUSE_PUBLICATION", "RESUME_PUBLICATION"]
 
 
 def test_renewal_rejects_newer_read_evidence_while_waiting_for_quota(connection, monkeypatch):

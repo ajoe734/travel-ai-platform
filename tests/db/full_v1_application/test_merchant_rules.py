@@ -1,16 +1,37 @@
 """正式 AUTHORITY_GRANT 由核准、暫停、恢復至撤回。只模擬部署端身分核對。"""
 from datetime import timedelta
+from uuid import uuid4
 
+import psycopg
 import pytest
 
 from db.repository import full_v1
 from services.authorization.repository import PostgresAuthorizationRepository
+from services.authorization.service import AuthorizationService
+from services.authorization.temporal import parse_timestamp
 from tests.db.full_v1_application.test_application_postgres import _call
-from tests.db.full_v1_application.test_merchant_settings import install, merchant_store, stores
+from tests.db.full_v1_application.test_merchant_settings import (
+    admin_fetchone, admin_scalar, command_lock_key, install, merchant_store,
+    run_concurrent_same_key, run_under_lock_wait, selected_merchant_store, stores, switch_back,
+)
 from tests.full_v1.application.test_merchant_rules import PATH, proposal, propose
 
 
 __all__ = ("install", "stores")
+
+
+class _SimpleAuthority:
+    def __init__(self, tenant, actor_id):
+        self.tenant = tenant
+        self.actor = {"actor_kind": "EMPLOYEE", "actor_id": actor_id}
+
+    def permits(self, store, actor, action, verified_ref, resource):
+        if store != self.tenant or actor != self.actor:
+            return False
+        if action == "preview_standing_rule_impact":
+            return resource is None and bool(verified_ref)
+        return action in {"approve_decision", "retain_approval", "revoke_approval", "reject_decision",
+                          "get_standing_rule", "pause_standing_rule", "resume_standing_rule"} and bool(resource)
 
 
 @pytest.mark.parametrize("revise_order", [False, True])
@@ -107,3 +128,184 @@ def test_store_rules_control_one_approval_without_issuing_an_execution(stores, a
         assert [(c["sequence"], c["action"]) for c in repo.list_standing_rule_controls(tenant, original)] == [
             (1, "PAUSE"), (2, "RESUME")]
         assert not repo.find_authorizations_referencing_approval(tenant, original)
+
+
+def _seed_rule(stores, authority, *, version="availability-v1", hours=2):
+    manager, north, _, _ = stores
+    tenant = north["store"]
+    with manager.command(manager.switch(tenant)) as ctx:
+        now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        rule = proposal(tenant, north["work"], north["order"], north["account"], (now + timedelta(hours=hours)).isoformat())
+        rule["service_or_policy_version"] = version
+        propose(ctx.conn, authority, rule, now)
+        return rule, now
+
+
+def test_rules_preview_preserves_overlapping_segments_and_rejects_stale_save_in_postgres(
+        stores, app_database_url, admin_database_url):
+    manager, north, _, _ = stores
+    tenant = north["store"]
+    authority = _SimpleAuthority(tenant, manager.actor)
+    v1_payload, now = _seed_rule(stores, authority, version="availability-v1", hours=2)
+    app = merchant_store(stores, app_database_url, authority=authority)
+
+    def send(action, item, key):
+        headers = {"HTTP_IDEMPOTENCY_KEY": key}
+        body = dict(rule=item["rule"], expected_version=item["version"])
+        if action == "save":
+            body.update(revision=item["revision"], payload_hash=item["payload_hash"])
+            headers["HTTP_X_APPROVAL_NONCE"] = item["nonce"]
+        return _call(app, PATH + "/" + action, "north", method="POST", body=body, headers=headers)
+
+    v1_draft, = _call(app, PATH, "north")[1]["rules"]
+    _, v1_preview = send("preview", v1_draft, "v1-p")
+    assert send("save", v1_preview, "v1-s")[0] == 200
+    v1_active, = _call(app, PATH, "north")[1]["rules"]
+    effective = now + timedelta(hours=1)
+    with manager.command(manager.switch(tenant)) as ctx:
+        svc = AuthorizationService(PostgresAuthorizationRepository(ctx.conn, tenant_id=tenant, authority=authority))
+        svc.revoke_approval(tenant_id=tenant, approval_id=v1_active["approval_id"], revoked_by=authority.actor,
+                            reason="定時撤回", created_at=now.isoformat(), effective_at=effective.isoformat())
+    v2_payload = dict(v1_payload, root_business_key="policy:" + str(uuid4()), service_or_policy_version="availability-v2")
+    with manager.command(manager.switch(tenant)) as ctx:
+        propose(ctx.conn, authority, v2_payload, now)
+
+    rows = _call(app, PATH, "north")[1]["rules"]
+    v2_draft = next(r for r in rows if r["conditions"]["service_or_policy_version"] == "availability-v2")
+    status, stale_preview = send("preview", v2_draft, "v2-p-stale")
+    assert status == 200 and stale_preview["coverage"] == "SINGLE_EFFECTIVE_RULE"
+    segment, = stale_preview["overlapping_rules"]
+    assert segment["rule"] == v1_active["rule"] and segment["status"] == "ACTIVE" and segment["effective"] is True
+    assert segment["effective_expires_at"] == v1_active["effective_expires_at"]
+    assert parse_timestamp(segment["scheduled_revocation_at"]) == effective
+    for hidden in (v1_payload["root_business_key"], "定時撤回", v1_active["approval_id"], "authorization_id"):
+        assert hidden not in str(stale_preview)
+
+    v1_sched = next(r for r in rows if r["rule"] == v1_active["rule"])
+    assert send("pause", v1_sched, "v1-pause")[0] == 200
+    assert send("save", stale_preview, "v2-s-stale")[0] == 409
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM approval_record WHERE tenant_id=%s", (tenant,)) == 1
+    status, fresh_preview = send("preview", v2_draft, "v2-p-fresh")
+    assert status == 200 and fresh_preview["overlapping_rules"][0]["status"] == "PAUSED"
+    assert send("save", fresh_preview, "v2-s-fresh")[0] == 200
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM approval_record WHERE tenant_id=%s", (tenant,)) == 2
+
+
+def test_rules_store_selection_roundtrip_rejects_stale_version(
+        stores, app_database_url, admin_database_url):
+    manager, north, _, _ = stores
+    tenant = north["store"]
+    authority = _SimpleAuthority(tenant, manager.actor)
+    _seed_rule(stores, authority)
+    with selected_merchant_store(stores, app_database_url, authority=authority) as app:
+        first = _call(app, "/v1/context", "merchant")[1]
+        snap = lambda view: {"HTTP_X_STORE_SNAPSHOT": view["store_snapshot"]}
+        draft, = _call(app, PATH, "merchant", headers=snap(first))[1]["rules"]
+        _, again = switch_back(app)
+        body = {"rule": draft["rule"], "expected_version": draft["version"]}
+        headers = dict(snap(again), HTTP_IDEMPOTENCY_KEY="rules-aba")
+        assert _call(app, PATH + "/preview", "merchant", method="POST", body=body, headers=headers)[0] == 409
+        assert admin_scalar(admin_database_url,
+            "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.rules.preview' AND idempotency_key='rules-aba'",
+            (tenant,)) == 0
+        refreshed, = _call(app, PATH, "merchant", headers=snap(again))[1]["rules"]
+        assert refreshed["version"] != draft["version"]
+        body["expected_version"] = refreshed["version"]
+        assert _call(app, PATH + "/preview", "merchant", method="POST", body=body, headers=headers)[0] == 200
+        assert admin_scalar(admin_database_url,
+            "SELECT count(*) FROM approval_record WHERE tenant_id=%s", (tenant,)) == 0
+        assert admin_scalar(admin_database_url,
+            "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.rules.preview' AND idempotency_key='rules-aba'",
+            (tenant,)) == 1
+
+
+@pytest.mark.parametrize("mode", ["revoked", "expiry"])
+def test_rules_lock_wait_revocation_and_expiry_block_save_and_replay(
+        stores, app_database_url, admin_database_url, mode):
+    manager, north, _, _ = stores
+    tenant = north["store"]
+    authority = _SimpleAuthority(tenant, manager.actor)
+    _seed_rule(stores, authority)
+    sid = str(uuid4())
+    writer = merchant_store(stores, app_database_url, authority=authority, session_id=sid)
+    draft, = _call(writer, PATH, "north")[1]["rules"]
+    status, preview = _call(writer, PATH + "/preview", "north", method="POST",
+                            body=dict(rule=draft["rule"], expected_version=draft["version"]),
+                            headers={"HTTP_IDEMPOTENCY_KEY": f"rules-p-{mode}"})
+    assert status == 200
+    save_body = dict(rule=preview["rule"], expected_version=preview["version"],
+                     revision=preview["revision"], payload_hash=preview["payload_hash"])
+    save_key = f"rules-save-{mode}"
+    headers = {"HTTP_IDEMPOTENCY_KEY": save_key, "HTTP_X_APPROVAL_NONCE": preview["nonce"]}
+
+    deadline = (admin_fetchone(admin_database_url, "SELECT clock_timestamp()")[0] + timedelta(seconds=5)).isoformat()
+    guarded = merchant_store(stores, app_database_url, authority=authority,
+                             expires_at=deadline if mode == "expiry" else None, session_id=sid)
+    status, _ = run_under_lock_wait(
+        admin_database_url, command_lock_key(tenant, manager.actor, "rules", "save", save_key),
+        lambda: _call(guarded, PATH + "/save", "north", method="POST", body=save_body, headers=headers),
+        mode=mode, tenant_id=tenant, actor_id=manager.actor, deadline=deadline)
+    assert status == 403
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM approval_record WHERE tenant_id=%s", (tenant,)) == 0
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.rules.save' AND idempotency_key=%s",
+        (tenant, save_key)) == 0
+    if mode == "revoked":
+        with psycopg.connect(admin_database_url, autocommit=True) as admin:
+            admin.execute("UPDATE store_membership SET revoked_at=NULL WHERE tenant_id=%s AND actor_id=%s",
+                          (tenant, manager.actor))
+
+    assert _call(writer, PATH + "/save", "north", method="POST", body=save_body, headers=headers)[0] == 200
+    replay_deadline = (admin_fetchone(admin_database_url, "SELECT clock_timestamp()")[0] + timedelta(seconds=5)).isoformat()
+    replayer = merchant_store(stores, app_database_url, authority=authority,
+                              expires_at=replay_deadline if mode == "expiry" else None, session_id=sid)
+    status, _ = run_under_lock_wait(
+        admin_database_url, command_lock_key(tenant, manager.actor, "rules", "save", save_key),
+        lambda: _call(replayer, PATH + "/save", "north", method="POST", body=save_body, headers=headers),
+        mode=mode, tenant_id=tenant, actor_id=manager.actor, deadline=replay_deadline)
+    assert status == 403
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM approval_record WHERE tenant_id=%s", (tenant,)) == 1
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.rules.save' AND idempotency_key=%s",
+        (tenant, save_key)) == 1
+
+
+def test_rules_concurrent_same_key_replay_and_different_payload_conflict(
+        stores, app_database_url, admin_database_url):
+    manager, north, _, _ = stores
+    tenant = north["store"]
+    authority = _SimpleAuthority(tenant, manager.actor)
+    _seed_rule(stores, authority)
+    app = merchant_store(stores, app_database_url, authority=authority)
+    draft, = _call(app, PATH, "north")[1]["rules"]
+    status, preview = _call(app, PATH + "/preview", "north", method="POST",
+                            body=dict(rule=draft["rule"], expected_version=draft["version"]),
+                            headers={"HTTP_IDEMPOTENCY_KEY": "rules-p-conc"})
+    assert status == 200
+    save_body = dict(rule=preview["rule"], expected_version=preview["version"],
+                     revision=preview["revision"], payload_hash=preview["payload_hash"])
+    key = "rules-save-conc"
+    headers = {"HTTP_IDEMPOTENCY_KEY": key, "HTTP_X_APPROVAL_NONCE": preview["nonce"]}
+    call_once = lambda: _call(app, PATH + "/save", "north", method="POST", body=save_body, headers=headers)
+    first, second = run_concurrent_same_key(
+        admin_database_url, command_lock_key(tenant, manager.actor, "rules", "save", key),
+        call_once, call_once)
+    assert first[0] == 200 and first == second
+    assert _call(app, PATH + "/save", "north", method="POST",
+                 body=dict(save_body, expected_version="different"), headers=headers)[0] == 400
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM approval_record WHERE tenant_id=%s", (tenant,)) == 1
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='store.rules.save' AND idempotency_key=%s",
+        (tenant, key)) == 1
+    active, = _call(app, PATH, "north")[1]["rules"]
+    assert _call(app, PATH + "/pause", "north", method="POST",
+                 body=dict(rule=active["rule"], expected_version=active["version"]),
+                 headers={"HTTP_IDEMPOTENCY_KEY": "rules-pause-conc"})[0] == 200
+    assert admin_scalar(admin_database_url,
+        "SELECT count(*) FROM idempotency_key_record WHERE tenant_id=%s AND operation='authorization.standing_rule_control'",
+        (tenant,)) == 1

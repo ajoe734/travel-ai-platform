@@ -39,7 +39,39 @@ def _verified(connector, proof, health, observation):
         return False
 
 
-def _operation(conn, ctx, store, account, channel, environment, connector, key, required):
+def provider_binding_digest(provider_id: str, official_api_document_ref: str) -> str:
+    if (not isinstance(provider_id, str) or not provider_id.strip()
+            or not isinstance(official_api_document_ref, str) or not official_api_document_ref.strip()):
+        raise ValueError("provider_id and official_api_document_ref are required")
+    return request_hash({"provider_id": provider_id, "official_api_document_ref": official_api_document_ref})
+
+
+def provider_binding_evidence_ref(provider_id: str, official_api_document_ref: str, *, proof_ref: str = "verified") -> str:
+    if not isinstance(proof_ref, str) or not proof_ref.strip():
+        raise ValueError("proof_ref is required")
+    return f"provider-binding:{provider_binding_digest(provider_id, official_api_document_ref)}:{proof_ref.strip()}"
+
+
+def _binding_evidence_matches(evidence_ref, provider):
+    if (not isinstance(evidence_ref, str) or not provider or len(provider) != 2
+            or not all(isinstance(v, str) and v.strip() for v in provider)):
+        return False
+    prefix = f"provider-binding:{provider_binding_digest(*provider)}:"
+    return evidence_ref.startswith(prefix) and bool(evidence_ref[len(prefix):].strip())
+
+
+def _evidence_ref(conn, *, tenant_id, account_id, environment, operation, contract_version, checked_at):
+    row = conn.execute(
+        """SELECT evidence_ref FROM capability_evidence
+           WHERE tenant_id=%s AND account_id=%s AND environment=%s AND operation=%s
+             AND contract_version=%s AND checked_at=%s""",
+        (tenant_id, account_id, environment, operation, contract_version, checked_at),
+    ).fetchone()
+    return row[0] if row else None
+
+
+def _operation(conn, ctx, store, account, channel, environment, connector, key, required,
+               *, provider=None, require_provider_binding=False):
     try:
         descriptor = connector.describe_capability(key) if connector else None
     except (AttributeError, KeyError, ValueError):
@@ -65,7 +97,14 @@ def _operation(conn, ctx, store, account, channel, environment, connector, key, 
     gaps.extend(observation.gaps)
     if descriptor.mode == ConnectorMode.MANUAL:
         gaps.append("MANUAL")
-    if not _verified(connector, descriptor.verification, health, observation):
+    verified = _verified(connector, descriptor.verification, health, observation)
+    if verified and require_provider_binding:
+        ref = _evidence_ref(conn, tenant_id=ctx.tenant, account_id=account, environment=environment,
+                            operation=key, contract_version=health["contract"], checked_at=health["checked_at"])
+        if (not _binding_evidence_matches(ref, provider)
+                or (environment != "PRODUCTION" and descriptor.verification.sandbox_evidence != ref)):
+            verified = False
+    if not verified:
         gaps.append("UNVERIFIED")
     if key in _PUBLICATION:
         kind, effect = _PUBLICATION[key]
@@ -127,12 +166,14 @@ def _account(ctx, context, store, row, *, lock, managing):
             or identity["store_id"] != ctx.tenant):
         connector = None
     provider, ready = _provider_binding(connector, ctx.tenant)
+    has_provider = connector is not None and getattr(connector, "provider_status", None) is not None
     required = set(recorded or [])
     if access:
         required.update(_PUBLICATION)
 
     def inspect(key):
-        item = _operation(conn, ctx, store, account, channel, environment, connector, key, key in required)
+        item = _operation(conn, ctx, store, account, channel, environment, connector, key, key in required,
+                          provider=provider, require_provider_binding=has_provider)
         if item is None:
             return None
         if not ready or store.onboarding.connectors.get(account) is not registered:
