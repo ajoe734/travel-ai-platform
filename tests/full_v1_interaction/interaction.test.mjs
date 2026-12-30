@@ -1073,6 +1073,51 @@ test('規則預覽保留跨版本重疊段並拒收內部敏感欄位或重複�
   }
 });
 
+test('衝突的已核准規則保留暫停動作，暫停其中一筆後另一筆恢復授權中，無批准或零剩餘不提供暫停', async () => {
+  const approvedConflict = (rule, approval_id, version) => ({
+    ...standingRule(), rule, version, status: 'CONFLICT', approval_id,
+    approved_by: { actor_id: 'staff-1' }, approved_at: storeAt, effective_expires_at: storeEnd,
+    remaining: 1, control_sequence: 0, actions: ['pause', 'resume', 'withdraw'],
+  });
+  const first = approvedConflict('rule-1', 'a1', 'version-1');
+  const second = approvedConflict('rule-2', 'a2', 'version-2');
+  const d = await openStore('rules', { rules: [first, second] });
+  assert.deepEqual(d.m.ui.state.data.rules.map(row => [row.rule, row.status, row.actions]), [
+    ['rule-1', 'CONFLICT', ['pause', 'withdraw']],
+    ['rule-2', 'CONFLICT', ['pause', 'withdraw']],
+  ]);
+  assert.deepEqual(d.m.ui.state.actions, ['pause', 'withdraw']);
+  assert.match(d.html(), /id="pause-rule-1"[\s\S]*id="pause-rule-2"/);
+  assert.doesNotMatch(d.html(), /data-act="resume"/);
+  d.srv.addRoute('/v1/rules/pause', () => {
+    Object.assign(first, { status: 'PAUSED', version: 'version-1b', control_sequence: 1, actions: ['withdraw'] });
+    Object.assign(second, { status: 'ACTIVE', version: 'version-2b', actions: ['pause', 'withdraw'] });
+    return storeJson({ status: 'PAUSED', rule: 'rule-1', approval_id: 'a1', control_sequence: 1 });
+  });
+  await d.click('pause', 'rule-1');
+  assert.equal(d.calls.at(-2).path, '/v1/rules/pause');
+  assert.equal(d.calls.at(-1).path, '/v1/rules');
+  assert.match(d.html(), /已暫停原授權/);
+  assert.match(d.html(), /已暫停[\s\S]*授權中/);
+  assert.deepEqual(d.m.ui.state.data.rules.map(row => [row.rule, row.status, row.actions]), [
+    ['rule-1', 'PAUSED', ['withdraw']],
+    ['rule-2', 'ACTIVE', ['pause', 'withdraw']],
+  ]);
+  assert.match(d.html(), /id="pause-rule-2"/);
+  assert.doesNotMatch(d.html(), /data-act="resume"|id="pause-rule-1"/);
+
+  const pendingConflict = { ...standingRule(), rule: 'rule-3', version: 'version-3',
+    status: 'CONFLICT', approval_id: null, remaining: null, actions: ['pause', 'withdraw'] };
+  const exhaustedConflict = { ...approvedConflict('rule-4', 'a3', 'version-4'),
+    remaining: 0, actions: ['pause', 'withdraw'] };
+  const neg = await openStore('rules', { rules: [pendingConflict, exhaustedConflict] });
+  assert.deepEqual(neg.m.ui.state.data.rules.map(row => [row.rule, row.status, row.actions]), [
+    ['rule-3', 'CONFLICT', ['withdraw']],
+    ['rule-4', 'CONFLICT', ['withdraw']],
+  ]);
+  assert.doesNotMatch(neg.html(), /data-act="pause"|data-act="resume"/);
+});
+
 test('規則資料有額外敏感欄位、跨店參照或不完整的分項時，不提供核准或顯示條件', async () => {
   const link = { case_id: 'hidden', work_id: 'work', issued_at: storeAt, dispatched: false };
   for (const change of [r => r.nonce = 'hidden', r => r.conditions.manifest_items[0].secret = 'hidden',

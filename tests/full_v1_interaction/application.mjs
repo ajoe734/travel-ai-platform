@@ -780,6 +780,42 @@ async function exerciseRulesOverlap({ now }) {
   assert.match(html(), /據點資料已變更/);
 }
 
+async function exerciseRulesConflict({ now, first, second }) {
+  Date.now = () => Date.parse(now);
+  const x = environment();
+  const { ui } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  await x.click('open-store-view', 'rules');
+  const byId = id => ui.state.data.rules.find(r => r.rule === id);
+  for (const id of [first, second]) {
+    assert.equal(byId(id).status, 'CONFLICT');
+    assert.deepEqual(byId(id).actions, ['pause', 'withdraw']);
+    assert.ok(html().includes(`id="pause-${id}"`) && html().includes(`id="withdraw-${id}"`));
+    assert.ok(!html().includes(`id="resume-${id}"`));
+  }
+  assert.match(html(), /適用規則衝突/);
+  await x.click('pause', first);
+  assert.equal(sent.at(-2).path, '/v1/rules/pause');
+  assert.equal(sent.at(-1).path, '/v1/rules');
+  assert.equal(byId(first).status, 'PAUSED');
+  assert.equal(byId(first).control_sequence, 1);
+  assert.deepEqual(byId(first).actions, ['withdraw']);
+  assert.equal(byId(second).status, 'ACTIVE');
+  assert.deepEqual(byId(second).actions, ['pause', 'withdraw']);
+  assert.match(html(), /已暫停原授權/);
+  assert.match(html(), /授權中/);
+  await x.click('pause', second);
+  assert.equal(sent.at(-2).path, '/v1/rules/pause');
+  assert.equal(sent.at(-1).path, '/v1/rules');
+  for (const id of [first, second]) {
+    assert.equal(byId(id).status, 'PAUSED');
+    assert.equal(byId(id).control_sequence, 1);
+    assert.deepEqual(byId(id).actions, ['resume', 'withdraw']);
+  }
+}
+
 async function exerciseMerchantSwitchRevoke({ now }) {
   Date.now = () => Date.parse(now);
   const x = environment();
@@ -951,6 +987,7 @@ try {
   else if (initial.scenario === 'merchant') await exerciseMerchant(initial);
   else if (initial.scenario === 'connection-rebind') await exerciseConnectionRebind(initial);
   else if (initial.scenario === 'rules-overlap') await exerciseRulesOverlap(initial);
+  else if (initial.scenario === 'rules-conflict') await exerciseRulesConflict(initial);
   else if (initial.scenario === 'merchant-switch-revoke') await exerciseMerchantSwitchRevoke(initial);
   else if (['settings', 'rules'].includes(initial.scenario)) await exerciseStoreControls(initial);
   else if (initial.scenario === 'traveler-verify') await exerciseTravelerVerify(initial);

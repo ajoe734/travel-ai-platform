@@ -660,6 +660,44 @@ def test_merchant_rules_overlapping_preview_and_stale_save(rules):
     assert len(db.approvals) == 1
 
 
+def test_merchant_rules_conflict_pause_restores_sibling_rule_round_trip(rules):
+    from services.authorization.repository import PostgresAuthorizationRepository
+    from services.authorization.service import AuthorizationService
+
+    target, db, _, authority = rules
+    _, listing, _ = call(target, "GET", "/v1/rules")
+    r1_draft, = listing["rules"]
+    r1_id = r1_draft["rule"]
+    r2_payload = dict(r1_draft["conditions"], root_business_key="policy:" + str(uuid4()))
+    r2_id = propose(db, authority, r2_payload, db.today)["id"]
+    repo = PostgresAuthorizationRepository(db, tenant_id=TENANT, authority=authority)
+    svc = AuthorizationService(repo)
+    for rid, key in ((r1_id, "conflict-a1"), (r2_id, "conflict-a2")):
+        decision = repo.get_decision_latest(TENANT, rid)
+        nonce = repo.issue_nonce(TENANT, rid, decision["revision"], decision["payload_hash"])
+        svc.approve_decision(
+            tenant_id=TENANT, decision_id=rid, expected_revision=decision["revision"], nonce_id=nonce,
+            selected_option_id=decision["display_payload"]["approval_option_id"], approved_by=ACTOR,
+            verified_actor_ref="session:seed", scope_manifest=decision["display_payload"]["manifest_items"],
+            approved_at=db.today.isoformat(), idempotency_key="seed:" + key,
+        )
+    status, initial, _ = call(target, "GET", "/v1/rules")
+    assert status == 200
+    assert [(r["status"], r["actions"]) for r in initial["rules"]] == [
+        ("CONFLICT", ["pause", "withdraw"]), ("CONFLICT", ["pause", "withdraw"]),
+    ]
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        return call(target, method, path, token=token, **options)
+
+    _run_client(dict(scenario="rules-conflict", now=db.today.isoformat(), first=r1_id, second=r2_id), dispatch)
+    assert len(db.approvals) == 2 and db.revoked == {}
+    assert {aid: [(c["sequence"], c["action"]) for c in db.controls[aid]] for aid in db.approvals} == {
+        aid: [(1, "PAUSE")] for aid in db.approvals
+    }
+
+
 def test_merchant_export_checks_source_and_displays_only_current_reference(merchant):
     target, db = configured_exports(merchant)
 

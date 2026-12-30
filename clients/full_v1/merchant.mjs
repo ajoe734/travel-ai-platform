@@ -150,7 +150,7 @@ export function rulesView(context, result, writable) {
     const scheduledTimeReached = scheduled !== undefined && Date.parse(scheduled) <= Date.now();
     const allowed = writable && current && !scheduledTimeReached ? row.actions.filter(action =>
       (action === 'preview' && row.status === 'PENDING' && !row.approval_id) ||
-      (action === 'pause' && row.status === 'ACTIVE' && row.remaining > 0 && text(row.approval_id)) ||
+      (action === 'pause' && ['ACTIVE', 'CONFLICT'].includes(row.status) && row.remaining > 0 && text(row.approval_id)) ||
       (action === 'resume' && row.status === 'PAUSED' && row.control_sequence > 0 &&
         row.remaining > 0 && text(row.approval_id)) ||
       (action === 'withdraw' && (['ACTIVE', 'CONFLICT', 'PENDING', 'EXHAUSTED'].includes(row.status) ||

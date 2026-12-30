@@ -1019,7 +1019,33 @@ class MerchantControlsScenario(Scenario):
                 ctx.conn, tenant_id=tenant, channel="OTA", connector_account_id=account,
                 environment="MOCK", publication_enabled=True, reason=None,
             )
-            rule_payload = proposal(tenant, north["work"], north["order"], account, (now + timedelta(hours=2)).isoformat())
+            # 規則提案綁定獨立案件與工作（AI_AGENT、owner_revision=0），不受 north["case"] 的接手與降權交接影響。
+            rule_case, rule_work, rule_quote, rule_order = uid(), uid(), uid(), uid()
+            case_repository.create_case(
+                ctx.conn, tenant_id=tenant, case_id=rule_case, case_type="BOOKING", demand_revision=1,
+                current_owner=dict(actor_kind="AI_AGENT", actor_id=self.org),
+                next_step={"summary": "持續授權規則案件"},
+            )
+            ctx.conn.execute(
+                """INSERT INTO work (tenant_id,id,case_id,work_type,objective,
+                   completion_contract_version,completion_conditions,principal,status)
+                   VALUES (%s,%s,%s,'BOOKING','持續授權規則工作','v1','{}'::jsonb,'{}'::jsonb,'RUNNING')""",
+                (tenant, rule_work, rule_case),
+            )
+            ctx.conn.execute(
+                """INSERT INTO quote_snapshot (tenant_id,id,case_id,content,content_hash,
+                   total_amount_minor_units,total_currency,total_currency_scale_ref)
+                   VALUES (%s,%s,%s,'{"promise":"規則標的"}'::jsonb,repeat('a',64),'1800','TWD','iso4217-TWD')""",
+                (tenant, rule_quote, rule_case),
+            )
+            ctx.conn.execute(
+                """INSERT INTO order_record (tenant_id,id,case_id,quote_id,status,
+                   total_amount_minor_units,total_currency,total_currency_scale_ref,
+                   supplier_booking_status,payment_status)
+                   VALUES (%s,%s,%s,%s,'CONFIRMED','1800','TWD','iso4217-TWD','CONFIRMED','CAPTURED')""",
+                (tenant, rule_order, rule_case, rule_quote),
+            )
+            rule_payload = proposal(tenant, rule_work, rule_order, account, (now + timedelta(hours=2)).isoformat())
             created = propose(ctx.conn, self.authority, rule_payload, now)
             rule_id = created["id"]
 
@@ -1118,6 +1144,7 @@ class MerchantControlsScenario(Scenario):
         return dict(bound="provider-b")
 
     def restore_connection_binding(self):
+        from datetime import timedelta
         from services.organization.context import StoreSession
         from tests.db.full_v1_application.test_merchant_connection import _make_bound_adapter
 
@@ -1125,7 +1152,7 @@ class MerchantControlsScenario(Scenario):
         with self.connect() as conn:
             session = StoreSession(conn, organization_id=self.org, actor_id=self.staff)
             with session.command(session.switch(tenant)) as ctx:
-                now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+                now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0] - timedelta(seconds=1)
                 verified = _make_bound_adapter(tenant, account, "provider-b", "doc-b", now, transport=self.transport)
                 for op in ("publication.update", "publication.read"):
                     full_v1.record_capability(
@@ -1161,7 +1188,7 @@ class MerchantControlsScenario(Scenario):
                 tenant, account,
             )
             scope_events = rows(
-                """SELECT action, subject FROM scope_event
+                """SELECT action, subject::text FROM scope_event
                    WHERE tenant_id=%s ORDER BY seq""",
                 tenant,
             )
