@@ -59,7 +59,7 @@ def test_managed_support_http_contract(merchant):
     assert call(app, "GET", "/v1/support")[0] == 403
 
 
-def test_offline_merchant_can_only_read_the_store_backlog(merchant):
+def test_offline_merchant_can_only_read_the_store_backlog(merchant, monkeypatch):
     config, db, users = merchant
     # 比照 create_dev_application(store_label="north")，合成登入沒有受管會話或 ThreadRuntime。
     user = replace(users["Bearer merchant"], session_id=None)
@@ -83,8 +83,18 @@ def test_offline_merchant_can_only_read_the_store_backlog(merchant):
     assert call(app, "GET", "/v1/support")[0] == 403
     db.role, db.environment = "MANAGER", "PRODUCTION"
     assert call(app, "GET", "/v1/support")[0] == 403
-    sessions.revoke("merchant")
-    assert call(app, "GET", "/v1/support")[0] == 401
+    db.environment = "MOCK"
+    execute = db.execute
+
+    def revoke_during_read(query, params=()):
+        result = execute(query, params)
+        if "LEFT JOIN operation_schedule" in query:
+            sessions.revoke("merchant")
+        return result
+
+    monkeypatch.setattr(db, "execute", revoke_during_read)
+    status, denied, _ = call(app, "GET", "/v1/support")
+    assert status == 401 and "items" not in denied
 
 
 def test_support_login_cannot_borrow_merchant_authority(merchant, monkeypatch):
@@ -153,12 +163,13 @@ def recovery_trace(merchant, monkeypatch, operation="booking.create", *, workben
         status = "FAILED"
     elif operation == "publication.update":
         db.publication_grants = {"work.trace", "publication.read"}
-        snapshot = {"channel": "OTA", "account": ACCOUNT}
-        key = f"publication.update:{work}:ota"
+        channel = "WEB" if workbench_kind == "SERVICE_REVISION" else "OTA"
+        snapshot = {"channel": channel, "account": ACCOUNT}
+        key = f"publication.update:{work}:{channel.lower()}"
         if workbench_kind:
             improvement = workbench_kind == "IMPROVEMENT"
             db.root = "improvement:option" if improvement else "publication.batch:" + work
-            item = f"publish:{uuid4()}:OTA:{ACCOUNT}:1" if improvement else "publish:ota"
+            item = f"publish:{uuid4()}:OTA:{ACCOUNT}:1" if improvement else "publish:web"
             snapshot.update(item_id=item, operation=operation,
                             resource_ref=dict(tenant_id=TENANT, id=str(uuid4()) if improvement else work))
             if improvement:
@@ -541,6 +552,16 @@ def test_workbench_dispatch_recovery_uses_original_group_evidence(connection, mo
 
     def sql(query, params=()):
         # 工作台 GROUP 的分項只記 execution.dispatch_started，沒有另建 channel_publication。
+        if kind == "SERVICE_REVISION":
+            if "FROM source_account a" in query:
+                assert params == (TENANT, ACCOUNT, ACCOUNT)
+                return _FakeResult(rows=[(ACCOUNT, "WEB", db.case, ["publication.read", "publication.update"])])
+            if "FROM channel_publication_access" in query:
+                assert params == (TENANT, "WEB", ACCOUNT, "PRODUCTION")
+                return _FakeResult((*params, *db.access, db.today))
+            if "FROM channel_publication " in query and "GROUP BY status" in query:
+                assert params == (TENANT, "WEB", "PRODUCTION")
+                return _FakeResult(rows=[])
         if "JOIN LATERAL" in query and "source(status)" in query:
             return _FakeResult(rows=[])
         if "execution.dispatch_started" in query:
