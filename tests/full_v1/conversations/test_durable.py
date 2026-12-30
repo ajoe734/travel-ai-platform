@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 import json
 
 import pytest
@@ -393,6 +394,36 @@ def test_reconciliation_without_original_attempt_cannot_authorize_a_new_dispatch
     assert calls == []
 
 
+@pytest.mark.parametrize(("scope", "changes", "error"), [
+    ({"tenant_id": "bad-id"}, {}, "tenant_id must be a UUID"),
+    ({"owner": {"id": "bad-id"}}, {}, "owner id must be a UUID"),
+    ({"thread": {"id": "bad-id"}}, {}, "thread id must be a UUID"),
+    ({"session": {"id": "bad-id"}}, {}, "session id must be a UUID"),
+    ({"session": {"id": " "}}, {}, "session id must be a UUID"),
+    ({}, {"reply_event_id": "bad-id"}, "reply_event_id must be a UUID"),
+    ({}, {"attempt_id": "bad-id"}, "attempt_id must be a UUID"),
+    ({}, {"correlation_id": "bad-id"}, "correlation_id must be a UUID"),
+    ({}, {"reply_event_id": " "}, "delivery identifiers must be non-blank"),
+    ({}, {"retry_key": ""}, "delivery identifiers must be non-blank"),
+    ({}, {"occurred_at": None}, "occurred_at must be an RFC3339 timestamp"),
+    ({}, {"occurred_at": " "}, "occurred_at must be an RFC3339 timestamp"),
+    ({}, {"occurred_at": "bad-date"}, "occurred_at must be an RFC3339 timestamp"),
+    ({}, {"occurred_at": "2026-12-21T09:00:00"}, "occurred_at must include timezone"),
+])
+def test_invalid_reply_rejected_before_transaction_or_provider_io(scope, changes, error):
+    from tests.full_v1.authorization.test_identity_link import NOW, binding, ref
+
+    conn = _Conn()
+    request = dict(binding=binding() | scope, reply_event_id=ref(20)["id"], attempt_id=ref(21)["id"],
+                   correlation_id=ref(22)["id"], retry_key="reply-1", occurred_at=NOW,
+                   payload={"text": "合成客服回覆"}, submit=lambda: pytest.fail("dispatched"),
+                   reconcile_unknown=lambda: pytest.fail("looked up"))
+    with pytest.raises(ValueError) as raised:
+        delivery.submit_customer_reply(conn, **(request | changes))
+    assert str(raised.value) == error
+    assert not conn.calls
+
+
 @pytest.fixture
 def delivery_history(monkeypatch):
     """以 SQLite 記憶體執行正式 outbox 讀寫語句，僅驗證回放決策，不驗 PG 鎖、RLS 或交易。"""
@@ -499,6 +530,34 @@ def delivery_history(monkeypatch):
         assert not occupied
     finally:
         database.close()
+
+
+@pytest.mark.parametrize("received_at", ["2026-12-21T09:00:00Z", "2026-12-21T08:59:59Z"])
+def test_reply_replay_preserves_receipt_times_and_equivalent_uuid(delivery_history, received_at):
+    # 投遞只驗證兩個必要時間，不套用收件的先後順序，也不改寫供應商原值。
+    h = delivery_history
+    receipt = replace(h.receipt("DELIVERED"), occurred_at="2026-12-21T17:00:00+08:00", received_at=received_at)
+    assert h.submit(h.first.upper(), lambda: receipt, occurred_at=receipt.occurred_at) is receipt
+    assert h.submit(h.first, occurred_at="2026-12-21T09:00:00Z") == receipt
+    assert h.sent == [h.first.upper()]
+    assert h.events() == ["Conversation.DeliveryAttemptStarted", "Conversation.DeliveryAttemptRecorded"]
+
+
+@pytest.mark.parametrize(("change", "error"), [
+    ({"occurred_at": " "}, "receipt occurred_at must be an RFC3339 timestamp"),
+    ({"received_at": None}, "receipt received_at must be an RFC3339 timestamp"),
+    ({"occurred_at": "2026-12-21T09:00:00"}, "receipt occurred_at must include timezone"),
+    ({"received_at": "2026-12-21T09:00:00"}, "receipt received_at must include timezone"),
+])
+def test_invalid_provider_time_leaves_dispatch_unknown_without_resending(delivery_history, change, error):
+    h = delivery_history
+    with pytest.raises(ValueError) as raised:
+        h.submit(h.first, lambda: replace(h.receipt("DELIVERED"), **change))
+    assert str(raised.value) == error
+    assert h.submit(h.first).status == "UNKNOWN"
+    assert h.events() == ["Conversation.DeliveryAttemptStarted"]
+    assert h.submit(h.first, lookup=lambda: h.receipt("DELIVERED")).status == "DELIVERED"
+    assert h.sent == [h.first]
 
 
 @pytest.mark.parametrize(("status", "reconciled", "change"), [
