@@ -74,13 +74,21 @@ def test_fail_before_io(overrides, reason):
     assert not result.stdout and "fixture" not in result.stderr
 
 
+def test_recovery_uses_the_same_startup_guards():
+    assert full_v1_recovery.StartupError is run_full_v1.StartupError
+    assert full_v1_recovery.require is run_full_v1.require
+    assert full_v1_recovery.require_offline_settings is run_full_v1.require_offline_settings
+    assert full_v1_recovery.offline is run_full_v1.offline
+
+
 def test_offline_guard_blocks_socket_before_dns_or_connect():
     probe = """
 import socket, sys
 from scripts.run_full_v1 import offline, StartupError
 sys.addaudithook(offline)
 for call in (lambda: socket.getaddrinfo('supplier.invalid', 443),
-             lambda: socket.socket().connect(('192.0.2.1', 443))):
+             lambda: socket.socket().connect(('192.0.2.1', 443)),
+             lambda: socket.socket(socket.AF_INET, socket.SOCK_DGRAM).sendto(b'x', ('192.0.2.1', 443))):
     try:
         call()
     except StartupError:
