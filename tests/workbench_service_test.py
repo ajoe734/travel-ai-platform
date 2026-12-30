@@ -227,7 +227,7 @@ class PendingNeverShownAsSuccess(unittest.TestCase):
         status = service.get_work_status(TENANT, work["id"])
         self.assertEqual(status["channels"]["WEB"], "pending")
 
-        service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
+        service._connector.advance_review(TENANT, f"publication.update:{work['id']}:web", "LIVE_VERIFIED")
         work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")  # reconcile -> DONE
         status = service.get_work_status(TENANT, work["id"])
         self.assertEqual(status["channels"]["WEB"], "live")
@@ -313,8 +313,8 @@ class PartialResultsAreHonest(unittest.TestCase):
         work, _ = _propose_and_approve(service, channels=("WEB", "PARTNER"))
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch both
 
-        service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
-        service.simulate_channel_review_result(TENANT, work["id"], "PARTNER", "REJECTED")
+        service._connector.advance_review(TENANT, f"publication.update:{work['id']}:web", "LIVE_VERIFIED")
+        service._connector.advance_review(TENANT, f"publication.update:{work['id']}:partner", "REJECTED")
         work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
 
         self.assertEqual(work["status"], "PARTIAL")
@@ -341,7 +341,7 @@ class NormalFlowNeedsNoPerStepExecuteButton(unittest.TestCase):
         # run_worker_tick delegates to the unified ExecutionWorker path.
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch both channels
         for channel in ("WEB", "PARTNER"):
-            service.simulate_channel_review_result(TENANT, work["id"], channel, "LIVE_VERIFIED")
+            service._connector.advance_review(TENANT, f"publication.update:{work['id']}:{channel.lower()}", "LIVE_VERIFIED")
         ticks = 0
         while service.get_work_status(TENANT, work["id"])["status"] not in ("COMPLETED", "PARTIAL", "FAILED"):
             service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:2%d:00Z" % ticks)
@@ -415,7 +415,7 @@ class StoredEntitiesMatchDomainSchemas(unittest.TestCase):
         service = _new_service()
         work, _ = _propose_and_approve(service, channels=("WEB",))
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
-        service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
+        service._connector.advance_review(TENANT, f"publication.update:{work['id']}:web", "LIVE_VERIFIED")
         work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
 
         schema_validation.validate_work(work)
@@ -634,7 +634,7 @@ class ExecutionPhaseGuards(unittest.TestCase):
         service = _new_service()
         work, _ = _propose_and_approve(service, channels=("WEB",))
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
-        service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
+        service._connector.advance_review(TENANT, f"publication.update:{work['id']}:web", "LIVE_VERIFIED")
         work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
         self.assertEqual(work["status"], "COMPLETED")
         first_completed_at = work["completion_record"]["completed_at"]

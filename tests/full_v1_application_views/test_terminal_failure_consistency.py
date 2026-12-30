@@ -62,7 +62,7 @@ def test_two_channel_rejection(monkeypatch, web_result, web_state, terminal_stat
         (TENANT, f"publication.update:{work_id}:web", "WEB"),
     ]
 
-    service.simulate_channel_review_result(TENANT, work_id, "WEB", web_result)
+    connector.advance_review(TENANT, f"publication.update:{work_id}:web", web_result)
     waiting = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
     check_views(service, waiting, "WAITING_EXTERNAL", {"WEB": web_state, "PARTNER": "pending"})
     evidence = []
@@ -87,7 +87,7 @@ def test_two_channel_rejection(monkeypatch, web_result, web_state, terminal_stat
         evidence.append(item)
     check_evidence(waiting, evidence)
 
-    service.simulate_channel_review_result(TENANT, work_id, "PARTNER", "REJECTED")
+    connector.advance_review(TENANT, f"publication.update:{work_id}:partner", "REJECTED")
     now = "2026-12-18T01:06:00Z"
     now_iso = "2026-12-18T01:06:00+00:00"
     terminal = service.run_worker_tick(TENANT, work_id, now)

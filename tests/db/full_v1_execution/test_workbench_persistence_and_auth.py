@@ -163,8 +163,8 @@ def test_workbench_restart_persistence_fv1_auth_and_io_outside_tx(
     assert all(item["work_id"] != work["id"] for item in restarted.get_home_view(tenant_b))
 
     # 渠道審核完成後再 tick -> COMPLETED + CompletionEvidence + Outbox
-    restarted.simulate_channel_review_result(tenant_a, work["id"], "WEB", "LIVE_VERIFIED")
-    restarted.simulate_channel_review_result(tenant_a, work["id"], "PARTNER", "LIVE_VERIFIED")
+    connector.advance_review(tenant_a, f"publication.update:{work['id']}:web", "LIVE_VERIFIED")
+    connector.advance_review(tenant_a, f"publication.update:{work['id']}:partner", "LIVE_VERIFIED")
     completed = restarted.run_worker_tick(tenant_a, work["id"], now=(now_dt + timedelta(minutes=2)).isoformat())
     assert completed["status"] == "COMPLETED"
     final_status = restarted.get_work_status(tenant_a, work["id"])

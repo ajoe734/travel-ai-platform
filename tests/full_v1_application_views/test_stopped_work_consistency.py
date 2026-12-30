@@ -88,7 +88,7 @@ def test_stop_mixed_channels_keeps_only_sent_operation_in_reconciliation():
 
     # PARTNER's response was lost at dispatch, so the connector must read it back twice:
     # the first reconciliation remains unknown and the late verified result is observed on the second.
-    service.simulate_channel_review_result(TENANT, work_id, "PARTNER", "LIVE_VERIFIED")
+    connector.advance_review(TENANT, f"publication.update:{work_id}:partner", "LIVE_VERIFIED")
     waiting = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
     assert waiting["status"] == "WAITING_EXTERNAL"
     assert connector.submissions == Counter({partner: 1})

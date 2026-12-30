@@ -123,13 +123,13 @@ def test_mixed_channels_require_verified_readback_for_both():
     assert not connector.lookups
     check_views(service, connector, work_id, {"WEB": "pending", "PARTNER": "pending"}, "RESULT_UNKNOWN")
 
-    service.simulate_channel_review_result(TENANT, work_id, "WEB", "LIVE_VERIFIED")
+    connector.advance_review(TENANT, f"publication.update:{work_id}:web", "LIVE_VERIFIED")
     waiting = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
     assert connector.lookups == {web: 1, partner: 1}
     check_views(service, connector, work_id, {"WEB": "live", "PARTNER": "pending"}, "RESULT_UNKNOWN")
     (web_evidence,) = waiting["completion_evidence"]
 
-    service.simulate_channel_review_result(TENANT, work_id, "PARTNER", "LIVE_VERIFIED")
+    connector.advance_review(TENANT, f"publication.update:{work_id}:partner", "LIVE_VERIFIED")
     completed = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:06:00Z")
     assert connector.submissions == {web: 1, partner: 1}
     assert connector.lookups == {web: 1, partner: 2}

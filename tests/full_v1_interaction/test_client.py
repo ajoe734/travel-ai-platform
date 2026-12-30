@@ -100,7 +100,7 @@ def _work_readbacks():
     steps = []
     for minute, name in (("04", None), ("05", "WEB"), ("06", "PARTNER")):
         if name:
-            service.simulate_channel_review_result(TENANT, work, name, "LIVE_VERIFIED")
+            channel.advance_review(TENANT, f"publication.update:{work}:{name.lower()}", "LIVE_VERIFIED")
         service.run_worker_tick(TENANT, work, f"2026-12-18T01:{minute}:00Z")
         paths = ("/v1/context", "/v1/works", f"/v1/workbench/works/{work}/status")
         step = {}
