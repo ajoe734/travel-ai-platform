@@ -1999,5 +1999,7 @@ def test_provider_io_is_serialized_without_holding_a_transaction_pg(conn, app_da
     with db.connect(app_database_url) as other:
         sent = DeliveryReceipt("DELIVERED", "web-msg", "v1", NOW, LATER)
         receipt = submit_customer_reply(other, **dict(request, attempt_id=uid()),
+                                        check_resend_policy=lambda _conn, claim: claim["failed_attempt_ids"] == (
+                                            request["attempt_id"].lower(),),
                                         submit=lambda: calls.append("retry") or sent)
         assert receipt == sent and calls == ["send", "retry"]

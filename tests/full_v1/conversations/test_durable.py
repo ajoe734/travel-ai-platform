@@ -276,7 +276,8 @@ def _reply_history(monkeypatch, stage, *, orphan=False):
         if stage == "Started" or orphan:
             return _Result()
         return _Result(("CustomerReplyDelivery", request["reply_event_id"],
-                        "Conversation.DeliveryAttemptRecorded", recorded))
+                        "Conversation.DeliveryAttemptRecorded", recorded,
+                        request["reply_event_id"], request["correlation_id"]))
 
     def append(_conn, **event):
         nonlocal resolved
@@ -405,9 +406,8 @@ def delivery_history(monkeypatch):
     migration = Path(__file__).resolve().parents[3] / "db/migrations/0005_idempotency_outbox_inbox.up.sql"
     ddl = migration.read_text().split("CREATE TABLE outbox_event", 1)[1].split(";", 1)[0]
     database = sqlite3.connect(":memory:")
-    database.execute("CREATE TABLE response_delivery(tenant_id, id, session_id, cause, attempt, status)")
-    database.execute("CREATE TABLE conversation_event(tenant_id, id, sequence)")
     database.execute("CREATE TABLE outbox_event" + ddl.replace("now()", "CURRENT_TIMESTAMP"))
+    channel_rows = []
 
     def parameter(value):
         # 模擬 PG 的 uuid 欄位以標準字串傳回。payload 內的原始 UUID 拼法保持不變。
@@ -431,8 +431,11 @@ def delivery_history(monkeypatch):
             locks.append(args[0])
             return _Result()
         if "UNION" in sql:
-            assert args == (TENANT, reply, TENANT, reply)
+            assert args == (TENANT, reply, reply, TENANT, reply)
             assert f"delivery-reply:{TENANT}:{reply}" in locks
+        if "FROM response_delivery" in sql:
+            assert args == (correlation, TENANT, reply)
+            return _Result(many=channel_rows)
         statement = sql.replace("%s", "?").replace("::text", "").replace("::uuid", "")
         return database.execute(statement, tuple(map(parameter, args)))
 
@@ -441,10 +444,15 @@ def delivery_history(monkeypatch):
     monkeypatch.setattr(delivery, "_authorize_delivery", lambda *_: None)
     monkeypatch.setattr(delivery, "database_now", lambda _: NOW)
     reply, first, retry, correlation = (ref(i)["id"] for i in range(160, 164))
-    sent = []
+    sent, policies = [], []
 
-    def receipt(status):
-        return delivery.DeliveryReceipt(status, "mock-1", "v1", NOW, NOW)
+    def allow_retry(connection, claim):
+        assert conn is connection
+        policies.append(claim)
+        return True
+
+    def receipt(status, provider_id="mock-1"):
+        return delivery.DeliveryReceipt(status, provider_id, "v1", NOW, NOW)
 
     def reconcile(status):
         delivery._append_reconciliation(
@@ -459,14 +467,13 @@ def delivery_history(monkeypatch):
 
         request = dict(binding=binding(), reply_event_id=reply, attempt_id=attempt,
                        retry_key="reply-1", correlation_id=correlation, payload={"text": "合成客服回覆"},
-                       occurred_at=NOW, submit=provider, reconcile_unknown=lookup)
+                       occurred_at=NOW, submit=provider, reconcile_unknown=lookup, check_resend_policy=allow_retry)
         return delivery.submit_customer_reply(conn, **(request | changes))
 
-    def channel_receipt(status, number=1):
-        index = database.execute("SELECT COUNT(*) FROM conversation_event").fetchone()[0] + 1
-        database.execute("INSERT INTO conversation_event VALUES (?,?,?)", (TENANT, index, index))
-        database.execute("INSERT INTO response_delivery VALUES (?,?,?,?,?,?)",
-                         (TENANT, index, "web", reply, number, status))
+    def channel_receipt(status, number=1, *, session=ref(12)["id"], reply_session=ref(12)["id"],
+                        reference="mock-1", source="PROCESSED"):
+        # 主線與 inbox 的正式關聯由 test_text_channels_pg.py 驗證。
+        channel_rows.append((session, number, status, reference, reply_session, source))
 
     def mismatched_start(**change):
         # 只用正式 writer 建立不可變的歷史紀錄，模擬舊資料各階段綁定不一致。
@@ -487,7 +494,7 @@ def delivery_history(monkeypatch):
 
     try:
         yield SimpleNamespace(channel_receipt=channel_receipt, submit=submit, reconcile=reconcile, receipt=receipt,
-                              sent=sent, first=first, retry=retry, locks=locks, events=events,
+                              sent=sent, first=first, retry=retry, locks=locks, events=events, policies=policies,
                               mismatched_start=mismatched_start)
         assert not occupied
     finally:
@@ -596,6 +603,22 @@ def test_later_failed_channel_receipt_can_release_that_same_attempt(delivery_his
     h.submit(h.first, "FAILED")
     h.channel_receipt("QUEUED")
     h.channel_receipt("FAILED")
+    assert h.submit(h.retry).status == "DELIVERED"
+    assert h.sent == [h.first, h.retry]
+
+
+@pytest.mark.parametrize("initial", ["QUEUED", "ACCEPTED", "UNKNOWN"])
+def test_matching_terminal_channel_failure_allows_one_retry(delivery_history, initial):
+    h = delivery_history
+    lookup = (lambda: h.receipt("ACCEPTED")) if initial == "UNKNOWN" else None
+    known = h.submit(h.first, initial, lookup=lookup)
+    assert known.status == ("ACCEPTED" if lookup else initial)
+    h.channel_receipt(known.status)
+    with pytest.raises(ValueError, match="replay conflict"):
+        h.submit(h.retry)
+    h.channel_receipt("FAILED")
+    assert h.submit(h.retry).status == "DELIVERED"
+    assert h.submit(h.first) == known
     assert h.submit(h.retry).status == "DELIVERED"
     assert h.sent == [h.first, h.retry]
 

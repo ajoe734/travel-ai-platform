@@ -27,8 +27,11 @@ class _AttemptReader:
         return _Result(self.row)
 
 
-def _payload():
-    return {"text": "合成訊息"}
+def _claim(reply_event_id):
+    return {
+        "reply_event_id": reply_event_id, "attempt_id": "attempt", "retry_key": "retry-key",
+        "correlation_id": "correlation", "payload_hash": receipt_payload_hash({"text": "合成訊息"}),
+    }
 
 
 def _receipt_payload(*, reply_event_id="reply"):
@@ -42,11 +45,10 @@ def _receipt_payload(*, reply_event_id="reply"):
 
 def test_attempt_id_replay_conflict_is_decided_before_delivery_boundary():
     row = ("CustomerReplyDelivery", "other-reply", "Conversation.DeliveryAttemptRecorded",
-           _receipt_payload(reply_event_id="other-reply"))
+           _receipt_payload(reply_event_id="other-reply"), "other-reply", "correlation")
     with pytest.raises(ValueError, match="delivery attempt replay conflict"):
         delivery._recorded_attempt(
-            _AttemptReader(row), tenant_id="tenant", attempt_id="attempt", reply_event_id="reply",
-            retry_key="retry-key", correlation_id="correlation", payload_hash=receipt_payload_hash(_payload()),
+            _AttemptReader(row), tenant_id="tenant", claim=_claim("reply"),
         )
 
 
@@ -70,10 +72,9 @@ def test_psycopg_uuid_aggregate_matches_json_reply_id():
 
     reply = uuid4()
     row = ("CustomerReplyDelivery", reply, "Conversation.DeliveryAttemptRecorded",
-           _receipt_payload(reply_event_id=str(reply)))
+           _receipt_payload(reply_event_id=str(reply)), reply, "correlation")
     receipt = delivery._recorded_attempt(
-        _AttemptReader(row), tenant_id="tenant", attempt_id="attempt", reply_event_id=str(reply),
-        retry_key="retry-key", correlation_id="correlation", payload_hash=receipt_payload_hash(_payload()),
+        _AttemptReader(row), tenant_id="tenant", claim=_claim(str(reply)),
     )
     assert receipt.status == "DELIVERED"
 
