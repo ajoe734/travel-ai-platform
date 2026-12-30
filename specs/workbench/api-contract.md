@@ -59,4 +59,4 @@
 - `POST /v1/workbench/works/{id}/stop` 僅接受非空白 `reason`，依工作 `available_actions` 中的 `stop` 顯示。具工作讀寫權的 MANAGER 可停止工作，OPERATOR 僅可停止自己交代且無正式排程的工作。重複停止沿用原停止紀錄，回傳 `cancelled`、`reconcile` 及 `work`。停止只取消尚未送出的任務，已送出部分沿原交易查核，重讀時依當下進度更新待查清單。
 - `take_over` 同時移轉回覆及操作權。`return_to_ai` 交還前重讀來源並保留人工成果。
 - `run_worker_tick` 委派 `ExecutionWorker.tick_work` 驗證授權並派送或查核。`process_inbound_event` 處理去重及序列，`check_overdue_deadlines` 處理逾期升級。渠道讀回已核准版本且對應任務完成後，才計入完成證據。
-- `simulate_channel_review_result` 只供模擬。實際渠道進度來自受驗證的回傳或排程查核。
+- 測試直接在合成渠道以 `advance_review` 推進審核，工作台不提供模擬結果的命令。實際渠道進度來自受驗證的回傳或排程查核。
