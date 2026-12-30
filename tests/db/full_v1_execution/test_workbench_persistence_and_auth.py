@@ -163,8 +163,20 @@ def test_workbench_restart_persistence_fv1_auth_and_io_outside_tx(
     assert all(item["work_id"] != work["id"] for item in restarted.get_home_view(tenant_b))
 
     # 渠道審核完成後再 tick -> COMPLETED + CompletionEvidence + Outbox
-    restarted.simulate_channel_review_result(tenant_a, work["id"], "WEB", "LIVE_VERIFIED")
-    restarted.simulate_channel_review_result(tenant_a, work["id"], "PARTNER", "LIVE_VERIFIED")
+    persisted_tasks = {
+        task["request_snapshot"]["channel"]: task
+        for task in restarted._repo.list_tasks_for_work(tenant_a, work["id"])
+        if task["kind"] == "ACTION" and task["operation"] == "publication.update"
+    }
+    assert set(persisted_tasks) == {"WEB", "PARTNER"}
+    for channel_name, task in persisted_tasks.items():
+        assert task["tenant_id"] == tenant_a
+        assert task["work_id"] == {"tenant_id": tenant_a, "id": work["id"]}
+        assert task["business_key"] == f"publication.update:{work['id']}:{channel_name.lower()}"
+    with pytest.raises(PermissionError, match="tenant mismatch"):
+        connector.advance_review(tenant_b, persisted_tasks["WEB"]["business_key"], "LIVE_VERIFIED")
+    connector.advance_review(tenant_a, persisted_tasks["WEB"]["business_key"], "LIVE_VERIFIED")
+    connector.advance_review(tenant_a, persisted_tasks["PARTNER"]["business_key"], "LIVE_VERIFIED")
     completed = restarted.run_worker_tick(tenant_a, work["id"], now=(now_dt + timedelta(minutes=2)).isoformat())
     assert completed["status"] == "COMPLETED"
     final_status = restarted.get_work_status(tenant_a, work["id"])

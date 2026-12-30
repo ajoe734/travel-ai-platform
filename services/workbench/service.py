@@ -976,11 +976,6 @@ class WorkbenchService:
             escalation_due_at=_utc_iso(escalation_due_at) if escalation_due_at else None,
         )
 
-    # -- Test/demo-only helper, never a production merchant endpoint --------
-    def simulate_channel_review_result(self, tenant_id: str, work_id: str, channel: str, outcome: str) -> None:
-        business_key = f"publication.update:{work_id}:{channel.lower()}"
-        self._connector.advance_review(tenant_id, business_key, outcome)
-
     # -- Merchant-safe reads ------------------------------------------------
     def _work_summary(self, tenant_id: str, work: dict, *, context=None) -> dict:
         if work["tenant_id"] != tenant_id or work["case_id"]["tenant_id"] != tenant_id:

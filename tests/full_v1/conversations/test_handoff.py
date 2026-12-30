@@ -8,6 +8,7 @@ from services.conversations.handoff import (
 from services.conversations.identity_resolution import (
     CaseView, IdentityResolver, Message, Subject, VerifiedLink,
 )
+from tests.full_v1.conversations.test_identity_resolution import assert_identifier_fields, identifier_cases
 
 AI = HandoffState("t", "c")
 TAKE = HandoffEvent("t", "c", "e1", "TAKEOVER", 0)
@@ -140,11 +141,33 @@ def test_interleaved_send_and_takeover():
     assert decide_output(returned, replace(ACTION, state_version=2), frozenset({"op-1"})).reason == "CHECK_REQUIRED"
 
 
-def test_blank_ids_rejected():
-    with pytest.raises(ValueError):
+@identifier_cases
+def test_handoff_identifiers(value, valid):
+    assert_identifier_fields(AI, ("tenant_id", "case_id"), value, valid)
+    assert_identifier_fields(TAKE, ("tenant_id", "case_id", "event_id"), value, valid)
+    assert_identifier_fields(ACTION, ("tenant_id", "case_id", "turn_id"), value, valid)
+    assert_identifier_fields(ContextItem("n", "NOTE", True), ("ref",), value, valid)
+
+    ids = frozenset({"e1", value})
+    if valid:
+        assert replace(AI, applied_event_ids=ids).applied_event_ids == ids
+    else:
+        with pytest.raises(ValueError, match="^識別不可空白$"):
+            replace(AI, applied_event_ids=ids)
+
+
+@identifier_cases
+def test_operation_key_depends_on_output_kind(value, valid):
+    assert_identifier_fields(ACTION, ("operation_key",), value, valid)
+    reply = replace(REPLY, operation_key=value)
+    verdict = decide_output(AI, reply)
+    assert verdict.allowed is (value is None)
+    assert verdict.reason == ("OK" if value is None else "REPLY_HAS_OPERATION_KEY")
+
+
+def test_action_requires_operation_key():
+    with pytest.raises(ValueError, match="^識別不可空白$"):
         AiOutput("t", "c", "ACTION", "turn", 0)
-    with pytest.raises(ValueError):
-        HandoffState("", "c")
 
 
 def test_invalid_context_item_and_negative_versions_rejected():

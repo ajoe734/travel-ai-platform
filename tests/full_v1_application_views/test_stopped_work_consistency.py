@@ -68,11 +68,17 @@ def test_stop_mixed_channels_keeps_only_sent_operation_in_reconciliation():
     connector.service = service
     work_id = approve(service, ["WEB", "PARTNER"])
     connector.work_id = work_id
-    web = (TENANT, f"publication.update:{work_id}:web")
-    partner = (TENANT, f"publication.update:{work_id}:partner")
     tasks = repository.list_tasks_for_work(TENANT, work_id)
     web_task = next(task for task in tasks if task.get("request_snapshot", {}).get("channel") == "WEB")
     partner_task = next(task for task in tasks if task.get("request_snapshot", {}).get("channel") == "PARTNER")
+    for expected_channel, task in (("WEB", web_task), ("PARTNER", partner_task)):
+        assert task["kind"] == "ACTION"
+        assert task["operation"] == "publication.update"
+        assert task["tenant_id"] == TENANT
+        assert task["work_id"] == {"tenant_id": TENANT, "id": work_id}
+        assert task["business_key"] == f"publication.update:{work_id}:{expected_channel.lower()}"
+    web = (TENANT, web_task["business_key"])
+    partner = (TENANT, partner_task["business_key"])
     partner_ref = [{"tenant_id": TENANT, "id": partner_task["id"]}]
 
     stopped = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:04:00Z")
@@ -88,7 +94,7 @@ def test_stop_mixed_channels_keeps_only_sent_operation_in_reconciliation():
 
     # PARTNER's response was lost at dispatch, so the connector must read it back twice:
     # the first reconciliation remains unknown and the late verified result is observed on the second.
-    service.simulate_channel_review_result(TENANT, work_id, "PARTNER", "LIVE_VERIFIED")
+    connector.advance_review(TENANT, partner_task["business_key"], "LIVE_VERIFIED")
     waiting = service.run_worker_tick(TENANT, work_id, "2026-12-18T01:05:00Z")
     assert waiting["status"] == "WAITING_EXTERNAL"
     assert connector.submissions == Counter({partner: 1})

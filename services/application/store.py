@@ -3,6 +3,7 @@ from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import timedelta
+from functools import partial
 from uuid import UUID
 from zoneinfo import ZoneInfoNotFoundError
 
@@ -12,7 +13,11 @@ from services.insights.improvement_metrics import calculate_observations, source
 from services.onboarding.service import Onboarding
 from services.organization.context import StoreSession
 from services.organization.effective_scope import Principal, ResourceKind, Scope
-from .http import InvalidApplicationRequest, _HttpError
+from .connection import connection_command, connections
+from .http import InvalidApplicationRequest, _HttpError, require_store_session
+from .journey import _request, _save
+from .rules import Rules
+from .settings import export_source, member_command, notification_command, settings
 from .threads import _production_account
 
 # 需要題庫派送協作器才能執行的來源索引與撤回命令。
@@ -73,12 +78,18 @@ class ReportingScope:
 class StoreServices:
     def __init__(self, repository, organization_id, onboarding, reporting, *,
                  environment: str = "PRODUCTION", source_dispatcher=None,
-                 selected_store=None, threads=None):
+                 selected_store=None, threads=None, member_login=None, operation_policies=None):
         self.repository = repository
         self.environment = environment
         if selected_store is not None and not callable(selected_store):
             raise ValueError("須由登入服務提供選店範圍")
+        if member_login is not None and not callable(member_login):
+            raise ValueError("據點成員須使用受管登入目錄")
+        if operation_policies is not None and not isinstance(operation_policies, Mapping):
+            raise ValueError("操作政策須依據點、帳號、環境及操作設定")
         self.selected_store = selected_store
+        self.member_login = member_login
+        self.operation_policies = operation_policies if operation_policies is not None else {}
         self.threads = threads
         self.organization_id = str(UUID(str(organization_id)))
         self.onboarding, self.dispatcher = build_onboarding_runtime(
@@ -105,6 +116,7 @@ class StoreServices:
             with self.selected_store(context) as (session, scope):
                 if (not isinstance(session, StoreSession) or not isinstance(scope, Scope)
                         or session.org != self.organization_id or session.actor != actor["actor_id"]
+                        or (context.store_revision is not None and context.store_revision != scope.revision)
                         or scope.principal != Principal(context.tenant_id, session.org, session.actor)
                         or scope.location_ids != frozenset({context.tenant_id})):
                     raise PermissionError
@@ -137,13 +149,31 @@ class StoreServices:
                         pass
                     else:
                         views.append("metrics")
+                if context.session_id:
+                    try:
+                        require_store_session(command.conn, context, self.repository, self.environment, write=False)
+                    except PermissionError:
+                        return views
+                    views.append("connection")
+                    if command.role == "MANAGER":
+                        views.append("settings")
+                        if callable(getattr(self.onboarding.authority, "permits", None)):
+                            views.append("rules")
                 return views
         except PermissionError:
             return []
 
     def view(self, context, group):
+        if group == "settings":
+            with self.session(context) as (session, scope):
+                return settings(session, scope, context, self)
         with self.session(context) as (session, scope), session.command(scope) as command:
             command.require("MANAGER", "OPERATOR")
+            if group in ("connection", "rules"):
+                require_store_session(command.conn, context, self.repository, self.environment, write=False)
+                if group == "connection":
+                    return connections(command, context, self)
+                return Rules(command, context, self.onboarding.authority).view()
             if group == "support":
                 return {"items": recovery_backlog(command.conn, tenant_id=command.tenant)}
             report = self.reporting.get(command.tenant)
@@ -162,6 +192,46 @@ class StoreServices:
                 case_id=case.resource_id, start=start, end=end)
             return dict(build_four_axis_overview(observations, as_of=as_of), start=start.isoformat(),
                         end=end.isoformat(), timezone=report.timezone, as_of=as_of)
+
+    def command(self, context, group, action, payload, key, *, nonce=None):
+        with self.session(context) as (session, scope), session.command(scope) as command:
+            command.require("MANAGER")
+            recheck_session = partial(require_store_session, command.conn, context, self.repository,
+                                      self.environment, manager=True)
+            recheck_session()
+            request = {"session_id": context.view_session, "payload": payload}
+            if group == "rules":
+                request["nonce"] = nonce
+            binding, digest, prior = _request(command.conn, command.tenant, command.actor, f"store.{group}.{action}",
+                                              None, request, key)
+            # 原請求鍵的交易鎖可能等待至登入失效，包含只重讀原收據的請求。
+            recheck_session()
+            if group == "settings" and action == "export":
+                result = export_source(command, context, payload)
+                if prior is None:
+                    _save(command.conn, binding, digest, {"id": result["id"], "revision": result["revision"]})
+                return result
+            if group == "settings" and action == "notifications":
+                result = notification_command(command, context, self, payload, prior)
+                return prior if prior is not None else _save(command.conn, binding, digest, result)
+            if group == "rules":
+                rules = Rules(command, context, self.onboarding.authority)
+                result = rules.command(action, payload, key, nonce, prior)
+                recheck_session()
+                if action == "preview":
+                    if prior is None:
+                        _save(command.conn, binding, digest, {"rule": result["rule"], "version": result["version"]})
+                    return result
+                return prior if prior is not None else _save(command.conn, binding, digest, result)
+            if prior is not None:
+                return prior
+            if group == "settings":
+                result = member_command(command, context, self.member_login, action, payload)
+            elif group == "connection":
+                result = connection_command(command, context, self, action, payload)
+            else:
+                raise InvalidApplicationRequest("不支援此據點命令")
+            return _save(command.conn, binding, digest, result)
 
     def onboard(self, context, payload):
         service, dispatcher = self.onboarding, self.dispatcher

@@ -328,8 +328,8 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
 ### 1. 受管選店與請求快照（`GET`/`POST /v1/context`）
 
 - `services/application/store_selection.py` 以 `StoreSelection`、`StoreMenu`、`StoreChoice` 管理選店。登入後回傳
-  `tenant_id`、`subject_kind`、`actor_id`、`capabilities`、`available_views`（目前只含既有視圖
-  `support`、`onboarding`、`metrics` 或空陣列），並於啟用受管選店目錄時額外回傳 `store_label`、
+  `tenant_id`、`subject_kind`、`actor_id`、`capabilities`、`available_views`（依組裝與授權包含 `support`、`onboarding`、`metrics`、
+  `connection`、`settings`、`rules` 或空陣列），並於啟用受管選店目錄時額外回傳 `store_label`、
   `login_ref`、`store_snapshot`（64 字元 hex）與 `store_choices[{label, tenant_id, selection_id}]`。
 - `POST /v1/context` 僅接受 `{selection_id}` 且須攜帶 `X-Store-Snapshot`；切店成功後重綁同一登入的
   `actor_id` 與 `login_ref`，更新 `store_snapshot` 與新授權，並回到新店總覽清空舊店資料與導覽歷史。
@@ -409,3 +409,39 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
   由 `thread-workbench.mjs` 的 `render`／`handle` 接到既有畫面及 `Interaction` 返回堆疊。
   `mount(document, fetchSession)` 只接受同源請求介面。需要決定時沿用 `decisionPanel` 與
   `submitDecision`，配合各端點既有的選項欄位、版本、內容雜湊及單次批准。
+
+## FV1-UI-MERCHANT-DEV-5 商家設定、連線及持續授權受管契約（基線 d4682ae0）
+
+沿用唯一 WSGI 邊界 `services.application.http.Application` 與唯一組裝入口
+`services.application.threads.create_application`。本版移除被取代的 `store_view`
+參數與分派，改由 `StoreServices.view`／`StoreServices.command` 統一執行；未組裝據點服務或缺少
+持續規則權限來源時一律回傳 `422 CAPABILITY_UNAVAILABLE`。
+
+### 組裝參數
+
+- `create_application(..., member_login=None, operation_policies=None)`：轉交 `StoreServices`，
+  分別注入成員登入目錄與操作政策映射。`operation_policies` 保留原始映射參照，以便在執行與重啟
+  檢查期間偵測即時政策變動。
+
+### 端點與權限
+
+所有命令僅接受 `POST` 與 JSON 物件（不接受 query 或未受信任的上下文欄位），須具備
+`workbench:read`、`workbench:write`、有效 `session_id` 與交易內重驗的 `MANAGER` 角色，並附
+`Idempotency-Key`；規則 `save` 另須附 `X-Approval-Nonce`。
+
+| 讀取／命令路徑 | 職責與關鍵保證 |
+| --- | --- |
+| `GET /v1/settings`、`POST /v1/settings/{permissions,recover,export,notifications}` | 讀取名冊、來源用途與保存、通知彙整與本人渠道偏好、計費及稽核。`permissions`／`recover` 沿用 `change_member`／`recover_expired` 並核對受管登入目錄與名冊版本；`export` 在重播時仍重驗用途、期限與登入；`notifications` 僅限唯一可核實的本人有效渠道，並與派送政策共用同一事件串流。 |
+| `GET /v1/connection`、`POST /v1/connection/{pause,renew}` | 逐操作區分能力支援、帳號授權、商家同意及營運可用性。暫停或改綁後須同時通過 `publication.update` 與 `publication.read` 證據、操作政策及無在途工作檢查；宣告 `provider_status` 之 adapter 另須具備與當前 `(provider_id, official_api_document_ref)` 綁定摘要相符的 `capability_evidence.evidence_ref`（格式 `provider-binding:<sha256>:<proof_ref>`，非 `PRODUCTION` 須同時符合 `sandbox_evidence`）。無論先停後綁或先綁後停，任一項改綁均將兩項操作標為 `UNVERIFIED` 並於重啟回 `409`，不對外輸出供應商或文件識別；等鎖或查核期間任一條件、供應商或文件綁定改變即回 `409`，維持停寫。 |
+| `GET /v1/rules`、`POST /v1/rules/{preview,save,pause,resume,withdraw}` | 沿用 `AUTHORITY_GRANT` 與 `AuthorizationService`。已批准規則回傳 `effective_expires_at`（可早於決策條件期限）；已排定撤回回傳 `scheduled_revocation_at` 且不公開內部理由。`preview` 保留跨版本仍有效的重疊段於 `overlapping_rules`（僅含 `rule`、`revision`、`policy_version`、`status`、`effective`、範圍、`remaining`、`effective_expires_at`、去識別化 `referenced_cases` 與選填 `scheduled_revocation_at`，省略 `root_business_key`、內部理由、`authorization_id` 及 `approval_id`）並綁定影響摘要；預覽後重疊規則發生異動（排定撤回、暫停、撤回、到期或耗用）時 `save` 回 `409`。`conditions` 與回應省略內部 `root_business_key`，核准與版本雜湊仍涵蓋完整決策；預覽與恢復前重鎖原訂單並核對版本。 |
+
+### 選店快照與等鎖重驗
+
+- 啟用 `StoreSelection` 時，`/v1/settings`、`/v1/connection`、`/v1/rules` 核對
+  `X-Store-Snapshot` 後將 `store_revision` 綁入當次 `AuthenticatedContext.view_session` 與畫面版本。
+  切店再切回原店（A → B → A）仍須重讀最新版本；標頭核對後發生切店回 `403`。
+- 透過 `store_session_time` 於取得 `pg_advisory_xact_lock` 與執行外部／授權查核後重驗資料庫時鐘與
+  主管角色，包含同鍵重播讀取原收據的情境；等鎖期間過期或撤權回 `403` 且不留下副作用。
+- **母卡接回位置**：合併後由 `FV1-UI-MERCHANT` 沿預設 `application(fetchSession)` 接回三組前端讀寫。
+  題庫前置與自動判證維持由 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 負責，六組預設前端旅程與
+  瀏覽器整體驗收維持由 `FV1-UI-MERCHANT` 負責。

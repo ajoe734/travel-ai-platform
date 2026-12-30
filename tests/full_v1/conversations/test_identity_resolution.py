@@ -15,6 +15,20 @@ SECOND = Message(PARTNER, "event", "partner-thread", "小林", "繼續查詢", "
 PRIVATE = CaseView("tenant", "case", "alice", ("order",), ("work",))
 LINK = VerifiedLink(PARTNER, "alice", "proof-partner")
 
+identifier_cases = pytest.mark.parametrize(("value", "valid"), [
+    ("case", True), (" 案件-1 ", True), ("", False), (" \t\n", False),
+    (7, False), (b"case", False), (None, False),
+])
+
+
+def assert_identifier_fields(record, fields, value, valid):
+    for field in fields:
+        if valid:
+            assert getattr(replace(record, **{field: value}), field) == value
+        else:
+            with pytest.raises(ValueError, match="^識別不可空白$"):
+                replace(record, **{field: value})
+
 
 @pytest.fixture
 def context():
@@ -130,10 +144,25 @@ def test_no_case_hint_and_replay_after_verification(context):
     assert resolver.receive(replace(SECOND, source_event_id="new")).continuation == PRIVATE
 
 
-def test_blank_identifiers_rejected():
-    with pytest.raises(ValueError):
-        replace(LINK, evidence_ref=" ")
-    with pytest.raises(ValueError):
-        replace(FIRST, source_event_id="")
-    with pytest.raises(ValueError):
-        replace(WEB, tenant_id="")
+@identifier_cases
+def test_identity_identifiers(value, valid):
+    assert_identifier_fields(WEB, ("tenant_id", "channel", "subject_id"), value, valid)
+    assert_identifier_fields(FIRST, ("source_event_id", "conversation_id"), value, valid)
+    assert_identifier_fields(LINK, ("traveler_id", "evidence_ref"), value, valid)
+    assert_identifier_fields(PRIVATE, ("tenant_id", "case_id", "traveler_id"), value, valid)
+
+
+@identifier_cases
+def test_case_id_optional_only_on_message(context, value, valid):
+    resolver, _, cases = context
+    assert_identifier_fields(FIRST, ("case_id",), value, valid or value is None)
+    if valid:
+        view = replace(PRIVATE, case_id=value)
+        cases["tenant", value, "alice"] = view
+        assert resolver.current_view(WEB, value) == view
+        assert resolver.confirmed_view(WEB, value, lambda: True) == view
+    else:
+        with pytest.raises(ValueError, match="^識別不可空白$"):
+            resolver.current_view(WEB, value)
+        with pytest.raises(ValueError, match="^識別不可空白$"):
+            resolver.confirmed_view(WEB, value, lambda: True)

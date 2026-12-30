@@ -700,6 +700,7 @@ def _production_account(connector):
 
 def create_application(*, sessions, repository, connector, threads, source_reader=None, ai_owner=None,
                        organization_id=None, onboarding=None, onboarding_dispatcher=None,
+                       member_login=None, operation_policies=None,
                        environment="PRODUCTION",
                        traveler_binding=None, traveler_brands=None, mock_traveler_authorization=None,
                        booking_source=None, refund_source=None, reporting=None,
@@ -788,13 +789,19 @@ def create_application(*, sessions, repository, connector, threads, source_reade
         traveler_work = partial(project_work, repository, mock_traveler_authorization)
 
     store = None
-    if any(item is not None for item in (onboarding, onboarding_dispatcher, organization_id, reporting)):
+    if member_login is not None and not callable(member_login):
+        raise ValueError("據點成員須使用受管登入目錄")
+    if operation_policies is not None and not isinstance(operation_policies, Mapping):
+        raise ValueError("操作政策須依據點、帳號、環境及操作設定")
+    if any(item is not None for item in (onboarding, onboarding_dispatcher, organization_id, reporting,
+                                         member_login, operation_policies)):
         if not organization_id:
             raise ValueError("導入需要組織與導入服務")
         store = StoreServices(repository, organization_id, onboarding, reporting,
                               environment=environment, source_dispatcher=onboarding_dispatcher,
                               selected_store=getattr(sessions, "selected_store", None),
-                              threads=threads)
+                              threads=threads, member_login=member_login,
+                              operation_policies=operation_policies)
 
     class BoundSessions:
         def __init__(self):
@@ -827,5 +834,5 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                        source_reader=source_reader, ai_owner=ai_owner,
                        onboarding_command=store.onboard if store else None,
                        traveler_work=traveler_work, booking=booking, refunds=refunds, journey=journey,
-                       store=store, store_view=store.view if store else None,
+                       store=store,
                        workspace=workspace, inbound_event=inbound_event)

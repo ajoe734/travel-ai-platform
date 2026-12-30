@@ -189,7 +189,7 @@ def test_selection_rebinds_the_same_login_and_refreshes_authority(stores):
     assert status == 200 and after["tenant_id"] == OTHER and after["store_label"] == "山海旅宿"
     assert after["actor_id"] == before["actor_id"] and after["login_ref"] == before["login_ref"]
     assert after["store_snapshot"] != before["store_snapshot"]
-    assert after["available_views"] == ["support"] and after["capabilities"] == ["workbench:read"]
+    assert after["available_views"] == ["support", "connection"] and after["capabilities"] == ["workbench:read"]
     assert context(target) == after
     assert stores.selected == [stores.directory.scope] and stores.directory.scope.revision != original.revision
     with pytest.raises(PermissionError), stores.session.command(original):

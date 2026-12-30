@@ -12,6 +12,7 @@ from __future__ import annotations
 import importlib
 import unittest
 
+from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from services.authorization import canonical_json
 from services.workbench import schema_validation
 from services.workbench.errors import (
@@ -58,8 +59,25 @@ def _new_repository() -> InMemoryWorkbenchRepository:
     return repository
 
 
-def _new_service() -> WorkbenchService:
-    return WorkbenchService(repository=_new_repository())
+def _new_service(connector: OtaDelayedPublicationMock | None = None) -> WorkbenchService:
+    return WorkbenchService(repository=_new_repository(), connector=connector)
+
+
+def _publication_business_key(
+    repository: InMemoryWorkbenchRepository, tenant_id: str, work_id: str, channel: str
+) -> str:
+    tasks = [
+        task for task in repository.list_tasks_for_work(tenant_id, work_id)
+        if task["kind"] == "ACTION"
+        and task["operation"] == "publication.update"
+        and task["request_snapshot"]["channel"] == channel
+    ]
+    assert len(tasks) == 1
+    task = tasks[0]
+    assert task["tenant_id"] == tenant_id
+    assert task["work_id"] == {"tenant_id": tenant_id, "id": work_id}
+    assert task["business_key"] == f"publication.update:{work_id}:{channel.lower()}"
+    return task["business_key"]
 
 
 def _propose_and_approve(service: WorkbenchService, channels=("WEB", "PARTNER")) -> tuple[dict, dict]:
@@ -221,13 +239,15 @@ class PendingNeverShownAsSuccess(unittest.TestCase):
         self.assertEqual(status["channels"], {"WEB": "pending", "PARTNER": "pending"})
 
     def test_only_a_real_terminal_readback_turns_a_channel_live(self) -> None:
-        service = _new_service()
+        connector = OtaDelayedPublicationMock()
+        service = _new_service(connector=connector)
         work, _ = _propose_and_approve(service, channels=("WEB",))
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch -> WAITING
         status = service.get_work_status(TENANT, work["id"])
         self.assertEqual(status["channels"]["WEB"], "pending")
 
-        service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
+        web_key = _publication_business_key(service._repo, TENANT, work["id"], "WEB")
+        connector.advance_review(TENANT, web_key, "LIVE_VERIFIED")
         work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")  # reconcile -> DONE
         status = service.get_work_status(TENANT, work["id"])
         self.assertEqual(status["channels"]["WEB"], "live")
@@ -273,6 +293,35 @@ class RefreshResumesWork(unittest.TestCase):
         self.assertEqual(home[0]["status"], "WAITING_DECISION")
         self.assertEqual(home[0]["decision_card"]["display_payload"]["content"], MERCHANT_TEXT)
 
+    def test_reloaded_service_reconciles_original_task_key_without_extra_dispatch(self) -> None:
+        shared_repo = _new_repository()
+        connector = OtaDelayedPublicationMock()
+        submit_calls: list[str] = []
+        orig_submit = connector.submit_publication
+
+        def counted_submit(*args, **kwargs):
+            submit_calls.append(args[1])
+            return orig_submit(*args, **kwargs)
+
+        connector.submit_publication = counted_submit  # type: ignore[method-assign]
+        service = WorkbenchService(repository=shared_repo, connector=connector)
+        work, _ = _propose_and_approve(service, channels=("WEB",))
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
+        web_key = _publication_business_key(shared_repo, TENANT, work["id"], "WEB")
+        self.assertEqual(submit_calls, [web_key])
+
+        reloaded = WorkbenchService(repository=shared_repo, connector=connector)
+        self.assertEqual(reloaded.get_work_status(TENANT, work["id"])["channels"], {"WEB": "pending"})
+        self.assertEqual(reloaded.get_home_view(TENANT)[0]["status"], "WAITING_EXTERNAL")
+        self.assertEqual(submit_calls, [web_key])
+
+        connector.advance_review(TENANT, web_key, "LIVE_VERIFIED")
+        completed = reloaded.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
+        self.assertEqual(completed["status"], "COMPLETED")
+        self.assertEqual(reloaded.get_work_status(TENANT, work["id"])["channels"], {"WEB": "live"})
+        self.assertEqual(submit_calls, [web_key])
+        self.assertTrue(reloaded.get_work_status(TENANT, work["id"])["completion_evidence"])
+
 
 class HomeViewReflectsActualMissingFields(unittest.TestCase):
     """A merchant who already provided everything must never be told the
@@ -309,12 +358,15 @@ class HomeViewReflectsActualMissingFields(unittest.TestCase):
 
 class PartialResultsAreHonest(unittest.TestCase):
     def test_one_channel_rejected_yields_partial_not_completed(self) -> None:
-        service = _new_service()
+        connector = OtaDelayedPublicationMock()
+        service = _new_service(connector=connector)
         work, _ = _propose_and_approve(service, channels=("WEB", "PARTNER"))
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch both
 
-        service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
-        service.simulate_channel_review_result(TENANT, work["id"], "PARTNER", "REJECTED")
+        web_key = _publication_business_key(service._repo, TENANT, work["id"], "WEB")
+        partner_key = _publication_business_key(service._repo, TENANT, work["id"], "PARTNER")
+        connector.advance_review(TENANT, web_key, "LIVE_VERIFIED")
+        connector.advance_review(TENANT, partner_key, "REJECTED")
         work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
 
         self.assertEqual(work["status"], "PARTIAL")
@@ -329,7 +381,8 @@ class NormalFlowNeedsNoPerStepExecuteButton(unittest.TestCase):
     """backlog ENG-06: 正常工作不用商家逐步按執行按鈕."""
 
     def test_merchant_facing_calls_end_at_approval_execution_is_a_worker_tick(self) -> None:
-        service = _new_service()
+        connector = OtaDelayedPublicationMock()
+        service = _new_service(connector=connector)
         work, decision = _propose_and_approve(service, channels=("WEB", "PARTNER", ))
         # Exactly the UX 2.1 steps map 1:1 onto merchant-facing service calls:
         # discuss (propose) -> material (submit_missing_input) -> review
@@ -341,7 +394,8 @@ class NormalFlowNeedsNoPerStepExecuteButton(unittest.TestCase):
         # run_worker_tick delegates to the unified ExecutionWorker path.
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")  # dispatch both channels
         for channel in ("WEB", "PARTNER"):
-            service.simulate_channel_review_result(TENANT, work["id"], channel, "LIVE_VERIFIED")
+            key = _publication_business_key(service._repo, TENANT, work["id"], channel)
+            connector.advance_review(TENANT, key, "LIVE_VERIFIED")
         ticks = 0
         while service.get_work_status(TENANT, work["id"])["status"] not in ("COMPLETED", "PARTIAL", "FAILED"):
             service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:2%d:00Z" % ticks)
@@ -354,6 +408,26 @@ class TenantIsolation(unittest.TestCase):
     def test_other_tenant_cannot_read_this_tenants_work(self) -> None:
         service = _new_service()
         work, _ = _propose_and_approve(service)
+        with self.assertRaises(WorkNotFoundError):
+            service.get_work_status(OTHER_TENANT, work["id"])
+
+    def test_other_tenant_cannot_advance_review_for_this_tenants_task(self) -> None:
+        connector = OtaDelayedPublicationMock()
+        service = _new_service(connector=connector)
+        work, _ = _propose_and_approve(service, channels=("WEB",))
+        service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
+        web_key = _publication_business_key(service._repo, TENANT, work["id"], "WEB")
+
+        with self.assertRaises(KeyError):
+            connector.advance_review(OTHER_TENANT, web_key, "LIVE_VERIFIED")
+        self.assertEqual(service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:12:00Z")["status"], "WAITING_EXTERNAL")
+        self.assertEqual(service.get_work_status(TENANT, work["id"])["channels"], {"WEB": "pending"})
+        self.assertEqual(service.get_home_view(OTHER_TENANT), [])
+
+        connector.advance_review(TENANT, web_key, "LIVE_VERIFIED")
+        completed = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
+        self.assertEqual(completed["status"], "COMPLETED")
+        self.assertEqual(service.get_work_status(TENANT, work["id"])["channels"], {"WEB": "live"})
         with self.assertRaises(WorkNotFoundError):
             service.get_work_status(OTHER_TENANT, work["id"])
 
@@ -412,10 +486,12 @@ class StoredEntitiesMatchDomainSchemas(unittest.TestCase):
     re-validate against specs/domain/*.schema.json, not just at write time."""
 
     def test_completed_work_and_tasks_revalidate_against_domain_schemas(self) -> None:
-        service = _new_service()
+        connector = OtaDelayedPublicationMock()
+        service = _new_service(connector=connector)
         work, _ = _propose_and_approve(service, channels=("WEB",))
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
-        service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
+        web_key = _publication_business_key(service._repo, TENANT, work["id"], "WEB")
+        connector.advance_review(TENANT, web_key, "LIVE_VERIFIED")
         work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
 
         schema_validation.validate_work(work)
@@ -631,10 +707,12 @@ class ExecutionPhaseGuards(unittest.TestCase):
             service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
 
     def test_ticking_a_completed_work_again_does_not_rewrite_its_completion_evidence(self) -> None:
-        service = _new_service()
+        connector = OtaDelayedPublicationMock()
+        service = _new_service(connector=connector)
         work, _ = _propose_and_approve(service, channels=("WEB",))
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
-        service.simulate_channel_review_result(TENANT, work["id"], "WEB", "LIVE_VERIFIED")
+        web_key = _publication_business_key(service._repo, TENANT, work["id"], "WEB")
+        connector.advance_review(TENANT, web_key, "LIVE_VERIFIED")
         work = service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:13:00Z")
         self.assertEqual(work["status"], "COMPLETED")
         first_completed_at = work["completion_record"]["completed_at"]
@@ -661,6 +739,13 @@ class ExecutionPhaseGuards(unittest.TestCase):
         work, _ = _propose_and_approve(service, channels=("WEB",))
         service.run_worker_tick(TENANT, work["id"], now="2026-11-27T01:11:00Z")
         self.assertEqual(tx_states_during_io, [0])
+
+    def test_channel_review_simulation_command_removed_from_workbench_service(self) -> None:
+        service = _new_service()
+        self.assertFalse(hasattr(WorkbenchService, "simulate_channel_review_result"))
+        self.assertFalse(hasattr(service, "simulate_channel_review_result"))
+        with self.assertRaises(AttributeError):
+            getattr(service, "simulate_channel_review_result")
 
 
 class RightsConfirmationIsPerAsset(unittest.TestCase):
