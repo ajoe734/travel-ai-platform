@@ -92,10 +92,24 @@ def command_lock_key(tenant: str, actor: str, group: str, action: str, key: str)
     return "journey:" + request_hash((tenant, actor, f"store.{group}.{action}", key))
 
 
-def wait_until_blocking(conn, *, expected: int = 1, timeout: float = 10.0) -> None:
+def wait_until_blocking(conn, *, expected: int = 1, blocker_pid: int | None = None,
+                        timeout: float = 10.0) -> list[int]:
     deadline = monotonic() + timeout
-    while conn.execute("""SELECT count(DISTINCT pid) FROM pg_locks
-                          WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))""").fetchone()[0] < expected:
+    while True:
+        if blocker_pid is None:
+            rows = conn.execute(
+                """SELECT DISTINCT pid FROM pg_locks
+                   WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"""
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT DISTINCT pid FROM pg_locks
+                   WHERE NOT granted AND %s::integer = ANY(pg_blocking_pids(pid))""",
+                (blocker_pid,),
+            ).fetchall()
+        pids = [row[0] for row in rows]
+        if len(pids) >= expected:
+            return pids
         assert monotonic() < deadline, "另一連線未等候預期中的交易鎖"
         sleep(0.01)
 
@@ -120,8 +134,10 @@ def run_concurrent_same_key(admin_database_url, lock_key, first_op, second_op):
     with ThreadPoolExecutor(2) as pool, psycopg.connect(admin_database_url) as holder:
         holder.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (lock_key,))
         first = pool.submit(first_op)
+        (first_pid,) = wait_until_blocking(holder, expected=1)
         second = pool.submit(second_op)
-        wait_until_blocking(holder, expected=2)
+        (second_pid,) = wait_until_blocking(holder, expected=1, blocker_pid=first_pid)
+        assert second_pid != first_pid
     return first.result(timeout=10), second.result(timeout=10)
 
 
