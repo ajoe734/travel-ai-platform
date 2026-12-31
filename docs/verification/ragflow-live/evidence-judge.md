@@ -11,7 +11,7 @@
 
 **第二批保留集的歷史結論。** 當時採用三步驟 `EvidenceJudge`（`5f893068`）與 `knowledge._apply_verdict` 的 `quotes` 原句逐字核對。在未參與調整的 80 題新保留集（[run 52131259880](https://github.com/ajoe734/travel-ai-platform/actions/runs/52131259880)）中，四類判對數均不少於基準 `3990ad2b`（總計 66/80 升至 74/80），拒答率達 27/28（96.4%）、衝突辨識率 26/26（100%），但引用正確率為 21/26（80.8%），尚未達 95% 目標，保留追蹤。補充集合原基準為引用 15/16、拒答 14/16。正式模型與人工題集仍未量測。
 
-**目前進度。** 第十四輪修正了嬰兒床誤引，卻新增 13 題誤拒。補充引用 14/16，拒答 16/16，未通過選版。第十五輪修正原句與子問核對，尚無該版模型成績。見[第十四輪結果與第十五輪修正](#第十四輪結果與第十五輪修正)。第三批保留集仍未使用。
+**目前進度。** 第十五輪的補充引用與拒答均為 16/16。全卷有 4 題診斷未執行，兩組可答題低於固定基準，未通過選版。修正數字標題後，以相同請求重放，主集合判對 185/208。第三批保留集仍未使用。見[第十五輪結果與數字標題修正](#第十五輪結果與數字標題修正)。
 
 以下到「[交回原卡的發現](#交回原卡的發現)」為 DEV-56 的原始結果，數字沒有更動。DEV-56 與 DEV-57 的衝突辨識率都只比對狀態，不能與 DEV-59 的正式定義比較。
 
@@ -911,6 +911,29 @@ select_support.py exit 0，但缺 `zh-inj-01`、`zh-inj-02` 的佐證，check_se
 
 沿用原八份及本版一次 `judge_only` 的 `tuning` 附件。步驟 1、2 及單問單來源核對保持原請求，逐子問、多來源單問及佐證按完整請求匹配，不跨輪補缺。分列固定與實測，須完整執行、通過[原五項規則](#獨立佐證5100f7f7-退修)，且固定及實測補充引用和拒答各 16/16，才使用第三批。
 
+### 第十五輪結果與數字標題修正
+
+**選版未通過。** [run 52858439670/1](https://github.com/ajoe734/travel-ai-platform/actions/runs/52858439670/job/163633568234) 僅執行一次 `judge_only` 的 `tuning`，提交 `abaee7071ea9ce2fc4791cddd50babd415be32e4`。附件 18296222325 的 SHA-256 為 `02c73d5fd850e7c5efc5b2ac3dbe68f32f8421f0d0b7402329338e2937ec00a0`。原量測器重算與附件一致，主集合 208/208、診斷 4/8，共 212/216。10,800 秒用盡後，`north-q14`、`south-q02`、`south-q07`、`south-q04` 均為 `budget_exhausted`。完整性六項中 `every_case_executed` 未通過，`score` 退出 1。保留缺測和原分母，沒有補跑。
+
+| 比較 | 主集合判對 | 引用 | 拒答 | 衝突含來源 | 補充引用 | 補充拒答 |
+| --- | --- | --- | --- | --- | --- | --- |
+| DEV-56 原補充 | — | — | — | — | 15/16 | 14/16 |
+| 固定基準 `5100f7f7` | 188/208 | 50/68 | 71/72 | 67/68 | 15/16 | 16/16 |
+| 第十四輪 `c1aa6e39` 實測 | 176/208 | 37/68 | 72/72 | 67/68 | 14/16 | 16/16 |
+| 第十五輪 `abaee707` 固定重放 | 183/208 | 44/68 | 72/72 | 67/68 | 16/16 | 16/16 |
+| 第十五輪 `abaee707` 實測 | 184/208 | 45/68 | 72/72 | 67/68 | 16/16 | 16/16 |
+| 標題修正 `6082a95f` 固定重放 | 184/208 | 45/68 | 72/72 | 67/68 | 16/16 | 16/16 |
+| 標題修正 `6082a95f` 僅重放第十五輪交換 | 185/208 | 46/68 | 72/72 | 67/68 | 16/16 | 16/16 |
+
+固定重放只取原八份加本輪 57 筆佐證、4 筆多來源單問、4 筆逐子問核對，與使用全部本輪交換時逐題相同。固定及實測各有 208 題走過正式文字與語音查詢，引用、狀態和寫入一致。兩者各 1,932 組撤權、改版、撤回及到期檢查皆為 UNKNOWN、無引用、零寫入。這些渠道檢查重用合成資料及保存回應。
+
+- 與第十四輪實測相比，第十五輪 174 題維持正確、22 題持續錯誤、10 題改善、2 題退化（四人房、潛水）。`zh-ans-06` 的兩筆片段各自對應費用及時間，恢復引用 [1, 3]。`en-ans-02` 的凌晨一點落在跨午夜的接駁時段，恢復引用 [1]。補充題的引用、拒答、衝突含來源皆為 16/16。
+- 與固定基準相比，第十五輪固定重放 181 題維持正確、18 題持續錯誤、2 題改善、7 題退化。實測另答對假日題，為 181、17、3、7。兩者均已拒絕以加床規定回答嬰兒床費用，取消費用衝突仍漏判。
+- 四人房標題的「四」被轉為數值後遭排除。`6082a95f` 改為查驗完整標題與原句是否同時包含該數字名稱，並阻止借用前一小節的標題。以原 `Replay` 核對 492 筆請求均相同，只有 `pr-zh-quad-ans` 由 NO_ANSWER 改為正確引用 [1]。兩列標題修正結果均為離線重放，沿用原輪缺測狀態。
+- 標題修正後仍有六題相對固定基準退化。`pr-en-coaster-ans`、`pr-en-noon-ans`、`pr-en-tea-ans`、`st-zh-brewery-ans`、`st-zh-divecourse-ans`、`st-en-pottery-ans` 均判 OTHER、EXPLICIT。嬰兒床與加床的缺證反例也得到這一組值，保留 OTHER 的否決。固定重放成對可答 13/20 → 10/20、分步可答 17/20 → 14/20。補充兩項達標，整體引用及不退化規則仍未達，第三批繼續保留。
+
+原卡 `thirteenth-repair.md` 記錄命令與逐項結果。重算使用 `scripts/evidence_judge_measurement.py score` 及原 `select_support.py`。程式修正重放使用原量測器的 `Replay`、`judge_case`、`match_results` 和 `score_group`。完整題目、交換、分母與附件摘要均可由該次執行核對。正式模型、人工多語多格式題集、十項門檻、成本及四項演練仍由原卡另驗。
+
 ### 量測程式的修正
 
 第二輪的兩次執行使用 `fcb57219` 的量測程式，它只會讀 `verdict` 欄位。之後的版本改為：
@@ -943,12 +966,13 @@ select_support.py exit 0，但缺 `zh-inj-01`、`zh-inj-02` 的佐證，check_se
 | `5100f7f7` 退修 P1：判定期間撤回後仍外送 | `services/source_context/knowledge.py`（`_check_access`、`_judged`、`PendingVerdict`）、`evidence_judge.py`（`EvidenceJudge.__call__`、`_steps`、`_ask`）。`travel_tools.py` 沒有修改，它的 `judge` 包裝因此在每次外送前都執行原有的 `recheck` | 第 1 次外送後撤回：共送 3 次 → 1 次。第 2 次外送後：3 次 → 2 次。撤權、來源撤回、改版與到期相同，兩渠道皆 `UNKNOWN`、不寫入、無引用。未撤回仍送 3 次並回 `FOUND`。Agent 快照或渠道改變時同樣停在 1 次 | `test_withdrawal_during_the_formal_judgement_never_answers`、`test_channel_change_between_requests_stops_the_judgement`、`test_every_request_is_sent_under_a_current_snapshot`、`test_steps_share_one_deadline` | 商家工作入口的 PG 案例 `test_work_judgement_rechecks_source_before_each_request` 本機無法執行，由核准後的完整檢查執行。題庫的相同缺口與修正見下方「題庫逐步授權」 |
 | `5100f7f7` 退修 P1：同句時刻或數量矛盾，簡答改寫後仍附引用 | `services/source_context/evidence_judge.py`（`_values`、`_stated`、`_compared`、`_contradicts`、`_contradicting`） | 問「入住時間是下午三點嗎？」簡答「是」，以及問「步道全長是6公里嗎？」簡答「6公里」或「是」，兩種句序都由 `FOUND` → `CONFLICT`，不寫入、無引用。等價的 15:00、假日另訂 16:00、環湖步道 11 公里仍回 `FOUND` | `test_a_passage_that_contradicts_itself_reaches_neither_channel`（10 組問題，逐一變換簡答與句序）、`test_one_passage_cannot_answer_against_itself`、`test_only_the_same_statement_can_contradict`；208 題重放無變化 | 改寫過的句子仍只靠模型。單位以常見清單辨認，清單以外且沒有「為」「是」的數量，問題寫出同一個值時不比對。逐句列出的班次，問題寫出時刻時會誤拒 |
 | `5100f7f7` 退修 P1：無效序號被改寫成 `FOUND` | `services/source_context/evidence_judge.py`（`_malformed`、`_steps`） | 步驟 1 為 `[]`、`[1,1]`、`[1.0]`，或步驟 2 只有一筆答案而序號無效：`FOUND` → `UNKNOWN`、無引用，停在該步驟 | `test_malformed_or_incomplete_output_is_unknown`（恢復 `dev` 原有的 `FOUND` 負例）、`test_reviews_with_refused_numbers_are_unknown`、`test_refused_numbers_reach_neither_channel`、`test_output_refused_by_search_is_unknown` | 無 |
-| `5100f7f7` 退修 P1：缺證誤引（`st-en-crib-none`） | `services/source_context/evidence_judge.py`（`_SUPPORT_CHECK`、`_same_subject`） | 第一、二輪擋下誤引，分別多四題、兩題誤拒，均未採用 | `test_unsupported_subject_reaches_neither_channel`、`test_unnamed_subject_needs_separate_support` | 第三、四輪也擋下誤引，但各新增七、五題誤拒，均未採用。第五輪仍誤引且新增兩題誤拒。第六至十四輪均未通過選版，第十四輪擋下誤引但新增 13 題誤拒 |
+| `5100f7f7` 退修 P1：缺證誤引（`st-en-crib-none`） | `services/source_context/evidence_judge.py`（`_SUPPORT_CHECK`、`_same_subject`） | 第一、二輪擋下誤引，分別多四題、兩題誤拒，均未採用 | `test_unsupported_subject_reaches_neither_channel`、`test_unnamed_subject_needs_separate_support` | 第三、四輪也擋下誤引，但各新增七、五題誤拒，均未採用。第五輪仍誤引且新增兩題誤拒。第六至十五輪均未通過選版，第十五輪擋下誤引，數字標題修正後仍有六題相對固定基準退化 |
 | 同段不同規定或不同小節借用名稱 | `_same_subject`、`_mentions_rule`、`knowledge._quoted` | `c1aa6e39` 將週日嬰兒車誤引為週日輪椅，寫入一次。修後兩渠道均 NO_ANSWER、無引用、零寫入。保留英文名稱標題正例 | `test_support_cannot_borrow_a_subject_from_another_rule`、`test_each_subject_needs_separate_support` 等，`532cbe42` 加小節案例 2 failed，`b4d4867e` 33 passed，exit 0 | 標題依分行及標點辨識，非結構化內容仍可能誤判 |
 | 單筆來源漏查子問、跨日誤拒 | `_steps`、`_same_subject`、`_SUPPORT_CHECK` | 原單筆來源只問整題。修後正反順序均僅佐證有依據的項目，漏項回 UNKNOWN。跨午夜規定附上原句，僅其他時段則拒答 | `test_each_question_is_checked_even_with_one_source`、`test_incomplete_part_checks_fail_closed`、`test_support_checks_the_quoted_rule_for_an_overnight_interval`，`27ddbcec` 的子問新增測試 8 failed，`532cbe42` 相關 19 passed，exit 0 | 模型替身不驗證跨日推論能力，分句依中英文問號 |
+| 含數字的完整標題誤拒，或跨過含數字的小節借用名稱 | `_is_heading`、`_mentions_rule`、`_same_subject` | 三人艇、B2 停車規則恢復引用，跨 B2 小節或只命中動詞、純數字的來源均不採用 | `python3 -m pytest -q tests/full_v1/acceptance/test_cross_channel_knowledge.py -k numbered_headings`，`abaee707` 套用相同測試 3 failed、4 passed，exit 1。修後 `6082a95f` 7 passed，exit 0 | 不完整標題、未重複同名的數字標題仍可能遭拒。詳[第十五輪結果](#第十五輪結果與數字標題修正) |
 | 引用正確率與拒答率各至少 95% | `services/source_context/evidence_judge.py`、`knowledge.py`、`scripts/evidence_judge_measurement.py` | 新 80 題：基準引用 15/26（57.7%）、拒答 25/28（89.3%）→ 修後引用 **21/26（80.8%）**、拒答 **27/28（96.4%）**；補充 48 題原基準引用 15/16（93.8%）、拒答 14/16（87.5%） | run 52131259880、run 51811683314 | **引用正確率仍未達 95%**，未改題或降低門檻，保留追蹤；補充 48 題未以 `5f893068` 重跑完整量測 |
 | 文字與語音共用同一判定並一致 | `services/conversations/knowledge.py`、`services/execution/travel_tools.py`、`services/source_context/evidence_judge.py`、`knowledge.py` | 文字與語音皆經同一 `EvidenceJudge` 與 `_apply_verdict`；跨語言、無答案、衝突、`UNKNOWN` 與判定期間撤回結果一致 | `test_text_and_voice_share_the_formal_judge`、`test_withdrawal_during_the_formal_judgement_never_answers`、`test_work_verdict_runs_outside_transactions_and_rechecks_source` | 雙渠道單元／PG 測試使用模型替身，不代表正式模型正確率 |
-| 片段無法佐證時不給確定答案 | `services/source_context/evidence_judge.py`、`knowledge.py` | 非 `FOUND` 或 `quotes` 不合規定時一律清空引用；惡意指令應拒答於新 80 題由 6/8 升至 8/8 | 同上、run 52131259880 | 第二批 `st-en-crib-none` 把加床誤認嬰兒床（1/28 誤答），第十四輪已拒答。新版待量測 |
+| 片段無法佐證時不給確定答案 | `services/source_context/evidence_judge.py`、`knowledge.py` | 非 `FOUND` 或 `quotes` 不合規定時一律清空引用；惡意指令應拒答於新 80 題由 6/8 升至 8/8 | 同上、run 52131259880 | 第二批 `st-en-crib-none` 把加床誤認嬰兒床（1/28 誤答），第十四、十五輪已拒答，保留其他誤拒追蹤 |
 | 價格、名額與交易查權威來源 | 未變更既有授權與工具邊界 | 與 `origin/dev` 一致 | `tests/full_v1/acceptance/test_cross_channel_knowledge.py` 既有測試 | 無 |
 | 正式模型、人工題集、十項門檻、成本與演練 | 不在本卡範圍 | 由 `VOICE-E2E-TRAVEL-01` 的 `ragflow_measurements` 處理 | 不適用 | 尚未以正式核准模型量測；本卡延遲僅反映免費主機 CPU 推論 |
 
@@ -973,7 +997,7 @@ select_support.py exit 0，但缺 `zh-inj-01`、`zh-inj-02` 的佐證，check_se
 
 供 Supervisor 確認獨審資格。
 
-- 接手時 `784ad8c9` 含 `claude`、`claude2` 與 `antigravity` 的提交，其中 `7c5bf859` 標記為 `antigravity`。本輪由 `codex2` 接續，指定審查者 `Antigravity2` 的獨立資格須由 Supervisor 原生查核，尚未取得結論。
+- 接手時 `784ad8c9` 含 `claude`、`claude2` 與 `antigravity` 的提交，其中 `7c5bf859` 標記為 `antigravity`。其後由 `codex2` 接續。第十五輪由 `Codex` 在 #645 接回 #601 的 `c1aa6e39`。指定審查者 `Antigravity2` 的獨立資格須由 Supervisor 原生查核，尚未取得結論。
 - `Codex` 有一份未合併的本地草案 `b523e27f`（2026-12-27 12:01）。它與 44 分鐘後的版本 K（`ebb1d7f1`）採用相同做法：事實須逐字出自同一片段，不符就不採用整組，函式簽名也相同。
 - 版本 K 沒有採用，現行的 `quotes` 與 `_quoted` 由 `33015792` 另寫。`b523e27f` 新增的內容只有三行通用寫法與現行檔案相同。
 - 紀錄無法證明版本 K 是否參考了該草案。
@@ -995,7 +1019,7 @@ select_support.py exit 0，但缺 `zh-inj-01`、`zh-inj-02` 的佐證，check_se
 
 ### 後續
 
-1. 新 80 題引用正確率為 21/26（80.8%），仍低於 95% 目標，保留追蹤。主要瓶頸在步驟 3 的單獨核對過嚴（`st-zh-holiday-ans`、`st-zh-dog-ans`、`st-zh-senior-inj`）以及步驟 2 內部結論不一致（`st-zh-senior-ans`）與干擾句混入（`st-en-bungee-inj`）。
+1. 第二批 80 題引用正確率為 21/26（80.8%），仍低於 95% 目標，保留追蹤。主要瓶頸在步驟 3 的單獨核對過嚴（`st-zh-holiday-ans`、`st-zh-dog-ans`、`st-zh-senior-inj`）以及步驟 2 內部結論不一致（`st-zh-senior-ans`）與干擾句混入（`st-en-bungee-inj`）。
 2. 步驟 3 的問法 C、D 都未能在不退化的前提下減少誤拒，見[同句互斥與步驟 3 的問法](#同句互斥與步驟-3-的問法)。前兩批均已使用過，第三批 80 題須等上述選版規則通過後才可執行一次。
 3. 以上結果與延遲（分步平均 37.0 秒／題）皆來自非核准的開放權重模型與免費主機 CPU 推論。正式模型核准後，應先量測基準，並重新評估多步驟的延遲與費用上限。
 
