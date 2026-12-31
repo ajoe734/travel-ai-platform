@@ -632,6 +632,72 @@ def test_merchant_onboarding(merchant, monkeypatch, mode):
         assert db.revisions == changes == []
 
 
+@pytest.mark.parametrize("mode", ["matrix", "source-registered"])
+def test_merchant_onboarding_custom_vertical_start_matrix(merchant, monkeypatch, mode):
+    from services.onboarding.progress import ReadState, Scope, Source
+    from services.onboarding.service import Onboarding
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult, _unwrap
+
+    config, db, _ = merchant
+    execute = db.execute
+
+    def query(sql, params=()):
+        if "FROM ragflow_document_sync" in sql:
+            return _FakeResult(rows=[])
+        if "AND action='REHEARSE'" in sql:
+            tenant, channel = params
+            rows = [(r[2], db.today, _unwrap(r[5])) for r in db.revisions
+                    if r[0] == tenant and r[1] == channel and r[4] == "REHEARSE"]
+            return _FakeResult(rows=sorted(rows, key=lambda row: row[0]))
+        return execute(sql, params)
+
+    monkeypatch.setattr(db, "execute", query)
+    if mode == "source-registered":
+        reg = Source(
+            Scope(TENANT, TENANT), "reg-dive-doc", "v1", db.today.isoformat(),
+            "DIRECT", ReadState.READ, ("instructor", "seller"), (),
+        )
+        config = dict(config, onboarding=Onboarding({}, source_resolver=lambda *_: (reg,)))
+    target = create_application(**config)
+    changes = []
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        if method == "POST":
+            body = options["body"]
+            assert path == "/v1/onboarding/commands"
+            assert options["headers"]["HTTP_IDEMPOTENCY_KEY"]
+            changes.append((body["channel"], body["action"], body["args"].get("work")))
+        return call(target, method, path, token=token, **options)
+
+    _run_client(dict(scenario="onboarding", mode=mode), dispatch)
+    if mode == "matrix":
+        assert changes == [
+            ("DIRECT", "START", ["faq"]),
+            ("LINE", "START", ["faq"]),
+            ("DIRECT", "CONFIRM_VERTICAL", None),
+            ("WEB", "START", ["faq"]),
+            ("EMAIL", "START", ["faq"]),
+        ]
+        # 明確指定未包含於已確認版本的欄位，後端仍須回 400 且不建立新版本。
+        st, err, _ = call(
+            target, "POST", "/v1/onboarding/commands", token="merchant",
+            body=dict(
+                action="START", channel="OTA", expected_revision=0,
+                args=dict(services=["dive"], work=["faq", "certification"], description="潛水證照"),
+            ),
+        )
+        assert (st, err["code"]) == (400, "INVALID_REQUEST")
+        st, ota_view, _ = call(target, "GET", "/v1/onboarding?channel=OTA", token="merchant")
+        assert st == 200 and ota_view["revision"] == 0
+    else:
+        assert changes == [("DIRECT", "START", ["faq"])]
+        st, view, _ = call(target, "GET", "/v1/onboarding?channel=DIRECT", token="merchant")
+        assert st == 200
+        assert view["work"] == ["faq", "equipment", "instructor", "seller"]
+        assert set(view["verticals"]["dive"]["clarification_fields"]) == {"equipment", "instructor", "seller"}
+
+
 def test_merchant_onboarding_store_switch_revocation_and_lost_response(stores, monkeypatch):
     from db.repository.full_v1 import store_transaction
     from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult

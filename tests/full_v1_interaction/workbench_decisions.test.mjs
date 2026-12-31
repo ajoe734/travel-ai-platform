@@ -4275,7 +4275,7 @@ test('模擬政策、啟用與暫停只操作就緒的隔離帳號，正式環�
   assert.equal(onboardingPosts(d).length, 4);
 });
 
-test('導入表單提供五種內建業態專屬項並併入自訂說明欄位，拒絕不適用工作', async () => {
+test('導入表單提供五種內建業態專屬項，START 僅送出實際勾選並拒絕不適用工作', async () => {
   const empty = { revision: 0, milestone: 'SCOPE', state: 'EMPTY' };
   const d = await openOnboarding(empty);
   const html = d.html();
@@ -4297,7 +4297,15 @@ test('導入表單提供五種內建業態專屬項並併入自訂說明欄位�
   await d.click('onboard', 'START');
   assert.equal(onboardingPosts(d).length, 0);
   assert.match(d.e('store-error').textContent, /不適用於目前勾選的服務.*報價/);
-  // 住宿＋旅行社＋自訂潛水（說明含裝備、證照、安全須知、桌位）→ args.work 同時含內建專屬項與草案欄位。
+  // 僅填自訂 dive 與說明（含裝備）卻未勾 experience → 不得靠前端推測放行 work-equipment。
+  const guessCheck = await openOnboarding(empty);
+  guessCheck.input('custom-service', 'dive');
+  guessCheck.input('service-description', '潛水裝備');
+  guessCheck.e('work-equipment').checked = true;
+  await guessCheck.click('onboard', 'START');
+  assert.equal(onboardingPosts(guessCheck).length, 0);
+  assert.match(guessCheck.e('store-error').textContent, /不適用於目前勾選的服務.*裝備/);
+  // 住宿＋旅行社＋自訂潛水（說明含安全須知、裝備、證照、桌位）→ args.work 只送商家實際勾選項目。
   d.e('service-agency').checked = true;
   d.e('work-faq').checked = true;
   d.e('work-booking').checked = true;
@@ -4312,9 +4320,12 @@ test('導入表單提供五種內建業態專屬項並併入自訂說明欄位�
   assert.equal(onboardingPosts(d).length, 1);
   const startBody = JSON.parse(onboardingPosts(d)[0].body);
   assert.deepEqual(startBody.args.services, ['lodging', 'agency', 'dive']);
-  for (const key of ['faq', 'booking', 'policy', 'room_availability', 'quote', 'collection',
-    'fulfillment', 'equipment', 'certification', 'safety_briefing', 'table_availability']) {
-    assert.ok(startBody.args.work.includes(key), key);
+  assert.deepEqual(
+    startBody.args.work,
+    ['faq', 'policy', 'booking', 'room_availability', 'quote', 'collection', 'fulfillment'],
+  );
+  for (const guessed of ['equipment', 'certification', 'safety_briefing', 'table_availability']) {
+    assert.equal(startBody.args.work.includes(guessed), false, guessed);
   }
   // 純自訂業態未勾任何工作時，省略 args.work 交由後端以共通項與草案合併。
   const customOnly = await openOnboarding(empty);
@@ -4325,6 +4336,20 @@ test('導入表單提供五種內建業態專屬項並併入自訂說明欄位�
   const omitted = JSON.parse(onboardingPosts(customOnly)[0].body);
   assert.deepEqual(omitted.args.services, ['dive']);
   assert.equal('work' in omitted.args, false);
+});
+
+test('G1 前端不依說明推測自訂欄位，明選一般詢問只送 faq', async () => {
+  const d = await openOnboarding({ revision: 0, milestone: 'SCOPE', state: 'EMPTY' });
+  d.input('custom-service', 'dive');
+  d.input('service-description', '潛水裝備與證照');
+  d.e('work-faq').checked = true;
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { ...onboardingFixture(), revision: 1 }));
+  await d.click('onboard', 'START');
+  assert.equal(onboardingPosts(d).length, 1);
+  const body = JSON.parse(onboardingPosts(d)[0].body);
+  assert.deepEqual(body.args.services, ['dive']);
+  assert.deepEqual(body.args.work, ['faq']);
+  assert.equal(body.args.description, '潛水裝備與證照');
 });
 
 test('責任與對客條件欄位不得以文字依據確認，畫面與表單皆拒收', async () => {

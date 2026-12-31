@@ -1040,6 +1040,78 @@ async function exerciseOnboarding({ mode }) {
     assert.match(html(), /活動場次/);
     return;
   }
+  if (mode === 'matrix') {
+    // G1: DIRECT starts dive (equipment), confirms v2; WEB starts dive with new keyword (certification).
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水裝備');
+    check('work-faq');
+    await change('START', 'DIRECT', 1);
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
+    for (const absent of ['policy', 'booking', 'payment', 'refund']) {
+      assert.equal(ui.state.data.work.includes(absent), false, absent);
+    }
+    // G2(a) DRAFT stage: LINE with no keywords inherits equipment into work & questions_to_ask.
+    await load('LINE');
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水活動');
+    check('work-faq');
+    await change('START', 'LINE', 1);
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
+    assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'equipment' && q.reason === 'MISSING'), true);
+    for (const absent of ['policy', 'booking', 'payment', 'refund']) {
+      assert.equal(ui.state.data.work.includes(absent), false, absent);
+    }
+    // Confirm dive v2 on DIRECT (clarification_fields = ['equipment']).
+    await load('DIRECT');
+    x.input('capacity-0', 'TIMESLOT');
+    check('vertical-ok-0');
+    await change('CONFIRM_VERTICAL-0', 'DIRECT', 2);
+    assert.match(html(), /已確認業態/);
+    // G1: WEB starts dive with new keyword certification -> succeeds, does not add certification.
+    await load('WEB');
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水裝備與證照');
+    check('work-faq');
+    await change('START', 'WEB', 1);
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.equal(ui.state.data.verticals.dive.version, 'v2');
+    assert.equal(ui.state.data.verticals.dive.status, 'CONFIRMED');
+    assert.deepEqual(ui.state.data.verticals.dive.clarification_fields, ['equipment']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
+    assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'equipment'), true);
+    assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'certification'), false);
+    // G2(a) CONFIRMED stage: EMAIL with no keywords inherits equipment into work & questions_to_ask.
+    await load('EMAIL');
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水活動');
+    check('work-faq');
+    await change('START', 'EMAIL', 1);
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
+    assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'equipment' && q.reason === 'MISSING'), true);
+    for (const absent of ['policy', 'booking', 'payment', 'refund']) {
+      assert.equal(ui.state.data.work.includes(absent), false, absent);
+    }
+    return;
+  }
+  if (mode === 'source-registered') {
+    // G2(b): single-channel DIRECT with registered source supplying instructor and seller.
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水裝備');
+    check('work-faq');
+    await change('START', 'DIRECT', 1);
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment', 'instructor', 'seller']);
+    for (const absent of ['policy', 'booking', 'payment', 'refund']) {
+      assert.equal(ui.state.data.work.includes(absent), false, absent);
+    }
+    const qMap = new Map(ui.state.data.questions_to_ask.map(q => [q.field, q.reason]));
+    assert.equal(qMap.get('equipment'), 'MISSING');
+    assert.equal(html().includes('<summary>銷售 ·'), false);
+    return;
+  }
   check('service-lodging');
   check('service-agency');
   x.input('custom-service', 'dive');
@@ -1052,9 +1124,16 @@ async function exerciseOnboarding({ mode }) {
   check('work-collection');
   check('work-fulfillment');
   await change('START', 'DIRECT', 1);
+  assert.deepEqual(
+    JSON.parse(sent.at(-2).body).args.work,
+    ['faq', 'policy', 'booking', 'room_availability', 'quote', 'collection', 'fulfillment'],
+  );
   for (const key of ['room_availability', 'quote', 'collection', 'fulfillment',
     'equipment', 'certification', 'safety_briefing', 'table_availability']) {
     assert.ok(ui.state.data.work.includes(key), `work missing ${key}`);
+  }
+  for (const unselected of ['payment', 'refund']) {
+    assert.equal(ui.state.data.work.includes(unselected), false, `unexpected unselected common: ${unselected}`);
   }
   const qByField = new Map(ui.state.data.questions_to_ask.map(q => [q.field, q.reason]));
   assert.equal(qByField.get('room_availability'), 'MISSING_LIVE_SOURCE');

@@ -29,24 +29,6 @@ const FIELD = {
   certification: '證照', instructor: '教練', allergens: '過敏原', private_room: '包廂規則',
   deposit: '押金', safety_briefing: '安全須知', table_availability: '桌位', business_hours: '營業時間',
 };
-const DESCRIPTION_CUES = [
-  [['裝備', '器材', 'equipment', 'gear'], 'equipment'],
-  [['教練', '講師', '導覽', 'instructor', 'guide'], 'instructor'],
-  [['證照', '執照', '資格', 'certification', 'license'], 'certification'],
-  [['過敏原', '過敏', '飲食禁忌', 'allergen'], 'allergens'],
-  [['包廂', 'private room', 'private_room'], 'private_room'],
-  [['場次', '預約時段', 'session', 'timeslot'], 'session'],
-  [['押金', '保證金', 'deposit'], 'deposit'],
-  [['安全須知', '安全說明', 'safety'], 'safety_briefing'],
-  [['桌位', '候位', 'table'], 'table_availability'],
-  [['營業時間', '開放時間', 'business hours', 'hours'], 'business_hours'],
-];
-const descriptionCues = text => {
-  const lowered = String(text ?? '').toLowerCase();
-  return lowered.trim()
-    ? DESCRIPTION_CUES.filter(([kws]) => kws.some(kw => lowered.includes(kw))).map(([, key]) => key)
-    : [];
-};
 const READ = { READ: '已讀取', READING: '讀取中', READ_FAILED: '讀取失敗', PARTIAL: '部分已讀取',
   MISSING_AUTHORIZATION: '缺少授權' };
 const OPERATION = { READY: '演練就緒', BLOCKED: '尚有缺項', ACTIVE_SIMULATION: '模擬已啟用', PAUSED: '暫停演練' };
@@ -122,7 +104,7 @@ function startForm() {
       <p>其他業態會先建立待核對的草稿。請勿填寫個人資料或帳號密碼。</p></fieldset>
     <fieldset><legend>需要哪些協助？可複選</legend>${boxes('work-', WORK)}</fieldset>
     <fieldset><legend>各業態專屬工作（依上方已選服務勾選）</legend>${verticalBoxes}
-      <p class="muted">填寫其他業態說明時，說明提及的專屬項目會一併納入工作與補問；未勾選工作時由系統依共通項目與草案建立。</p></fieldset>
+      <p class="muted">自訂業態的既有版本、已登記來源與說明欄位會由系統併入工作與補問；純自訂且未勾選工作時由系統依共通項目與草案建立。</p></fieldset>
     ${submit('START', '儲存工作範圍')}</section>`;
 }
 
@@ -296,29 +278,22 @@ export function onboardingChange(state, item, field) {
     const verticalSelected = Object.keys(VERTICAL_WORK_SERVICES).filter(k => yes('work-' + k));
     const custom = value('custom-service');
     const description = value('service-description');
-    let drafted = [];
     if (custom || description) {
       args.description = description;
       if (!custom || !args.description || custom === '*' || Object.hasOwn(SERVICE, custom)) {
         return { error: '請填寫其他業態的名稱及說明，或選擇既有服務。' };
       }
       args.services.push(custom);
-      drafted = descriptionCues(args.description);
     }
     if (!args.services.length) return { error: '請至少選擇一種服務和一項工作。' };
-    const allowedVertical = new Set([
-      ...builtins.flatMap(svc => BUILTIN_WORK[svc] ?? []),
-      ...drafted,
-    ]);
+    const allowedVertical = new Set(builtins.flatMap(svc => BUILTIN_WORK[svc] ?? []));
     const disallowed = verticalSelected.filter(k => !allowedVertical.has(k));
     if (disallowed.length) {
       return { error: `以下工作不適用於目前勾選的服務：${disallowed.map(k => valueOf(FIELD, k)).join('、')}。` };
     }
-    const chosen = [...new Set([...commonSelected, ...verticalSelected, ...drafted])];
+    const chosen = [...new Set([...commonSelected, ...verticalSelected])];
     if (chosen.length) {
-      if (!custom || commonSelected.length || verticalSelected.length) {
-        args.work = chosen;
-      }
+      args.work = chosen;
     } else if (!custom) {
       return { error: '請至少選擇一種服務和一項工作。' };
     }

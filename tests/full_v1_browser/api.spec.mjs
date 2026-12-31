@@ -1202,9 +1202,16 @@ async function merchantControls({ open, signIn }, touch) {
   const started = await latestJson(sent, 'GET', '/v1/onboarding');
   expect(started.channel).toBe('DIRECT');
   for (const field of ['room_availability', 'quote', 'collection', 'fulfillment',
-    'equipment', 'certification', 'table_availability']) {
+    'equipment', 'certification', 'table_availability', 'seller']) {
     expect(started.work).toContain(field);
   }
+  for (const unselected of ['payment', 'refund']) {
+    expect(started.work).not.toContain(unselected);
+  }
+  // G2b：單渠道 START 即帶入 seller 責任欄位，且不得出現文字確認表單。
+  await expect(page.locator('details:has(input[id^="setting-"]) > summary', {
+    hasText: /訂位|可售房晚|報價|桌位|銷售|履約|收款|出票|通知/,
+  })).toHaveCount(0);
   const startedQuestions = started.questions_to_ask.map(q => q.field);
   for (const field of ['room_availability', 'equipment', 'certification', 'table_availability']) {
     expect(startedQuestions).toContain(field);
@@ -1221,7 +1228,9 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).toContainText('收款　海風旅行社');
   await expect(app(page)).toContainText('機場接送');
   await expect(app(page)).toContainText('收款　來源衝突，待核對');
-  // 切至 LINE 渠道建立並確認自訂業態，再切回 DIRECT 同步最新業態。
+  // G3：補問列須顯示服務名稱與項目。
+  await expect(app(page)).toContainText('一般詢問 · 機場接送 · 收款 · 衝突');
+  // 切至 LINE 渠道（dive 為草稿、說明無關鍵詞、僅勾 faq），驗證 G2a 與不擅加未選共通項。
   await page.locator('#onboard-channel').fill('');
   await input(page, 'onboard-channel', 'LINE');
   await press(merchant, 'load-channel-btn');
@@ -1231,12 +1240,43 @@ async function merchantControls({ open, signIn }, touch) {
   await check(page, 'work-faq');
   await press(merchant, 'onboard-START');
   await expect(app(page)).toContainText('LINE · 第 1 版');
+  const lineStarted = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(lineStarted.channel).toBe('LINE');
+  for (const field of ['faq', 'equipment', 'certification', 'table_availability', 'seller']) {
+    expect(lineStarted.work).toContain(field);
+  }
+  for (const unselected of ['policy', 'booking', 'payment', 'refund']) {
+    expect(lineStarted.work).not.toContain(unselected);
+  }
+  expect(lineStarted.questions_to_ask.map(q => q.field)).toContain('equipment');
   await page.selectOption('#capacity-0', 'TIMESLOT');
   await check(page, 'vertical-ok-0');
   await press(merchant, 'onboard-CONFIRM_VERTICAL-0');
   await expect(app(page)).toContainText('已確認業態');
   await expect(app(page)).toContainText('活動場次');
   await assertNarrow(page);
+  // G1：已確認 dive 在第二渠道 WEB 遇新關鍵詞「教練」(instructor)，仍可建立且不新增未確認欄位。
+  await page.locator('#onboard-channel').fill('');
+  await input(page, 'onboard-channel', 'WEB');
+  await press(merchant, 'load-channel-btn');
+  await expect(app(page)).toContainText('WEB · 第 0 版');
+  await input(page, 'custom-service', 'dive');
+  await input(page, 'service-description', '潛水裝備與教練');
+  await check(page, 'work-faq');
+  await press(merchant, 'onboard-START');
+  await expect(app(page)).toContainText('WEB · 第 1 版');
+  await assertNarrow(page);
+  const webStarted = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(webStarted.channel).toBe('WEB');
+  expect(webStarted.verticals.dive.status).toBe('CONFIRMED');
+  expect(webStarted.verticals.dive.clarification_fields).not.toContain('instructor');
+  expect(webStarted.work).toContain('faq');
+  expect(webStarted.work).toContain('equipment');
+  for (const absent of ['instructor', 'policy', 'booking', 'payment', 'refund']) {
+    expect(webStarted.work).not.toContain(absent);
+  }
+  expect(webStarted.questions_to_ask.map(q => q.field)).toContain('equipment');
+  expect(webStarted.questions_to_ask.map(q => q.field)).not.toContain('instructor');
   await page.locator('#onboard-channel').fill('');
   await input(page, 'onboard-channel', 'DIRECT');
   await press(merchant, 'load-channel-btn');
@@ -1258,6 +1298,7 @@ async function merchantControls({ open, signIn }, touch) {
   await page.selectOption('#understand-subject', 'issuer');
   await press(merchant, 'onboard-UNDERSTAND');
   await expect(app(page)).toContainText('出票　待確認');
+  await expect(app(page)).toContainText('一般詢問 · 外海潛水 · 出票 · 缺漏');
   await expect(page.locator('#setting-0')).toBeVisible();
   await input(page, 'setting-0', '店內規範第一版');
   await press(merchant, 'onboard-CONFIRM-0');
@@ -1335,6 +1376,7 @@ async function merchantControls({ open, signIn }, touch) {
     ['DIRECT', 6, 'ADVANCE'],
     ['LINE', 1, 'START'],
     ['LINE', 2, 'CONFIRM_VERTICAL'],
+    ['WEB', 1, 'START'],
   ]);
   expect(facts.onboarding_verticals.at(-1)).toEqual(['dive', expect.any(Number), 'CONFIRMED']);
   expect(facts.onboarding_verticals[0][0]).toBe('dive');

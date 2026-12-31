@@ -4201,4 +4201,149 @@ def test_capacity_model_conflict_evidence_stable_on_resend_and_detects_real_chan
     ]
 
 
+def test_start_explicit_work_merges_custom_clarification_fields_without_unselected_common():
+    """FV1-UI-MERCHANT-DEV-7: 明列 work 時保留勾選項並依序去重併入自訂業態欄位，不擅加未選共通項。"""
+    # 1. 純自訂業態明列 faq
+    ctx1 = _FakeCtx("tenant-exp-1")
+    api1 = Onboarding({})
+    api1.change(ctx1, "DIRECT", 0, "START", services=["dive"], work=["faq"], description="潛水裝備")
+    v1 = api1.resume(ctx1, "DIRECT")
+    assert v1["work"] == ("faq", "equipment")
+    assert not ({"policy", "booking", "payment", "refund"} & set(v1["work"]))
+    assert any(q["field"] == "equipment" and q["reason"] == "MISSING" for q in v1["questions_to_ask"])
+
+    # 2. 內建＋自訂混合明列 faq + room_availability
+    ctx2 = _FakeCtx("tenant-exp-2")
+    api2 = Onboarding({})
+    api2.change(
+        ctx2, "DIRECT", 0, "START",
+        services=["lodging", "dive"], work=["faq", "room_availability"], description="潛水裝備",
+    )
+    v2 = api2.resume(ctx2, "DIRECT")
+    assert v2["work"] == ("faq", "room_availability", "equipment")
+    assert not ({"policy", "booking", "payment", "refund"} & set(v2["work"]))
+
+    # 3. 多自訂業態按序去重併入
+    ctx3 = _FakeCtx("tenant-exp-3")
+    api3 = Onboarding({})
+    api3.change(
+        ctx3, "DIRECT", 0, "START",
+        services=["dive", "kayak"], work=["faq", "equipment"], description="裝備與安全須知",
+    )
+    v3 = api3.resume(ctx3, "DIRECT")
+    assert v3["work"] == ("faq", "equipment", "safety_briefing")
+    assert not ({"policy", "booking", "payment", "refund"} & set(v3["work"]))
+
+    # 4. 省略 work 維持既有預設契約（共通五項＋草案欄位）
+    ctx4 = _FakeCtx("tenant-exp-4")
+    api4 = Onboarding({})
+    api4.change(ctx4, "DIRECT", 0, "START", services=["dive"], description="潛水裝備")
+    v4 = api4.resume(ctx4, "DIRECT")
+    assert {"faq", "policy", "booking", "payment", "refund", "equipment"} <= set(v4["work"])
+
+    # 5. 明列空清單與不適用工作均拒絕且不落庫
+    ctx5 = _FakeCtx("tenant-exp-5")
+    api5 = Onboarding({})
+    with pytest.raises(ValueError, match="工作不適用於目前服務"):
+        api5.change(ctx5, "DIRECT", 0, "START", services=["dive"], work=[], description="潛水裝備")
+    with pytest.raises(ValueError, match="工作不適用於目前服務"):
+        api5.change(
+            ctx5, "DIRECT", 0, "START",
+            services=["dive"], work=["faq", "room_availability"], description="潛水裝備",
+        )
+    assert ctx5.conn.revisions == []
+    assert ctx5.conn.verticals == []
+
+
+def test_start_explicit_work_g1_confirmed_vertical_second_channel_new_keyword():
+    """G1 回歸：已確認 dive 在第二渠道遇新關鍵詞仍可建立且不新增未確認欄位；明列不適用工作仍拒絕。"""
+    conn = _InMemoryConn()
+    ctx = _FakeCtx("tenant-g1", conn=conn)
+    api = Onboarding({})
+
+    api.change(ctx, "DIRECT", 0, "START", services=["dive"], work=["faq"], description="潛水裝備")
+    api.change(ctx, "DIRECT", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+
+    res = api.change(ctx, "WEB", 0, "START", services=["dive"], work=["faq"], description="潛水裝備與證照")
+    assert res["revision"] == 1
+    web = api.resume(ctx, "WEB")
+    assert web["verticals"]["dive"]["version"] == "v2"
+    assert web["verticals"]["dive"]["status"] == "CONFIRMED"
+    assert web["verticals"]["dive"]["clarification_fields"] == ["equipment"]
+    assert web["work"] == ("faq", "equipment")
+    assert not ({"certification", "policy", "booking", "payment", "refund"} & set(web["work"]))
+    q_fields = {q["field"] for q in web["questions_to_ask"]}
+    assert "equipment" in q_fields
+    assert "certification" not in q_fields
+
+    # 明確送出未包含在已確認版本的欄位仍須拒絕且不寫入版本。
+    with pytest.raises(ValueError, match="工作不適用於目前服務"):
+        api.change(ctx, "EMAIL", 0, "START", services=["dive"], work=["faq", "certification"], description="潛水證照")
+    assert api.resume(ctx, "EMAIL")["revision"] == 0
+
+    # 跨租戶隔離：另一租戶同名 dive 仍可建立獨立 v1 DRAFT。
+    ctx_other = _FakeCtx("tenant-g1-other", conn=conn)
+    api.change(ctx_other, "WEB", 0, "START", services=["dive"], work=["faq"], description="潛水證照")
+    other = api.resume(ctx_other, "WEB")
+    assert other["verticals"]["dive"]["version"] == "v1"
+    assert other["verticals"]["dive"]["status"] == "DRAFT"
+    assert other["work"] == ("faq", "certification")
+
+
+def test_start_explicit_work_g2_existing_vertical_and_registered_sources():
+    """G2(a)/(b)：無關鍵詞沿用既有欄位進入 work／補問；單渠道已登記來源欄位 START 即進入。"""
+    # G2(a) DRAFT 與 CONFIRMED 兩階段，第二渠道無關鍵詞
+    conn_a = _InMemoryConn()
+    ctx_a = _FakeCtx("tenant-g2a", conn=conn_a)
+    api_a = Onboarding({})
+    api_a.change(ctx_a, "DIRECT", 0, "START", services=["dive"], work=["faq"], description="潛水裝備")
+
+    api_a.change(ctx_a, "LINE", 0, "START", services=["dive"], work=["faq"], description="潛水活動")
+    line_view = api_a.resume(ctx_a, "LINE")
+    assert line_view["verticals"]["dive"]["status"] == "DRAFT"
+    assert line_view["work"] == ("faq", "equipment")
+    assert any(q["field"] == "equipment" and q["reason"] == "MISSING" for q in line_view["questions_to_ask"])
+    assert not ({"policy", "booking", "payment", "refund"} & set(line_view["work"]))
+
+    api_a.change(ctx_a, "DIRECT", 1, "CONFIRM_VERTICAL", vertical="dive", capacity_model="TIMESLOT")
+    api_a.change(ctx_a, "WEB", 0, "START", services=["dive"], work=["faq"], description="潛水活動")
+    web_view = api_a.resume(ctx_a, "WEB")
+    assert web_view["verticals"]["dive"]["status"] == "CONFIRMED"
+    assert web_view["work"] == ("faq", "equipment")
+    assert any(q["field"] == "equipment" and q["reason"] == "MISSING" for q in web_view["questions_to_ask"])
+    assert not ({"policy", "booking", "payment", "refund"} & set(web_view["work"]))
+
+    # G2(b) 單渠道 source_resolver 已登記來源
+    conn_b = _InMemoryConn()
+    ctx_b = _FakeCtx("tenant-g2b", conn=conn_b)
+    reg_src = _src(Scope("tenant-g2b", "tenant-g2b"), "reg-doc", fields=("instructor", "seller"), channel="DIRECT")
+    api_b = Onboarding({}, source_resolver=lambda *_: (reg_src,))
+    api_b.change(ctx_b, "DIRECT", 0, "START", services=["dive"], work=["faq"], description="潛水裝備")
+    view_b = api_b.resume(ctx_b, "DIRECT")
+    assert set(view_b["verticals"]["dive"]["clarification_fields"]) == {"equipment", "instructor", "seller"}
+    assert view_b["work"] == ("faq", "equipment", "instructor", "seller")
+    assert not ({"policy", "booking", "payment", "refund"} & set(view_b["work"]))
+    q_b = {q["field"]: q["reason"] for q in view_b["questions_to_ask"]}
+    assert q_b.get("equipment") == "MISSING"
+    assert "instructor" not in q_b
+    assert "seller" not in q_b
+
+    # G2(b) 單渠道 context_sources（guest_terms）已登記來源
+    conn_c = _InMemoryConn()
+    ctx_c = _FakeCtx("tenant-g2c", conn=conn_c)
+    for pred in ("instructor", "seller"):
+        conn_c.context_sources.append(dict(
+            tenant_id="tenant-g2c", channel="DIRECT", account_channel="DIRECT",
+            source_id="ctx-src-1", source_revision="v1", revision=1,
+            observed_at=NOW, predicate=pred, confirmed=True, usage="ACTIVE",
+            purpose="guest_terms", case_id=None,
+        ))
+    api_c = Onboarding({})
+    api_c.change(ctx_c, "DIRECT", 0, "START", services=["dive"], work=["faq"], description="潛水裝備")
+    view_c = api_c.resume(ctx_c, "DIRECT")
+    assert set(view_c["verticals"]["dive"]["clarification_fields"]) == {"equipment", "instructor", "seller"}
+    assert view_c["work"] == ("faq", "equipment", "instructor", "seller")
+    assert not ({"policy", "booking", "payment", "refund"} & set(view_c["work"]))
+
+
 
