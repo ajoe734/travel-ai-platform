@@ -191,3 +191,17 @@ def test_documents_registered_to_different_verticals_never_share_a_bank():
     # 撤回其中一份後，剩餘文件的業態明確，題庫恢復更新。
     assert send(store, "WITHDRAW_SOURCE", other, reason="歸屬錯誤")["status"] == "UNCHANGED"
     assert store.bank().business["key"] == "lodging"
+
+
+def test_binding_an_unregistered_document_builds_the_missing_bank():
+    store = Merchant()
+    start(store, {store.source: None})
+    result = store.api.change_with_question_bank(
+        store.session, store.scope, "LINE", 1, "RECONCILE_SOURCE", **store.target)["source"]
+    assert result["index_state"] == "INDEXED" and result["index_change_error"] == "ValueError"
+    assert not store.bank().frozen_seq and not store.asked
+    refresh, = store.api.change_with_question_bank(
+        store.session, store.scope, "LINE", 1, "SOURCE",
+        source={"ref": store.source, "vertical": "lodging"})["question_bank_refresh"]
+    assert refresh["index_change"]["status"] == "MEASURED"
+    assert store.bank().business["key"] == "lodging"

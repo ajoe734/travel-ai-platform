@@ -125,7 +125,7 @@
 
   - `v1.1.0` 依檔名查無文件時不回空清單，而是回 HTTP 200、`code` 102 與 `you don't own the document <檔名>`（上游 `internal/handler/document.go` 的 `ListDocuments`）。只有檔名完全相同的此訊息視為查無文件，其他錯誤一律為未確認。
   - 紀錄已是 `WITHDRAW_PENDING` 時直接交由 `retry_pending_delete` 接續。每次對帳寫入 `RAGFLOW_DOC_DELETED_RECONCILE_PREPARE`，查過清單的另寫 `RAGFLOW_DOC_DELETED_RECONCILE`，內含先前的刪除時間與回執。
-- 來源更新後，被取代的舊版以 `withdraw_source_document(..., withdraw_governance=False)` 從引擎清除。此參數不撤回來源治理，新版維持 `INDEXED` 且可查詢。
+- 來源更新後，被取代的舊版以 `withdraw_source_document(..., withdraw_governance=False)` 從引擎清除。此參數不撤回來源治理，新版維持 `INDEXED` 且可查詢。題庫已在新版索引時更新，清除舊版可明示 `require_index_change=False`，未提供通知也未明示時會拒絕執行。
 
 ## 3. 共用檢索契約與安全邊界（`retrieval_contract`）
 

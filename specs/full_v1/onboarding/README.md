@@ -74,8 +74,10 @@ Python 3.12.3 使用 `/tmp/fv1dataenv/bin/python -m pytest -q tests/full_v1/onbo
 `OnboardingQuestionBank` 接受核准原文讀取器、獨立的出題與盲標，以及依
 `(session, scope, bank_scope)` 建立的 `retrieval_factory` 或 `observe_factory`，兩者擇一。
 原文讀取器依租戶、來源、版本、外部版號、位置與雜湊取核准快照，回傳 `SourceText`。
-題庫再次核對租戶、來源、版本及雜湊。多業態依已登記的來源歸屬或受管
-`vertical_resolver` 選取，解析器只能讀當次交易內的設定。即時及交易欄位不作文件題目。
+題庫再次核對租戶、來源、版本及雜湊。即時及交易欄位不作文件題目。
+同一渠道、服務、語言、用途與可見性共用一份題庫，業態由其中全部有效文件決定。已登記的來源歸屬優先，
+沒有登記時依序採用 `vertical_key`、受管 `vertical_resolver`、題庫原業態與唯一服務。解析器只能讀當次交易內的設定。
+文件登記為不同業態時回 `VERTICAL_CONFLICT`，題庫不變。
 
 `POST /v1/onboarding/commands` 沿用 `channel`、`expected_revision`、`action`、`args`。
 每次驗證主管、選店範圍與版本。受管操作另需有效登入，合成帳號即使在開發工廠掛入同一服務也沒有寫入權。
@@ -149,9 +151,8 @@ python3 -m pytest -q tests/full_v1/application/test_onboarding_question_bank_wir
 
 ### 留給原卡的範圍
 
-- 低階 `reconcile_document_index`、`withdraw_source_document` 仍預設
-  `require_index_change=False`。受管派送器固定傳入 `True`。全域預設值的翻轉與
-  來源、語音等其餘低階呼叫端的遷移由原卡同步處理。
+- 低階 `reconcile_document_index`、`withdraw_source_document` 的預設拒絕與呼叫端遷移，
+  已由原卡完成，見[原卡接線與驗收](../source_context/question-bank.md#9-原卡接線與驗收)。
 - `services/source_context/question_bank.py`、`evidence_judge.py`、`knowledge.py` 與共用測試
   保留給 RAG 卡。原卡依實際合併的判證格式核對五種題型、盲標分歧、版本增量及商家投影，
   另驗文件格式、正式 holdout 分母與資格。原比較頁、依賴、阻塞及外部驗收保持不變。
