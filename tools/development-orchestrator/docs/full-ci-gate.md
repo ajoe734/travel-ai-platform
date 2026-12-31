@@ -283,5 +283,9 @@ python3 -B -m unittest discover -s tools/development-orchestrator -p 'test_*.py'
 python3 scripts/validate_repository.py
 ```
 
+整套測試目前會受主機磁碟用量影響。本機用量 86%，超過派工保護的 85% 門檻，1,635 項中有 27 項失敗、33 項錯誤，退出 1。
+同環境的基線 `e391ed11` 執行 1,627 項，失敗清單逐項相同。只在測試程序內把 `shutil.disk_usage` 換成 50% 的讀值後，
+1,635 項全部通過，退出 0。測試的磁碟隔離由 `DEV-FIX-FFE34B01C7AA0E9A` 處理，本卡沒有修改那些檔案。
+
 **接回原卡。** 合併並換版後，由 Supervisor 對 `FV1-UI-OPERATIONS-DEV-9` 重送管理交易內的 `resume-blocked`，
 同時補上連線檔的寫入範圍。原卡的連線檔缺口和 4 項資料庫失敗仍由原負責人處理。
