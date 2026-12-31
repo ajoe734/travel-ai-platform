@@ -1,6 +1,7 @@
 """原路退款。商家試算，超出自動退款上限時另由店長決定。旅客明示同意後由售後服務重新確認並執行。"""
 import os
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 from datetime import datetime, timezone
 from uuid import UUID, uuid4, uuid5
@@ -519,6 +520,42 @@ class Refunds:
                 raise PermissionError
             return result
 
+    def _pending(self, conn, tenant, *, lookup_task=None):
+        return conn.execute("""SELECT p.id::text,i.response_snapshot,a.id::text,p.preview_payload
+                FROM remedy_preview p
+                JOIN idempotency_key_record i ON i.tenant_id=p.tenant_id AND i.idempotency_key=p.id::text
+                LEFT JOIN remedy_action a ON a.tenant_id=p.tenant_id AND a.preview_id=p.id
+                WHERE p.tenant_id=%s AND p.preview_payload->>'operation'='REFUND'
+                AND i.actor_id::text=p.preview_payload#>>'{source,subject,actor_id}' AND i.operation=%s
+                AND (%s::uuid IS NULL OR (a.root_task_id=%s AND a.id=a.root_task_id
+                    AND a.action_type='REFUND' AND a.work_id::text=p.preview_payload#>>'{order,work_id}'
+                    AND EXISTS (SELECT FROM refund r JOIN execution_attempt e
+                        ON (e.tenant_id,e.task_id)=(r.tenant_id,r.id)
+                        JOIN execution_task t ON (t.tenant_id,t.id,t.work_id,t.business_key)=
+                            (a.tenant_id,a.root_task_id,a.work_id,a.business_key)
+                        WHERE (r.tenant_id,r.id,r.remedy_action_id,r.business_key)=(a.tenant_id,a.id,a.id,a.business_key)
+                          AND r.operation='refund' AND r.payment_id::text=p.preview_payload#>>'{order,payment,id}'
+                          AND t.operation='aftercare.refund' AND t.request_hash=a.authorization_ref->>'hash'
+                          AND e.attempt_kind='DISPATCH' AND e.request_hash=t.request_hash)))
+                AND ((a.id IS NULL AND p.expires_at>clock_timestamp())
+                  OR a.state IN ('SUBMITTED','PENDING','UNKNOWN')) ORDER BY a.id IS NULL,p.id""",
+                (tenant, "authorization." + self.consent, lookup_task, lookup_task)).fetchall()
+
+    def prepare_lookup(self, conn, context, task, *, guard):
+        """限已建立原路退款責任且仍在途的操作。未派出的試算不能從此處送出。"""
+        snapshot = task["request_snapshot"]
+        if (snapshot.get("id"), snapshot.get("key"), snapshot.get("hash")) != (
+                task["id"], task["business_key"], task["request_hash"]):
+            raise PermissionError
+        rows = self._pending(conn, context.tenant_id, lookup_task=task["id"])
+        if len(rows) != 1 or rows[0][2] != task["id"] or rows[0][3]["order"]["work_id"] != task["work_id"]:
+            raise PermissionError
+        _, proof, action, plan = rows[0]
+        service = _Dispatch(self, context, proof, plan)
+        service._check_lookup(conn, snapshot, None, task["status"])
+        service.lookup_guard = guard
+        return partial(service.lookup, action)
+
     def consume(self, tenant, *, context=None):
         """從同店持久化收據重建待派送與待查核清單。每筆操作自有交易，並在交易外執行。"""
         if self.store:
@@ -533,15 +570,7 @@ class Refunds:
             if self.store and decisions.store_roles(conn, tenant, ACTOR) == {"VIEWER"}:
                 return 0
             require_store_session(conn, context, self.repository, self.threads.environment, development=bool(self.store))
-            rows = conn.execute("""SELECT p.id::text,i.response_snapshot,a.id::text,p.preview_payload
-                FROM remedy_preview p
-                JOIN idempotency_key_record i ON i.tenant_id=p.tenant_id AND i.idempotency_key=p.id::text
-                LEFT JOIN remedy_action a ON a.tenant_id=p.tenant_id AND a.preview_id=p.id
-                WHERE p.tenant_id=%s AND p.preview_payload->>'operation'='REFUND'
-                AND i.actor_id::text=p.preview_payload#>>'{source,subject,actor_id}' AND i.operation=%s
-                AND ((a.id IS NULL AND p.expires_at>clock_timestamp())
-                  OR a.state IN ('SUBMITTED','PENDING','UNKNOWN')) ORDER BY a.id IS NULL,p.id""",
-                (tenant, "authorization." + self.consent)).fetchall()
+            rows = self._pending(conn, tenant)
         processed = 0
         blocked = None
         for pid, proof, action, plan in rows:
@@ -577,6 +606,11 @@ class _Dispatch(Aftercare):
     def __init__(self, refunds, context, proof, plan):
         super().__init__(self, None)
         self.refunds, self.context, self.proof, self.plan = refunds, context, proof, plan
+        self.lookup_guard = None
+
+    def lookup(self, action):
+        with self.refunds.repository._connection_factory() as conn:
+            return self.reconcile(conn, tenant_id=self.context.tenant_id, action=action)
 
     def _transaction(self, conn, tenant_id):
         if tenant_id != self.context.tenant_id:
@@ -615,8 +649,13 @@ class _Dispatch(Aftercare):
                 or command["hash"] != payload_hash(self.plan)
                 or command["key"] != operation_key(self.plan["order"], "REFUND", self.plan["source"])):
             raise PermissionError
+        original = self.provider
         self._prepare(conn, "lookup")
         self.refunds._check(conn, self.context, self.route, command["plan"], lookup=True)
+        if self.lookup_guard:
+            if self.provider is not original:
+                raise PermissionError
+            self.lookup_guard(conn)
 
     def permits(self, conn, actor, purpose, resource):
         return self.route.authority.permits(conn, actor, purpose, resource)

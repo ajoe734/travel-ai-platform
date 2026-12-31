@@ -1,7 +1,9 @@
 """旅客確認、商家逐筆決策與派送各自重讀同一份不可變報價。"""
+from contextlib import contextmanager
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime
+from functools import partial
 from uuid import UUID, uuid4
 
 from psycopg.types.json import Jsonb
@@ -18,7 +20,7 @@ from services.fulfillment.booking_authority import booking_demand_is_current, lo
 from services.fulfillment import payment
 from services.fulfillment.errors import TaskLeaseContendedError, WorkPhaseMismatchError
 from services.fulfillment.quote_availability import Source, Unavailable
-from services.fulfillment.service import FulfillmentService, _booking_snapshot, booking_account
+from services.fulfillment.service import FulfillmentService, _booking_snapshot, _require_booking_root, booking_account
 from services.workbench.errors import WorkNotFoundError, VersionConflictError
 from . import decisions, journey
 from .http import (
@@ -351,6 +353,22 @@ class _Development:
     url: str
     store: dict
     currency: str
+
+
+class _GuardedFulfillment(FulfillmentService):
+    """只在領取原租約或保留補送嘗試的交易提交前重驗，查回的事實仍須落帳。"""
+
+    def __init__(self, *args, before_commit, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.before_commit = before_commit
+
+    @contextmanager
+    def _worker_transaction(self, tenant_id):
+        with super()._worker_transaction(tenant_id) as conn:
+            yield conn
+            if self.before_commit:
+                self.before_commit(conn)
+                self.before_commit = None
 
 
 class Booking:
@@ -726,7 +744,7 @@ class Booking:
         except Unavailable as exc:
             raise VersionConflictError("報價無效，請重新詢價") from exc
 
-    def _pending(self, conn, tenant):
+    def _pending(self, conn, tenant, *, lookup_task=None):
         return conn.execute("""SELECT t.id::text,t.work_id::text,t.status,t.request_snapshot
                 FROM execution_task t JOIN work w ON (w.tenant_id,w.id)=(t.tenant_id,t.work_id)
                 JOIN idempotency_key_record r ON r.tenant_id=t.tenant_id
@@ -735,13 +753,57 @@ class Booking:
                 WHERE t.tenant_id=%s AND w.case_id=coalesce(%s::uuid,w.case_id)
                     AND t.operation='booking.create' AND t.parent_task_id IS NULL
                     AND t.status IN ('NEW','EXECUTING','WAITING','UNKNOWN')
+                    AND (%s::uuid IS NULL OR (t.id=%s AND t.status<>'NEW' AND EXISTS (
+                        SELECT FROM execution_attempt a WHERE (a.tenant_id,a.task_id)=(t.tenant_id,t.id)
+                          AND a.attempt_kind='DISPATCH' AND a.request_hash=t.request_hash)))
                     AND (t.status<>'NEW' OR EXISTS (SELECT FROM approval_record a
                          WHERE a.tenant_id=t.tenant_id AND a.decision_id::text=r.response_snapshot->>'merchant_decision'
                          AND a.approved_by->>'actor_id'=%s))
                     AND (t.lease_until IS NULL OR t.lease_until<=clock_timestamp())
                     AND (t.next_run_at IS NULL OR t.next_run_at<=clock_timestamp())
                 ORDER BY t.status='NEW',t.id""",
-                (self.consent_operation, tenant, self.store and self.store["case"], self.repository._actor_id)).fetchall()
+                (self.consent_operation, tenant, self.store and self.store["case"],
+                 lookup_task, lookup_task, self.repository._actor_id)).fetchall()
+
+    def prepare_lookup(self, conn, context, task, *, guard):
+        """支援追查僅能選到本入口已落帳且已送出的原任務，不會進入派送分支。"""
+        _require_booking_root(task)
+        target = task["request_snapshot"]
+        if (target.get("work_id") != ref(context.tenant_id, task["work_id"])
+                or target.get("root_business_key") != task["business_key"]
+                or payload_hash(target) != task["request_hash"]):
+            raise PermissionError
+        rows = self._pending(conn, context.tenant_id, lookup_task=task["id"])
+        if len(rows) != 1 or rows[0] != (task["id"], task["work_id"], task["status"], task["request_snapshot"]):
+            raise PermissionError
+        return self._lookup(conn, context, *rows[0], guard=guard)
+
+    def _lookup(self, conn, context, task, work, status, target, *, guard=None):
+        if status not in {"EXECUTING", "WAITING", "UNKNOWN"}:
+            raise PermissionError
+        self.authorize(conn, context, work, "lookup")
+        route = None if self.store else self.route(conn, context, work, "lookup", target["quote"]["product_id"],
+                                                   target["party_size"], target=target)
+        if guard:
+            def recheck(tx):
+                self.authorize(tx, context, work, "lookup")
+                fresh = self.route(tx, context, work, "lookup", target["quote"]["product_id"],
+                                   target["party_size"], target=target)
+                if fresh.connector is not route.connector:
+                    raise PermissionError
+                guard(tx)
+
+            service = self.guarded_service(route, recheck)
+        else:
+            service = self._service(context, target, None, route, "lookup")
+        now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
+        return partial(service.reconcile_booking, None, tenant_id=context.tenant_id,
+                       task_id=task, holder="booking", now=now)
+
+    def guarded_service(self, route, before_commit):
+        return _GuardedFulfillment(route.connector, delivery=route.delivery, before_commit=before_commit,
+                                   worker_connection_factory=self.repository._connection_factory,
+                                   worker_actor_id=self.repository._actor_id)
 
     def dispatch(self, tenant, *, context=None):
         """只處理本入口已落帳的訂位。已送出的工作即使停止接新單仍按原鍵查核。"""
@@ -783,14 +845,8 @@ class Booking:
         tenant = context.tenant_id
         if status != "NEW":
             with self.repository.short_tx(tenant) as conn:
-                self.authorize(conn, context, work, "lookup")
-                route = None if self.store else self.route(conn, context, work, "lookup",
-                                                           target["quote"]["product_id"], target["party_size"],
-                                                           target=target)
-                now = conn.execute("SELECT clock_timestamp()").fetchone()[0].isoformat()
-            service = self._service(context, target, None, route, "lookup")
-            service.reconcile_booking(None, tenant_id=tenant, task_id=task, holder="booking", now=now)
-            return
+                lookup = self._lookup(conn, context, task, work, status, target)
+            return lookup()
         action = "dispatch"
         route = catalog = None
 
