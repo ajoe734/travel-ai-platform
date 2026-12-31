@@ -50,7 +50,10 @@ class AuthenticatedContext:
 
     def __post_init__(self) -> None:
         if ((self.tenant_id is not None and not self.tenant_id.strip())
-                or self.subject_kind not in {_MERCHANT, "TRAVELER", "PARTNER"}
+                or self.subject_kind not in {_MERCHANT, "TRAVELER", "PARTNER", "SUPPORT"}
+                or (self.subject_kind == "SUPPORT" and (
+                    self.actor.get("actor_kind") != "EMPLOYEE" or self.capabilities != {"support.inspect"}
+                    or not isinstance(self.session_id, str) or not self.session_id.strip()))
                 or not isinstance(self.actor.get("actor_kind"), str)
                 or not isinstance(self.actor.get("actor_id"), str)):
             raise ValueError("invalid authenticated context")
@@ -341,6 +344,20 @@ class Application:
             raise PermissionError
         return scope
 
+    def _recovery_context(self, context, selected, authorization):
+        # 有些部署綁定單一據點，目錄提供 selected_store 但不提供切店選單。
+        # 即使沒有前端快照，也要綁定受理當下的選店版本，等待後不得改用新範圍。
+        if (selected is None and context.subject_kind == _MERCHANT
+                and self._store is not None and self._store.selected_store):
+            with self._store.session(context) as (_, selected):
+                pass
+
+        def refresh():
+            if self._context({"HTTP_AUTHORIZATION": authorization}) != context:
+                raise PermissionError
+
+        return (replace(context, store_revision=selected.revision) if selected else context), refresh
+
     def _workspace_context(self, environ, context, method, query):
         from .store_selection import StoreMenu, current_scope
 
@@ -568,6 +585,8 @@ class Application:
             return 200, {"status": "ok"}
         context = self._context(environ)
         scope["tenant_id"] = context.tenant_id
+        if context.subject_kind == "SUPPORT" and (method, parts) != ("POST", ("v1", "support", "inspect")):
+            raise PermissionError
         query = self._query(environ, unique=parts[:2] in {
             ("v1", "metrics"), ("v1", "support"), ("v1", "search"), ("v1", "works"),
             ("v1", "links"), ("v1", "workbench"),
@@ -576,7 +595,9 @@ class Application:
             if method in ("GET", "POST") and parts == ("v1", "context"):
                 return self._workspace_context(environ, context, method, query)
             selected = self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
-            if selected is not None and parts[:2] in {("v1", "settings"), ("v1", "rules"), ("v1", "connection")}:
+            if selected is not None and parts[:2] in {
+                ("v1", "settings"), ("v1", "rules"), ("v1", "connection"),
+            }:
                 context = replace(context, store_revision=selected.revision)
         except (TimeoutError, ConnectionError, OperationalError) as exc:
             raise _HttpError(503, "STORE_UNAVAILABLE", "暫時無法核對選店範圍") from exc
@@ -636,8 +657,30 @@ class Application:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝訂位服務")
             return 200, self._booking(context, parts[2], parts[3], self._body(environ),
                                       environ.get("HTTP_X_APPROVAL_NONCE"), environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+        if parts[:2] == ("v1", "support"):
+            context, refresh = self._recovery_context(context, selected, environ.get("HTTP_AUTHORIZATION"))
+            if method == "POST" and parts == ("v1", "support", "inspect"):
+                self._require(context, "support.inspect", subject="SUPPORT")
+                if query:
+                    raise InvalidApplicationRequest("支援票不接受額外參數")
+                if self._store is None:
+                    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝據點服務")
+                return 200, self._store.inspect(context, self._body(environ), refresh)
+            self._require(context, "workbench:read", subject=_MERCHANT)
+            if self._store is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝據點服務")
+            if method == "GET" and len(parts) == 2:
+                if query.keys() - {"task_id"} or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                    raise InvalidApplicationRequest("支援查詢只能指定原操作")
+                return 200, self._store.view(context, "support", query=query, refresh=refresh)
+            if method == "POST" and len(parts) == 3 and parts[2] in {"reconcile", "resend"}:
+                self._require(context, "workbench:write", subject=_MERCHANT)
+                if query:
+                    raise InvalidApplicationRequest("復原命令不接受額外參數")
+                return 200, self._store.command(context, "support", parts[2], self._body(environ),
+                    require_request_key(environ.get("HTTP_IDEMPOTENCY_KEY")), refresh=refresh)
         if method == "GET" and parts in {
-            ("v1", "metrics"), ("v1", "support"), ("v1", "settings"), ("v1", "connection"), ("v1", "rules"),
+            ("v1", "metrics"), ("v1", "settings"), ("v1", "connection"), ("v1", "rules"),
         }:
             self._require(context, "workbench:read", subject=_MERCHANT)
             if query or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
@@ -914,7 +957,7 @@ class Application:
                    thread_id: str | None = None, session_id: str | None = None, work_id: str | None = None):
         """受管背景工作只接當次登入與原範圍，持久化狀態及操作鍵由原領域重讀。"""
         context = self._context({"HTTP_AUTHORIZATION": authorization})
-        self._check_snapshot(context, store_snapshot)
+        selected = self._check_snapshot(context, store_snapshot)
         self._require(context, "workbench:read", subject=_MERCHANT)
         self._require(context, "workbench:write", subject=_MERCHANT)
         if operation not in ("turn", "publication", "booking", "payment-lookup", "refund"):
@@ -936,12 +979,13 @@ class Application:
             if (context.actor["actor_kind"] != "EMPLOYEE" or not context.session_id
                     or "journeys:offline" in context.capabilities):
                 raise PermissionError
-            if operation == "publication" and self._store is not None and work_id is not None:
+            if operation == "publication" and self._store is not None and self._threads is not None:
+                context, refresh = self._recovery_context(context, selected, authorization)
                 with self._store.repository.short_tx(tenant) as conn:
                     require_store_session(conn, context, self._store.repository, self._store.environment, write=True)
-                    if self._threads is not None and self._threads.authorize(conn, context, work_id, "publication.tick") is not True:
+                    if self._threads.authorize(conn, context, work_id, "publication.tick") is not True:
                         raise PermissionError
-                return self._workbench.run_worker_tick(tenant, work_id, self._clock())
+                return self._workbench.run_worker_tick(tenant, work_id, self._clock(), context=context, refresh=refresh)
             if operation == "refund" and self._refunds is not None and self._refunds.store is None:
                 return self._refunds.consume(tenant, context=context)
             if operation in ("booking", "payment-lookup") and self._booking is not None and self._booking.store is None:

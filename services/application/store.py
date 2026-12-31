@@ -7,14 +7,15 @@ from functools import partial
 from uuid import UUID
 from zoneinfo import ZoneInfoNotFoundError
 
-from db.repository.ops_repository import recovery_backlog
 from services.insights import build_store_sources_for_context, build_four_axis_overview
 from services.insights.improvement_metrics import calculate_observations, source_zone
 from services.onboarding.service import Onboarding
+from services.ops.recovery import inspect_connection
 from services.organization.context import StoreSession
 from services.organization.effective_scope import Principal, ResourceKind, Scope
 from .connection import connection_command, connections
-from .http import InvalidApplicationRequest, _HttpError, require_store_session
+from .http import InvalidApplicationRequest, _HttpError, require_store_session, store_session_time
+from .recovery import Recovery, identifier
 from .journey import _request, _save
 from .rules import Rules
 from .settings import export_source, member_command, notification_command, settings
@@ -78,7 +79,8 @@ class ReportingScope:
 class StoreServices:
     def __init__(self, repository, organization_id, onboarding, reporting, *,
                  environment: str = "PRODUCTION", source_dispatcher=None,
-                 selected_store=None, threads=None, member_login=None, operation_policies=None):
+                 selected_store=None, threads=None, member_login=None, operation_policies=None,
+                 booking=None, refunds=None):
         self.repository = repository
         self.environment = environment
         if selected_store is not None and not callable(selected_store):
@@ -91,6 +93,7 @@ class StoreServices:
         self.member_login = member_login
         self.operation_policies = operation_policies if operation_policies is not None else {}
         self.threads = threads
+        self.booking, self.refunds = booking, refunds
         self.organization_id = str(UUID(str(organization_id)))
         self.onboarding, self.dispatcher = build_onboarding_runtime(
             onboarding, environment=environment, source_dispatcher=source_dispatcher,
@@ -163,7 +166,31 @@ class StoreServices:
         except PermissionError:
             return []
 
-    def view(self, context, group):
+    def inspect(self, context, body, refresh):
+        """支援票沒有商家成員權限。進入、查閱、退出各自提交稽核。"""
+        if (context.subject_kind != "SUPPORT" or context.capabilities != {"support.inspect"}
+                or not context.session_id or context.actor["actor_kind"] != "EMPLOYEE"
+                or context.actor["actor_id"] != self.repository._actor_id):
+            raise PermissionError
+        if body.keys() != {"approval_id"}:
+            raise InvalidApplicationRequest("支援票只接受批准識別")
+        approval = identifier(body["approval_id"])
+        with self.repository._connection_factory() as conn:
+            refresh()
+            with conn.transaction():
+                store_session_time(conn, context)
+            result = inspect_connection(conn, tenant_id=context.tenant_id, actor_id=context.actor["actor_id"],
+                                        approval_id=approval)
+            refresh()
+            with conn.transaction():
+                store_session_time(conn, context)
+            if not result:
+                raise PermissionError
+            return {key: result[key] for key in ("channel", "checked_at")}
+
+    def view(self, context, group, *, query=None, refresh=None):
+        if group == "support":
+            return Recovery(self, context, refresh).view(query or {})
         if group == "settings":
             with self.session(context) as (session, scope):
                 return settings(session, scope, context, self)
@@ -174,8 +201,6 @@ class StoreServices:
                 if group == "connection":
                     return connections(command, context, self)
                 return Rules(command, context, self.onboarding.authority).view()
-            if group == "support":
-                return {"items": recovery_backlog(command.conn, tenant_id=command.tenant)}
             report = self.reporting.get(command.tenant)
             if group != "metrics" or report is None:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未設定此據點的報表")
@@ -193,7 +218,9 @@ class StoreServices:
             return dict(build_four_axis_overview(observations, as_of=as_of), start=start.isoformat(),
                         end=end.isoformat(), timezone=report.timezone, as_of=as_of)
 
-    def command(self, context, group, action, payload, key, *, nonce=None):
+    def command(self, context, group, action, payload, key, *, nonce=None, refresh=None):
+        if group == "support":
+            return Recovery(self, context, refresh).request(action, payload, key)
         with self.session(context) as (session, scope), session.command(scope) as command:
             command.require("MANAGER")
             recheck_session = partial(require_store_session, command.conn, context, self.repository,
