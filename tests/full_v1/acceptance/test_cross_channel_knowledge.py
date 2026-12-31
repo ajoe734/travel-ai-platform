@@ -724,3 +724,23 @@ def test_incomplete_part_checks_fail_closed(monkeypatch, reply):
     replies = iter(outputs * 2)
     assert _both_channels(monkeypatch, [passage], lambda *_: next(replies), "週末借雨具到幾點？要付費嗎？") == (
         "UNKNOWN", [], 0, [*STEPS[:2], "evidence_parts_1_0"])
+
+
+@pytest.mark.parametrize("title,fact,target,mention,status", [
+    ("三人艇租借限制", "三人艇最多可坐三名乘客。", "三人艇", "三人艇租借限制", "FOUND"),
+    ("B2 bike parking rules", "B2 bike parking closes at noon.", "B2 bike parking", "B2 bike parking rules", "FOUND"),
+    ("週一提供輪椅", "週日提供嬰兒車。", "輪椅", "輪椅", "NO_ANSWER"),
+    ("週一提供輪椅", "週日提供嬰兒車。", "輪椅", "週一提供輪椅", "NO_ANSWER"),
+    ("週一租借輪椅", "週日租借嬰兒車。", "租借", "週一租借輪椅", "NO_ANSWER"),
+    ("2 號櫃台提供輪椅", "3 號櫃台有 2 輛嬰兒車。", "2", "2 號櫃台提供輪椅", "NO_ANSWER"),
+    ("輪椅\nB2 嬰兒車租用", "週日停止出借。", "輪椅", "輪椅", "NO_ANSWER"),
+])
+def test_numbered_headings_keep_their_own_subject(monkeypatch, title, fact, target, mention, status):
+    passage = title + "\n" + fact
+    outputs = dict(zip(STEPS, (
+        judge_output("FOUND", [1]), judge_reviews([(fact, "有資料")], "FOUND", [1]),
+        dict(asked=target, about=target, same="YES"),
+        dict(target=target, mention=mention, relation="SAME", coverage="EXPLICIT"),
+    ), strict=True))
+    seen = _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], target + "有何規定？")
+    assert seen == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"), STEPS)

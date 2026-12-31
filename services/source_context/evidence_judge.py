@@ -199,8 +199,10 @@ def _comparable(text):
     return _CLOCK.sub(_clock, text).lower()
 
 
-def _is_heading(line):
-    return bool(line and not _VALUE.search(line) and not re.search(r"[。.!?;:,、]", line))
+def _is_heading(line, *, allow_numbers=False):
+    if not line or re.search(r"[。.!?;:,、]", line):
+        return False
+    return allow_numbers or not _VALUE.search(line)
 
 
 def _statements(text):
@@ -236,7 +238,7 @@ def _contains_name(passage, name):
     return re.search(start + re.escape(name) + end, passage) is not None
 
 
-def _mentions_rule(text, fact, mention):
+def _mentions_rule(text, fact, target, mention):
     """名稱須出自該原句或其標題，不能從同段另一條規定借用。完整片段仍須通過英文詞界檢查。"""
     if not _contains_name(_normalize_name(text), mention):
         return False
@@ -246,9 +248,15 @@ def _mentions_rule(text, fact, mention):
     title = _normalize_name(heading)
     if not _contains_name(title, mention):
         return False
+    # 數字可能是名稱的一部分。只在完整抄錄標題、且同一名稱也見於引文時採信。
+    name = _comparable(target)
+    repeated_name = (title == _normalize_name(mention) and _VALUE.search(name)
+                     and any(c.isalpha() for c in name) and _contains_name(title, target)
+                     and _contains_name(_normalize_name(fact), target))
     # 英文名稱可能帶冠詞和句點。去掉這兩者後須只剩名稱，不能把整句敘述當成標題。
     label = re.fullmatch(r"(?:(?:a|an|the) )?([a-z][a-z '-]*)\.", title)
-    if not _is_heading(_comparable(title)) and not (label and label[1] == _normalize_name(mention)):
+    if not _is_heading(_comparable(title), allow_numbers=repeated_name) and not (
+            label and label[1] == _normalize_name(mention)):
         return False
     # 首行標題的效力只到下一小節。引文可能跨行，依 _quoted 的規則忽略空白。
     start = _joined(body).find(_joined(fact))
@@ -258,7 +266,7 @@ def _mentions_rule(text, fact, mention):
         start -= len(_joined(line))
         if start < 0:
             break
-        if _is_heading(_comparable(line.strip())):
+        if _is_heading(_comparable(line.strip()), allow_numbers=True):
             return False
     return True
 
@@ -430,7 +438,7 @@ class EvidenceJudge:
         # 名稱即使逐字相符，規定仍可能只適用於其他時段或條件。
         reply = yield from self._ask(_SUPPORT_CHECK, "evidence_support_1_1", _SUPPORT, query, evidence, limit)
         return (reply["relation"] in ("SAME", "CATEGORY") and reply["coverage"] == "EXPLICIT"
-                and _mentions_rule(text, fact, reply["mention"]))
+                and _mentions_rule(text, fact, reply["target"], reply["mention"]))
 
     def _ask(self, instructions, name, schema, query, evidence, limit):
         """各步驟共用同一個時限，重驗授權的時間也計入。"""
