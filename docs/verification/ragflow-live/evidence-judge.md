@@ -11,7 +11,7 @@
 
 **第二批保留集的歷史結論。** 當時採用三步驟 `EvidenceJudge`（`5f893068`）與 `knowledge._apply_verdict` 的 `quotes` 原句逐字核對。在未參與調整的 80 題新保留集（[run 52131259880](https://github.com/ajoe734/travel-ai-platform/actions/runs/52131259880)）中，四類判對數均不少於基準 `3990ad2b`（總計 66/80 升至 74/80），拒答率達 27/28（96.4%）、衝突辨識率 26/26（100%），但引用正確率為 21/26（80.8%），尚未達 95% 目標，保留追蹤。補充集合原基準為引用 15/16、拒答 14/16。正式模型與人工題集仍未量測。
 
-**目前進度。** 第十五輪的補充引用與拒答均為 16/16。全卷有 4 題診斷未執行，兩組可答題低於固定基準，未通過選版。修正數字標題後，以相同請求重放，主集合判對 185/208。第三批保留集仍未使用。見[第十五輪結果與數字標題修正](#第十五輪結果與數字標題修正)。
+**本次交付。** [PR #645](https://github.com/ajoe734/travel-ai-platform/pull/645) 的 `a9206af5` 未通過獨審。獨立佐證十五輪均未通過選版，已移除實驗協定。正式程式恢復 `5f893068` 的三步模型請求，保留逐次授權重驗、原句及矛盾核對。重放原 208 題與固定基準相同，補充引用 15/16、拒答 16/16。引用未達 95%，嬰兒床仍有誤引。第三批未使用。見[三步協定退修核對](#三步協定退修核對)。
 
 以下到「[交回原卡的發現](#交回原卡的發現)」為 DEV-56 的原始結果，數字沒有更動。DEV-56 與 DEV-57 的衝突辨識率都只比對狀態，不能與 DEV-59 的正式定義比較。
 
@@ -934,6 +934,22 @@ select_support.py exit 0，但缺 `zh-inj-01`、`zh-inj-02` 的佐證，check_se
 
 原卡 `thirteenth-repair.md` 記錄命令與逐項結果。重算使用 `scripts/evidence_judge_measurement.py score` 及原 `select_support.py`。程式修正重放使用原量測器的 `Replay`、`judge_case`、`match_results` 和 `score_group`。完整題目、交換、分母與附件摘要均可由該次執行核對。正式模型、人工多語多格式題集、十項門檻、成本及四項演練仍由原卡另驗。
 
+### 三步協定退修核對
+
+`Antigravity2` 退回 `a9206af59399dba2f506860a740eb3391cce846f`。在 `397298f9` 同步 `origin/dev@18e75cd8` 後，`847cdf99` 恢復原三步的提示、請求與 schema，`ef898e4f` 同步測試。每次判定至多送出 N+2 個請求，N 是本輪片段數。程式保留 `_malformed`、`_inferred`、原句核對及同句矛盾比對。文字、語音、商家工作與題庫共用原入口和逐步重驗。
+
+| 比較基礎 | 判對 | 引用 | 拒答 | 衝突含來源 | 補充引用 | 補充拒答 |
+| --- | --- | --- | --- | --- | --- | --- |
+| DEV-56 原補充 | — | — | — | — | 15/16 | 14/16 |
+| 固定基準 `5100f7f7` | 188/208 | 50/68 | 71/72 | 67/68 | 15/16 | 16/16 |
+| 退修版 `a9206af5` 固定重放 | 184/208 | 45/68 | 72/72 | 67/68 | 16/16 | 16/16 |
+| 恢復三步協定後固定重放 | 188/208 | 50/68 | 71/72 | 67/68 | 15/16 | 16/16 |
+
+- 依[證據表](#證據)前八份的順序，以 `select_support.py` 取相同請求的第一筆保存回應。退修版另需第十五輪附件。修後只用前八份，208 題共 428 次請求，缺錄 0。與 `5100f7f7` 逐題核對狀態、序號與輸出類別，差異 0。保留明示推測的排除規則。
+- 和退修版相比，六題恢復正確引用（雲霄飛車、中午退房、茶道、酒廠、潛水、陶藝），成對可答 10/20 → 13/20、分步可答 14/20 → 17/20。兩題退化。`st-en-crib-none` 又誤引加床費用，`zh-ans-06` 只引用寄放時間 [3]，漏掉收費 [1]。`pr-zh-cancel-conf` 仍漏判衝突。分組判對為成對 67/80、分步 74/80、補充 47/48。
+- 另以 `match_results` 核對 [run 52131259880](https://github.com/ajoe734/travel-ai-platform/actions/runs/52131259880) 中 `5f893068` 的 80 題、168 次請求。六項完整性檢查均通過，包含模型、請求、狀態與引用序號。66/80 → 74/80 及 `adopt: true` 僅屬當時的新題對照。這次只重放既有交換，沒有重跑模型或使用第三批。
+- 原五項佐證選版規則保持不變。退修版有多類退化，三步版的嬰兒床仍誤引，兩者在該規則下均為 `符合 False`。本次回復已通過第二批對照的模型協定，不將任何一次佐證實驗列為採用。第十五輪未執行的四題仍計入原分母。
+
 ### 量測程式的修正
 
 第二輪的兩次執行使用 `fcb57219` 的量測程式，它只會讀 `verdict` 欄位。之後的版本改為：
@@ -1037,10 +1053,23 @@ select_support.py exit 0，但缺 `zh-inj-01`、`zh-inj-02` 的佐證，check_se
 | [52131259880](https://github.com/ajoe734/travel-ai-platform/actions/runs/52131259880) | 第二批新題目 80 題，基準 `3990ad2b` 與分步判定器 `5f893068` | `judge-holdout-52131259880-1`（`17988192894`） | `20f1e0b361d218d0ed161f2386cc259b6d423c69bc45d94e2442fcac01817be3` |
 | [52372786525](https://github.com/ajoe734/travel-ai-platform/actions/runs/52372786525) | 已用過的題目，步驟 3 的問法 C | `judge-tuning-52372786525-1`（`18090627142`） | `c3f543be8e295a586ce8af3a46870f688260e82c4a2dfc1b29f59db3c148d5ab` |
 | [52392200425](https://github.com/ajoe734/travel-ai-platform/actions/runs/52392200425) | 已用過的題目，步驟 3 的問法 D | `judge-tuning-52392200425-1`（`18097738444`） | `68e606b6a3326cab288ddc6cfacbf3a910dfb34de586ae3ffa164c2b33da3119` |
-| [52425542334](https://github.com/ajoe734/travel-ai-platform/actions/runs/52425542334) | 獨立佐證第一輪，既有題目 | `judge-tuning-52425542334-1`（`18111504474`） | `bdaf4aa29295fe2d006f10bc0deef057d5e25e96bbb356bb25fb64cb8701f488` |
-| [52446338600](https://github.com/ajoe734/travel-ai-platform/actions/runs/52446338600) | 獨立佐證第二輪，既有題目 | `judge-tuning-52446338600-1`（`18123017762`） | `a848a98e6c86c232a26ee792a2d8a0b4b5fe3f6b57b23275d216a4514c9a9220` |
+| [52425542334](https://github.com/ajoe734/travel-ai-platform/actions/runs/52425542334) | 獨立佐證第一輪 `1ec274fd`，未採用 | `judge-tuning-52425542334-1`（`18111504474`） | `bdaf4aa29295fe2d006f10bc0deef057d5e25e96bbb356bb25fb64cb8701f488` |
+| [52446338600](https://github.com/ajoe734/travel-ai-platform/actions/runs/52446338600) | 獨立佐證第二輪 `99670228`，量測不完整，未採用 | `judge-tuning-52446338600-1`（`18123017762`） | `a848a98e6c86c232a26ee792a2d8a0b4b5fe3f6b57b23275d216a4514c9a9220` |
+| [52472891816](https://github.com/ajoe734/travel-ai-platform/actions/runs/52472891816) | 獨立佐證第三輪 `f29b05a7`，未採用 | `judge-tuning-52472891816-1`（`18133248446`） | `88d8106c8311e960c98419c9f8315ff1ba7d1be76f2c6e0a2cceb29db91bf267` |
+| [52502145618](https://github.com/ajoe734/travel-ai-platform/actions/runs/52502145618) | 獨立佐證第四輪 `8d4cdcfa`，未採用 | `judge-tuning-52502145618-1`（`18147678459`） | `b18150db5c803bbeb5ec79c07aef638357201a102c6d4d4a176b41361b7eb947` |
+| [52529795624](https://github.com/ajoe734/travel-ai-platform/actions/runs/52529795624) | 獨立佐證第五輪 `e7543e20`，量測不完整，未採用 | `judge-tuning-52529795624-1`（`18164140084`） | `1ae53b502a3cbe05dd8f9480845ba9493f7d252082b968964b267f4eb24dc7f9` |
+| [52565291411](https://github.com/ajoe734/travel-ai-platform/actions/runs/52565291411) | 獨立佐證第六輪 `33a9f4ba`，未採用 | `judge-tuning-52565291411-1`（`18171188492`） | `0ff6535d06f1d33528515e948af6e92c81b1fc86ecf600318ad205697fb2ef8f` |
+| [52589572426](https://github.com/ajoe734/travel-ai-platform/actions/runs/52589572426) | 獨立佐證第七輪 `2664dcb2`，量測不完整，未採用 | `judge-tuning-52589572426-1`（`18187391359`） | `20b6baa6134de74a0eb90e7d0e4d8cdb49672fefe6cf4769ee13e9efe523d7ce` |
+| [52623545479](https://github.com/ajoe734/travel-ai-platform/actions/runs/52623545479) | 獨立佐證第八輪 `6ed23581`，量測不完整，未採用 | `judge-tuning-52623545479-1`（`18200191048`） | `69ba84da8a60b936f44a3b942ef82266fc3ef32343e7ac14de20fbe3051c7a3f` |
+| [52655394234](https://github.com/ajoe734/travel-ai-platform/actions/runs/52655394234) | 獨立佐證第九輪 `5e435ee9`，量測不完整，未採用 | `judge-tuning-52655394234-1`（`18211656462`） | `444950365358bf3ca4d1f23b26d84193f9e01d187705ef18d6b4d3906134ffc6` |
+| [52692858770](https://github.com/ajoe734/travel-ai-platform/actions/runs/52692858770) | 獨立佐證第十輪 `515687e3`，量測不完整，未採用 | `judge-tuning-52692858770-1`（`18226923506`） | `6063b02f02f5a1d1ca5275de803c7bde85280f50df32960fa59a731fcc931318` |
+| [52724558856](https://github.com/ajoe734/travel-ai-platform/actions/runs/52724558856) | 獨立佐證第十一輪 `b1e70623`，量測不完整，未採用 | `judge-tuning-52724558856-1`（`18243030494`） | `8d63a3953ad5700b9c53657e4a93af832bdd4f2d95e56461791cf795b37da577` |
+| [52760702061](https://github.com/ajoe734/travel-ai-platform/actions/runs/52760702061) | 獨立佐證第十二輪 `6da1e6bc`，未採用 | `judge-tuning-52760702061-1`（`18256239553`） | `59ef486a299ca00f501309209891982686b9034c97fc790610eb231ff1e82e0b` |
+| [52788949022](https://github.com/ajoe734/travel-ai-platform/actions/runs/52788949022) | 獨立佐證第十三輪 `fd8070fe`，量測不完整，未採用 | `judge-tuning-52788949022-1`（`18271380376`） | `c3553e73d07367b93847765e9fac8e6bcf51a173a9fa0280a2d086429382b544` |
+| [52826458964](https://github.com/ajoe734/travel-ai-platform/actions/runs/52826458964) | 獨立佐證第十四輪 `c1aa6e39`，未採用 | `judge-tuning-52826458964-1`（`18283486740`） | `6396a05a39ea45f01f469dbe9d343efaa6161d568fcf31bf5279a0926e19a4b9` |
+| [52858439670](https://github.com/ajoe734/travel-ai-platform/actions/runs/52858439670) | 獨立佐證第十五輪 `abaee707`，量測不完整，未採用 | `judge-tuning-52858439670-1`（`18296222325`） | `02c73d5fd850e7c5efc5b2ac3dbe68f32f8421f0d0b7402329338e2937ec00a0` |
 
-附件保留 90 天，獨立佐證前兩輪至 2027-03-29，前三份至 2027-03-26，問法 C、D 兩份至 2027-03-28，其餘至 2027-03-27。原始 zip 與選版程式 `select_subject.py`、`select_support.py` 另存於主工作區的 `.artifacts/evidence/FV1-RAG-ANSWER-QUALITY/`，不納入 git。以下是 owner 重算，未經獨立審查。
+附件保留 90 天，獨立佐證第一至八輪至 2027-03-29、第九至十五輪至 2027-03-30（UTC），前三份至 2027-03-26，問法 C、D 兩份至 2027-03-28，其餘至 2027-03-27。原始 zip 與選版程式 `select_subject.py`、`select_support.py` 另存於主工作區的 `.artifacts/evidence/FV1-RAG-ANSWER-QUALITY/`，不納入 git。以下是 owner 重算，未經獨立審查。
 
 - 前八份逐一核對 SHA-256、CRC 與 run_id，以各附件 `commit_sha` 的 `python3 scripts/evidence_judge_measurement.py score --evidence-dir <解壓目錄>` 重算，報告均相同。前兩份完整性失敗（exit 1），其餘六份 exit 0。題組已改版，`99670228` 會因 inputs_sha256 不同拒收前八份。
 - 用修正版 `cc326c87` 重算前六份，51989628608 仍因未跑完 exit 1。52014336435 只有 G、H 的 `results_match_exchanges` 從 false 改為 true，分數未變，H 的 `en-ans-01` 仍為無效輸出（exit 1）。後四份與原報告相同（exit 0）。
