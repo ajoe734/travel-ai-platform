@@ -527,6 +527,8 @@ class Application:
         else:
             return self._workbench.get_work_status(context.tenant_id, work_id, context=context)
         detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context, read_trace=read_trace)
+        if self._store and detail.get("work_type") == "IMPROVEMENT" and detail.get("improvements"):
+            detail["can_track"] = self._store.can_track(context, work_id)
         return detail
 
     @staticmethod
@@ -596,7 +598,7 @@ class Application:
                 return self._workspace_context(environ, context, method, query)
             selected = self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
             if selected is not None and parts[:2] in {
-                ("v1", "settings"), ("v1", "rules"), ("v1", "connection"),
+                ("v1", "settings"), ("v1", "rules"), ("v1", "connection"), ("v1", "metrics"),
             }:
                 context = replace(context, store_revision=selected.revision)
         except (TimeoutError, ConnectionError, OperationalError) as exc:
@@ -683,17 +685,20 @@ class Application:
             ("v1", "metrics"), ("v1", "settings"), ("v1", "connection"), ("v1", "rules"),
         }:
             self._require(context, "workbench:read", subject=_MERCHANT)
-            if query or environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+            if environ.get("CONTENT_LENGTH") not in (None, "", "0"):
+                raise InvalidApplicationRequest("查詢不接受要求內容")
+            if query and parts != ("v1", "metrics"):
                 raise InvalidApplicationRequest("目前僅提供據點預設範圍")
             if self._store is None:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝據點服務")
-            return 200, self._store.view(context, parts[1])
+            return 200, self._store.view(context, parts[1], query=query)
         if method == "POST" and parts in {
             ("v1", "settings", "permissions"), ("v1", "settings", "recover"),
             ("v1", "settings", "export"), ("v1", "settings", "notifications"),
             ("v1", "connection", "pause"), ("v1", "connection", "renew"),
             ("v1", "rules", "preview"), ("v1", "rules", "save"),
             ("v1", "rules", "pause"), ("v1", "rules", "resume"), ("v1", "rules", "withdraw"),
+            ("v1", "metrics", "plan"), ("v1", "metrics", "observe"),
         }:
             self._require(context, "workbench:read", subject=_MERCHANT)
             self._require(context, "workbench:write", subject=_MERCHANT)
@@ -865,7 +870,7 @@ class Application:
                     binding = {key: body[key] for key in keys}
                 work, decision, nonce = self._workbench.request_decision_with_nonce(
                     context.tenant_id, work_id, self._clock(), self._timestamp(expires_at, "expires_at"),
-                    actor=dict(context.actor), binding=binding)
+                    actor=dict(context.actor), binding=binding, context=context)
                 return 200, {"work": work, "decision": decision, "approval_nonce_id": nonce}
             if action in ("stop", "schedule"):
                 self._require(context, "workbench:read", subject=_MERCHANT)
@@ -917,7 +922,10 @@ class Application:
             selected, revision, payload_hash = self._required(body, "selected_option_id", "if_match_revision", "if_match_payload_hash")
             if not nonce:
                 raise unverified_approval_rejected("核准命令缺少受信任確認流程簽發的 nonce")
-            return 200, self._workbench.submit_decision(context.tenant_id, parts[3], self._clock(), selected, revision, payload_hash, approved_by=dict(context.actor), verified_actor_ref=f"session:{context.session_id or context.actor['actor_id']}", nonce_id=nonce, idempotency_key=environ.get("HTTP_IDEMPOTENCY_KEY"))
+            return 200, self._workbench.submit_decision(
+                context.tenant_id, parts[3], self._clock(), selected, revision, payload_hash,
+                approved_by=dict(context.actor), verified_actor_ref=f"session:{context.session_id or context.actor['actor_id']}",
+                nonce_id=nonce, idempotency_key=environ.get("HTTP_IDEMPOTENCY_KEY"), context=context)
         if method == "POST" and parts == ("v1", "partner", "workbench", "query"):
             self._require(context, "partner:workbench:read", subject="PARTNER")
             body = self._body(environ)

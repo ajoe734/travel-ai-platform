@@ -2,19 +2,38 @@
 from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import date, timedelta
 from functools import partial
 from uuid import UUID
 from zoneinfo import ZoneInfoNotFoundError
 
-from services.insights import build_store_sources_for_context, build_four_axis_overview
-from services.insights.improvement_metrics import calculate_observations, source_zone
+from psycopg import OperationalError
+
+from services.authorization.temporal import parse_timestamp
+from services.insights import (
+    FxRate,
+    InsightError,
+    InsightService,
+    build_four_axis_overview,
+    summarize_cost_provenance,
+    summarize_currency_comparison,
+    summarize_customer_breakdown,
+    summarize_operations_breakdown,
+)
+from services.insights.improvement_metrics import (
+    Source,
+    calculate_observations,
+    local_cutoffs,
+    source_zone,
+)
 from services.onboarding.service import Onboarding
 from services.ops.recovery import inspect_connection
 from services.organization.context import StoreSession
 from services.organization.effective_scope import Principal, ResourceKind, Scope
+from services.workbench.errors import VersionConflictError
 from .connection import connection_command, connections
 from .http import InvalidApplicationRequest, _HttpError, require_store_session, store_session_time
+from .improvement import ImprovementPlan, STORE_REFS, delegate, planning, validate_plans
 from .recovery import Recovery, identifier
 from .journey import _request, _save
 from .rules import Rules
@@ -66,6 +85,11 @@ class ReportingScope:
 
     case_id: str
     timezone: str
+    target_currency: str | None = None
+    target_scale_ref: str | None = None
+    fx_rates: tuple[FxRate, ...] = ()
+    minimum_sample: int = 1
+    plans: tuple[ImprovementPlan, ...] = ()
 
     def __post_init__(self):
         if str(UUID(str(self.case_id))) != self.case_id:
@@ -74,6 +98,105 @@ class ReportingScope:
             source_zone(self.timezone)
         except (ValueError, ZoneInfoNotFoundError) as exc:
             raise ValueError("無效的據點時區") from exc
+        if (type(self.minimum_sample) is not int or self.minimum_sample < 1 or not isinstance(self.fx_rates, tuple)
+                or any(not isinstance(rate, FxRate) or not rate.expires_at for rate in self.fx_rates)):
+            raise ValueError("樣本門檻或匯率期限無效")
+        summarize_currency_comparison((), target_currency=self.target_currency,
+                                      target_scale_ref=self.target_scale_ref, fx_rates=self.fx_rates)
+        validate_plans(self)
+
+
+def _window(query, now, timezone):
+    zone = source_zone(timezone)
+    tomorrow = now.astimezone(zone).date() + timedelta(days=1)
+    start, end = tomorrow - timedelta(days=30), tomorrow
+    if query:
+        try:
+            if set(query) != {"start", "end"}:
+                raise ValueError
+            start, end = date.fromisoformat(query["start"]), date.fromisoformat(query["end"])
+            if (not start < end <= tomorrow or start.isoformat() != query["start"]
+                    or end.isoformat() != query["end"]):
+                raise ValueError
+            local_cutoffs((start, end), zone)
+        except (TypeError, ValueError) as exc:
+            raise InvalidApplicationRequest("期間須指定據點當地起日及不包含的迄日") from exc
+    return start, end
+
+
+def _breakdown(kind, records, lower, upper):
+    if kind == "order":
+        result = summarize_cost_provenance(records, period_start=lower.isoformat(), period_end=upper.isoformat())
+        # 成本類別及渠道只顯示金額和缺口，明細中的原始 thread、來源或費用識別不出站。
+        visible = ("actual_by_unit", "estimated_by_unit", "incomplete_count", "manual_remediation_count")
+        totals = {group: {key: {k: row[k] for k in visible if k in row} for key, row in result[group].items()}
+                  for group in ("costs_by_kind", "costs_by_channel")}
+        return dict(totals, settlement_by_unit=result["settlement_by_unit"],
+                    missing_count=len(result["missing_cost_ids"]), missing_cost_is_not_zero=True)
+    rows = [row for row in records if lower <= row["created_at"] < upper]
+    return summarize_operations_breakdown(rows) if kind == "work" else summarize_customer_breakdown(rows)
+
+
+def _read_source(command, kind, ref, *, timezone, as_of, required_cost_kinds=("fulfillment",)):
+    from services.insights import sources as insight_sources
+
+    command.require("MANAGER", "OPERATOR")
+    source_zone(timezone)
+    parse_timestamp(as_of)
+    tenant, conn = command.tenant, command.conn
+    if kind == "order":
+        records = insight_sources.repo.read_improvement_order_rows(conn, tenant_id=tenant, as_of=as_of)
+        rows = insight_sources._build_order_rows(records, date_basis="order", required_cost_kinds=required_cost_kinds)
+    elif kind == "work":
+        records = insight_sources.repo.read_improvement_work_rows(conn, tenant_id=tenant, as_of=as_of)
+        rows = insight_sources._build_work_rows(records)
+    else:
+        records = insight_sources.repo.read_improvement_case_rows(conn, tenant_id=tenant, as_of=as_of)
+        rows = insight_sources._build_case_rows(records)
+    snapshot = Source(
+        tenant_id=tenant,
+        store_id=tenant,
+        ref=ref,
+        version="db-v1",
+        updated_at=as_of,
+        timezone=timezone,
+        kind=kind,
+        rows=rows,
+        status="ok",
+        promotion=False,
+        date_basis="order" if kind == "order" else f"{kind}_created",
+    )
+    return (snapshot,), records
+
+
+def _report(command, scope, query, context):
+    case = command.bind(ResourceKind.QUERY, scope.case_id)
+    tenant, conn = command.tenant, command.conn
+    now = store_session_time(conn, context)
+    start, end = _window(query, now, scope.timezone)
+    lower, upper = local_cutoffs((start, end), source_zone(scope.timezone))
+    as_of = now.isoformat()
+    observations, breakdown = [], {}
+    calculate = partial(calculate_observations, tenant_id=tenant, store_id=tenant, case_id=case.resource_id,
+                        start=start, end=end, minimum_sample=scope.minimum_sample)
+    for kind, ref in STORE_REFS.items():
+        try:
+            with conn.transaction():
+                snapshots, records = _read_source(
+                    command, kind, ref, timezone=scope.timezone, as_of=as_of,
+                    required_cost_kinds=("fulfillment",))
+                values = calculate(snapshots)
+                breakdown[kind] = _breakdown(kind, records, lower, upper)
+        except (OperationalError, TimeoutError, ConnectionError, ValueError):
+            # 各來源在獨立 savepoint 回讀。缺失資料不得假作空集合或零值。
+            failed = Source(tenant, tenant, ref, "db-v1", as_of, scope.timezone, kind, status="failed")
+            values = calculate((failed,))
+            breakdown[kind] = None
+        observations.extend(values)
+    overview = build_four_axis_overview(observations, target_currency=scope.target_currency,
+        target_scale_ref=scope.target_scale_ref, fx_rates=scope.fx_rates, as_of=as_of)
+    return dict(overview, start=start.isoformat(), end=end.isoformat(), timezone=scope.timezone,
+                as_of=as_of, breakdown=breakdown)
 
 
 class StoreServices:
@@ -191,6 +314,11 @@ class StoreServices:
     def view(self, context, group, *, query=None, refresh=None):
         if group == "support":
             return Recovery(self, context, refresh).view(query or {})
+        query = query or {}
+        if group == "metrics" and query and set(query) != {"start", "end"}:
+            raise InvalidApplicationRequest("報表只接受起迄日")
+        if group != "metrics" and query:
+            raise InvalidApplicationRequest("目前僅提供據點預設範圍")
         if group == "settings":
             with self.session(context) as (session, scope):
                 return settings(session, scope, context, self)
@@ -204,19 +332,87 @@ class StoreServices:
             report = self.reporting.get(command.tenant)
             if group != "metrics" or report is None:
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未設定此據點的報表")
-            case = command.bind(ResourceKind.QUERY, report.case_id)
-            now = command.conn.execute("SELECT clock_timestamp()").fetchone()[0]
-            as_of = now.isoformat()
-            sources = build_store_sources_for_context(
-                command, timezone=report.timezone, as_of=as_of, version="db-v1",
-                required_cost_kinds=("fulfillment",))
-            end = now.astimezone(source_zone(report.timezone)).date() + timedelta(days=1)
-            start = end - timedelta(days=30)
-            observations = calculate_observations(
-                sources, tenant_id=command.tenant, store_id=command.tenant,
-                case_id=case.resource_id, start=start, end=end)
-            return dict(build_four_axis_overview(observations, as_of=as_of), start=start.isoformat(),
-                        end=end.isoformat(), timezone=report.timezone, as_of=as_of)
+            result = _report(command, report, query, context)
+            writable = False
+            if report.plans and self.threads and command.role == "MANAGER":
+                try:
+                    require_store_session(command.conn, context, self.repository, self.environment, manager=True)
+                except PermissionError:
+                    pass
+                else:
+                    writable = True
+            result.update(planning(
+                command, report, self.environment, parse_timestamp(result["as_of"]), writable,
+                can_trace=partial(self._can_trace, command, context),
+                store_revision=context.view_session if context.store_revision is not None else None,
+            ))
+            # 等待來源、工作授權或簽收證據期間，登入可能已過期。
+            if context.expires_at is not None:
+                store_session_time(command.conn, context)
+            return result
+
+    def _can_trace(self, command, context, work_id):
+        if not self.threads:
+            return self.environment == "MOCK" and "journeys:offline" in context.capabilities
+        return self.threads.authorize(command.conn, context, work_id, "work.trace") is True
+
+    def _improvement_scope(self, command, context, work_id, proposal_id=None, *, observe=False, lock=False):
+        report = self.reporting.get(command.tenant)
+        if report is None or not self.threads:
+            raise PermissionError
+        command.bind(ResourceKind.QUERY, report.case_id)
+        # 觀察命令沿用 control_observation 的提案列鎖。先等鎖，再查讀權與時鐘。
+        query = """SELECT w.status FROM work w
+            JOIN change_proposal p ON (p.tenant_id,p.case_id,p.work_id)=(w.tenant_id,w.case_id,w.id)
+            WHERE w.tenant_id=%s AND w.case_id=%s AND w.id=%s AND w.work_type='IMPROVEMENT'
+              AND (%s::uuid IS NULL OR p.id=%s)"""
+        if lock:
+            query += " FOR UPDATE OF p"
+        row = command.conn.execute(query, (command.tenant, report.case_id, work_id, proposal_id, proposal_id)).fetchone()
+        if not row or not self._can_trace(command, context, work_id):
+            raise PermissionError
+        if observe and self.threads.authorize(command.conn, context, work_id, "metrics.observe") is not True:
+            raise PermissionError
+        require_store_session(command.conn, context, self.repository, self.environment, manager=True)
+        return report.case_id, row[0]
+
+    def can_track(self, context, work_id):
+        try:
+            with self.session(context) as (session, scope), session.command(scope) as command:
+                command.require("MANAGER")
+                require_store_session(command.conn, context, self.repository, self.environment, manager=True)
+                self._improvement_scope(command, context, work_id, observe=True)
+        except PermissionError:
+            return False
+        return True
+
+    def _observe(self, command, context, payload, prior):
+        fields = {"work_id", "proposal_id", "expected_revision", "sequence", "control"}
+        if payload.get("control") == "EXTEND":
+            fields.add("end")
+        if (set(payload) != fields or payload["control"] not in ("STOP", "EXTEND")
+                or type(payload["sequence"]) is not int or payload["sequence"] < 0
+                or type(payload["expected_revision"]) is not int or payload["expected_revision"] < 1):
+            raise InvalidApplicationRequest("請指定原改善版本、追蹤版本及動作")
+        work_id, proposal_id = identifier(payload["work_id"]), identifier(payload["proposal_id"])
+        case_id, _ = self._improvement_scope(command, context, work_id, proposal_id,
+                                             observe=True, lock=prior is None)
+        if prior is not None:
+            return dict(prior, replayed=True)
+        now = command.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+        try:
+            result = InsightService().control_observation(
+                command.conn, tenant_id=command.tenant, case_id=case_id,
+                work_id=work_id, proposal_id=proposal_id, expected_revision=payload["expected_revision"],
+                actor_id=command.actor, control=payload["control"], sequence=payload["sequence"],
+                end=payload.get("end"), now=now.isoformat())
+        except InsightError as exc:
+            if str(exc) in ("PROPOSAL_NOT_FOUND", "OBSERVATION_SCOPE_MISMATCH"):
+                raise PermissionError from exc
+            if str(exc) == "INVALID_OBSERVATION_WINDOW":
+                raise InvalidApplicationRequest("新迄日須晚於原迄日，且該時區的觀察期尚未結束") from exc
+            raise VersionConflictError("觀察期間或改善版本已變更，請查核原工作") from exc
+        return {k: result[k] for k in ("work_id", "proposal_id", "revision", "control", "sequence", "end")}
 
     def command(self, context, group, action, payload, key, *, nonce=None, refresh=None):
         if group == "support":
@@ -226,7 +422,9 @@ class StoreServices:
             recheck_session = partial(require_store_session, command.conn, context, self.repository,
                                       self.environment, manager=True)
             recheck_session()
-            request = {"session_id": context.view_session, "payload": payload}
+            # 營運收據仍依原登入和完整內容查回，切店不另建一筆業務操作。
+            session_ref = context.session_id if group == "metrics" else context.view_session
+            request = {"session_id": session_ref, "payload": payload}
             if group == "rules":
                 request["nonce"] = nonce
             binding, digest, prior = _request(command.conn, command.tenant, command.actor, f"store.{group}.{action}",
@@ -250,14 +448,32 @@ class StoreServices:
                         _save(command.conn, binding, digest, {"rule": result["rule"], "version": result["version"]})
                     return result
                 return prior if prior is not None else _save(command.conn, binding, digest, result)
-            if prior is not None:
+            if group == "metrics" and action == "observe":
+                result = self._observe(command, context, payload, prior)
+                if prior is not None:
+                    return result
+            elif group == "metrics" and action == "plan":
+                if not self.threads:
+                    raise PermissionError
+                if prior is not None:
+                    # 收據保留交辦時的授權模式與決策，重播只查同一提案的原工作。
+                    _, status = self._improvement_scope(command, context, prior["work_id"], prior["proposal_id"])
+                    return dict(prior, status=status, replayed=True)
+                result = delegate(command, self.reporting.get(command.tenant), self.environment, payload,
+                                  recheck_session=recheck_session,
+                                  store_revision=context.view_session if context.store_revision is not None else None)
+                if not self._can_trace(command, context, result["work_id"]):
+                    raise PermissionError
+            elif prior is not None:
                 return prior
-            if group == "settings":
+            elif group == "settings":
                 result = member_command(command, context, self.member_login, action, payload)
             elif group == "connection":
                 result = connection_command(command, context, self, action, payload)
             else:
                 raise InvalidApplicationRequest("不支援此據點命令")
+            if group == "metrics":
+                recheck_session()
             return _save(command.conn, binding, digest, result)
 
     def onboard(self, context, payload):

@@ -349,3 +349,397 @@ def test_publication_read_uses_the_durable_action_and_original_account(stores, a
         assert tx.execute("""SELECT t.business_key,a.attempt_kind FROM execution_task t JOIN execution_attempt a
             ON (a.tenant_id,a.task_id)=(t.tenant_id,t.id) WHERE t.tenant_id=%s AND t.id=%s ORDER BY a.attempt_no""",
             (tenant, tid)).fetchall() == [(key, "DISPATCH"), (key, "RECONCILE")]
+
+
+# ---------------------------------------------------------------------------
+# FV1-UI-OPERATIONS-DEV-9: 受管報表、改善方案交辦、商業決定與觀察期控制
+# ---------------------------------------------------------------------------
+
+
+def _improvement_app(stores, url, *, report=None, connector=None, observe_work=None,
+                     onboarding=None, operation_policies=None, support_ops=False):
+    manager, north, south, _ = stores
+    actor = manager.actor
+    sessions = StaticSessionResolver({
+        label: AuthenticatedContext(store["store"], dict(actor_kind="EMPLOYEE", actor_id=actor),
+            "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}), session_id=str(uuid4()))
+        for label, store in (("north", north), ("south", south))
+    })
+
+    def connect():
+        return db.connect(url)
+
+    def authorize(conn, context, work_id, action):
+        permitted = action in {"work.trace", "publication.tick"} or (
+            action == "metrics.observe" and work_id == observe_work
+        ) or (support_ops and action in {"publication.update", "publication.read"})
+        return (permitted and bool(conn.execute(
+            "SELECT 1 FROM work WHERE tenant_id=%s AND id=%s AND case_id=%s",
+            (context.tenant_id, work_id, north["case"])).fetchone()))
+
+    return create_application(
+        environment="MOCK", sessions=sessions, connector=connector or OtaDelayedPublicationMock(),
+        threads=ThreadRuntime(connect, authorize, "MOCK"),
+        repository=PostgresWorkbenchRepository(connect, actor_id=actor),
+        organization_id=manager.org, onboarding=onboarding or Onboarding(connectors={}),
+        operation_policies=operation_policies,
+        reporting={north["store"]: report} if report else None)
+
+
+def test_store_report_uses_real_payment_currency_and_missing_costs(stores, app_database_url):
+    from services.application.store import ReportingScope
+    from services.insights import FxRate
+    from tests.db.full_v1_improvement.test_improvement_end_to_end import _create_order_chain
+
+    manager, north, south, _ = stores
+    now = datetime.now(timezone.utc)
+    for store, unit, amount in ((north, "USD", 5), (north, "TWD", 10), (south, "USD", 600)):
+        with manager.command(manager.switch(store["store"])) as ctx:
+            _create_order_chain(ctx.conn, tenant_id=ctx.tenant, case_id=store["case"], currency=unit,
+                                scale=unit + "-1", captured=amount, refunded=0, created_at=now.isoformat())
+    fx = FxRate("USD", "USD-1", "TWD", "TWD-1", "30", "synthetic:bank", now.isoformat(),
+                (now + timedelta(hours=1)).isoformat())
+    report = ReportingScope(north["case"], "Asia/Taipei", "TWD", "TWD-1", (fx,))
+    app = _improvement_app(stores, app_database_url, report=report)
+    assert _call(app, "/v1/metrics", "south")[0] == 422
+    status, data = _call(app, "/v1/metrics", "north")
+    assert status == 200 and data["axes"]["Profit"]["state"] == "PARTIAL"
+    buckets = data["currency_comparison"]["buckets"]
+    revenue, = [row for row in buckets if row["metric_key"] == "refund_adjusted_revenue"]
+    assert revenue["converted_total"]["value"] == 160
+    assert {item["currency"] for item in revenue["native_groups"]} == {"USD", "TWD"}
+    assert south["store"] not in str(data)
+
+
+def _prepare_plans(manager, north, now):
+    from services.authorization.canonical_json import payload_hash
+    from services.authorization.repository import ref
+    from tests.db.full_v1_execution._helpers import record_publication_capability
+    from tests.db.full_v1_improvement.test_cost_evidence_work import _grant_standing_policy
+    from tests.db.test_insight_workflow import _approval
+    from tests.full_v1.application.test_improvement_operations import plans_for
+
+    version, service = str(uuid4()), str(uuid4())
+    plans = plans_for(now, version, north["account"])
+    scope = manager.switch(north["store"])
+    access = dict(tenant_id=north["store"], channel="OTA", connector_account_id=north["account"],
+                  environment="MOCK")
+    with manager.command(scope) as ctx:
+        content = {"description": "原集合處"}
+        approval, stamp = _approval(ctx.conn, ctx.tenant, north["work"], service, 1,
+                                    content, [("OTA", north["account"])])
+        publication_repository.create_service_version(
+            ctx.conn, tenant_id=ctx.tenant, version_id=version, service_id=service,
+            version=1, base_version=None, content=content, change_diff={}, content_hash=payload_hash(content),
+            approval_id=approval, approved_at=stamp)
+        publication_repository.set_channel_access(ctx.conn, **access, publication_enabled=True, reason=None)
+        gate = publication_repository.get_channel_access(ctx.conn, **access)
+        assert gate is not None and gate["revision"] == 1
+        item_id = f"publish:{version}:OTA:{north['account']}:{gate['revision']}"
+        for operation in ("publication.update", "publication.read"):
+            record_publication_capability(ctx.conn, tenant_id=ctx.tenant, account_id=north["account"],
+                                          checked_at=now.isoformat(), operation=operation)
+        grant, _ = _grant_standing_policy(
+            ctx.conn, tenant_id=ctx.tenant, employee=dict(actor_kind="EMPLOYEE", actor_id=ctx.actor),
+            policy_work_id=north["work"], target=ref(ctx.tenant, service), account=north["account"],
+            policy_version=plans[0].policy_version, expiry=plans[0].expires_at, now_iso=now.isoformat())
+    return plans, service, item_id, access, grant
+
+
+@pytest.mark.parametrize("reappointed", [False, True])
+def test_plan_checks_the_original_policy_manager_under_rls(stores, app_database_url, reappointed):
+    from services.application.store import ReportingScope
+    from services.authorization.repository import ref
+    from services.organization.context import StoreSession, change_member
+
+    manager, north, _, login = stores
+    peer = StoreSession(manager.conn, organization_id=manager.org, actor_id=uuid4())
+    with manager.command(manager.switch(north["store"])) as ctx:
+        change_member(ctx, peer.actor, role="MANAGER", login=login)
+    issuer = manager if reappointed else peer
+    now = datetime.now(timezone.utc)
+    plans, _, _, _, grant = _prepare_plans(issuer, north, now)
+    if reappointed:
+        with peer.command(peer.switch(north["store"])) as ctx:
+            change_member(ctx, manager.actor)
+            change_member(ctx, manager.actor, role="MANAGER", login=login)
+
+    report = ReportingScope(north["case"], "Asia/Taipei", plans=plans)
+    app = _improvement_app(stores, app_database_url, report=report)
+    status, data = _call(app, "/v1/metrics", "north")
+    assert status == 200 and data["can_plan"]
+    option = data["plans"]["options"][0]
+    body = dict(option_id=option["option_id"], option_version=option["option_version"], objective="說明集合處")
+    status, receipt = _call(app, "/v1/metrics/plan", "north", method="POST", body=body,
+                            headers={"HTTP_IDEMPOTENCY_KEY": "manager-policy"})
+    assert status == 200
+    with manager.command(manager.switch(north["store"])) as ctx:
+        assert ctx.conn.execute("SELECT actor_id::text FROM store_membership").fetchall() == [(manager.actor,)]
+        assert ctx.conn.execute("SELECT approval_manager_retained(%s)", (grant["id"],)).fetchone() == (not reappointed,)
+        refs = ctx.conn.execute("SELECT grant_refs FROM execution_authorization WHERE tenant_id=%s AND work_id=%s",
+                                (ctx.tenant, receipt["work_id"])).fetchall()
+        if reappointed:
+            assert receipt["mode"] == "REQUIRES_DECISION" and receipt["status"] == "WAITING_DECISION"
+            assert not refs and receipt["decision_reason"] == "OUTSIDE_STANDING_POLICY"
+            assert not ctx.conn.execute("SELECT 1 FROM execution_task WHERE tenant_id=%s AND work_id=%s",
+                                        (ctx.tenant, receipt["work_id"])).fetchone()
+        else:
+            assert receipt["mode"] == "POLICY_AUTHORIZED" and receipt["status"] == "RUNNING"
+            assert refs == [([ref(ctx.tenant, grant["id"])],)]
+
+
+@pytest.mark.parametrize("action", ["approve", "defer", "revoke", "renew"])
+def test_plan_policy_then_commercial_decision_and_same_work_observation(stores, app_database_url, action):
+    from services.application.store import ReportingScope
+    from services.authorization.canonical_json import payload_hash
+    from services.authorization.repository import ref
+    from services.workbench.errors import WorkPhaseMismatchError
+
+    manager, north, _, _ = stores
+    now = datetime.now(timezone.utc)
+    plans, service, item_id, access, _ = _prepare_plans(manager, north, now)
+    scope = manager.switch(north["store"])
+    connector = make_mock_connector(north["store"], north["account"], now.isoformat())
+    writes, submit = [], connector.submit_publication
+
+    def submit_once(tenant, key, channel, *args, **kwargs):
+        writes.append((tenant, key, channel))
+        return submit(tenant, key, channel, *args, **kwargs)
+
+    connector.submit_publication = submit_once
+    connector.reconcile = Mock(wraps=connector.reconcile)
+    report = ReportingScope(north["case"], "Asia/Taipei", plans=plans, minimum_sample=8)
+    app = _improvement_app(stores, app_database_url, connector=connector, report=report)
+    status, data = _call(app, "/v1/metrics", "north")
+    assert status == 200 and data["can_plan"]
+    routine, commercial = data["plans"]["options"]
+
+    def accept(option, key):
+        body = dict(option_id=option["option_id"], option_version=option["option_version"], objective=option["title"])
+        args = dict(method="POST", body=body, headers=dict(HTTP_IDEMPOTENCY_KEY=key))
+        assert _call(app, "/v1/metrics/plan", "south", **args)[0] == 422
+        status, receipt = _call(app, "/v1/metrics/plan", "north", **args)
+        assert status == 200 and "nonce" not in str(receipt)
+        return receipt
+
+    def tick(receipt):
+        return app.run_worker("Bearer north", "publication", work_id=receipt["work_id"])
+
+    def affected():
+        status, connections = _call(app, "/v1/connection", "north")
+        assert status == 200
+        account, = [a for a in connections["accounts"] if a["account_id"] == north["account"]]
+        return [row for row in account["affected_works"] if row["task_id"] == original["id"]]
+
+    first = accept(routine, "routine")
+    assert first["mode"] == "POLICY_AUTHORIZED" and first["status"] == "RUNNING"
+    assert accept(routine, "new-key") == dict(first, replayed=True)
+    second = accept(commercial, "commercial")
+    assert second["status"] == "WAITING_DECISION" and second["mode"] == "REQUIRES_DECISION"
+    assert first["work_id"] != second["work_id"]
+    for receipt in (first, second):
+        path = f"/v1/journeys/{receipt['work_id']}/trace"
+        assert _call(app, path, "south")[0] == 403
+        status, trace = _call(app, path, "north")
+        assert status == 200
+        proposal, = trace["improvements"]
+        assert proposal["id"] == receipt["proposal_id"] and proposal["cost_impact"] == plans[0].cost_impact
+        effect = proposal["effect"]
+        assert effect["execution"]["work_id"] == receipt["work_id"]
+        assert effect["observation"]["state"] == "SCHEDULED" and effect["causality"] == "not_established"
+        assert effect["observation"]["plan"]["minimum_sample"] == 8
+        if receipt is first:
+            assert len(trace["tasks"]) == 2 and all(t["operation"] == "publication.update" for t in trace["tasks"])
+            original, = [t for t in trace["tasks"] if t["channel"] == "OTA"]
+            original_key = original["business_key"]
+            assert original_key == f"improvement:{routine['option_version']}:{item_id}"
+        else:
+            assert trace["tasks"] == []
+    assert not writes
+    with pytest.raises(PermissionError):
+        app.run_worker("Bearer south", "publication", work_id=first["work_id"])
+    with pytest.raises(WorkPhaseMismatchError):
+        tick(second)
+    after = tick(first)
+    assert after["status"] == "WAITING_EXTERNAL"
+    assert after["waiting_external"]["waiting_reason"] == "KNOWN_PENDING" and not after.get("completion_record")
+    pending, = affected()
+    assert pending["work_id"] == first["work_id"]
+    assert pending["operation"] == "publication.update" and pending["task_status"] == "WAITING"
+    # 同一登入、同一請求鍵仍須看見原工作已進入外部審核，且不再派送。
+    assert accept(routine, "routine") == dict(first, status=after["status"], replayed=True)
+    assert writes == [(north["store"], original_key, "OTA")]
+    connector.reconcile.assert_not_called()
+
+    # 重建應用與 repository，使用資料庫裡的原工作和渠道端已受理的同一筆提交。
+    app = _improvement_app(stores, app_database_url, connector=connector, report=report)
+    connector.advance_review(north["store"], original_key, "LIVE_VERIFIED")
+    completed = tick(first)
+    connector.reconcile.assert_called_once()
+    assert connector.reconcile.call_args.args[:2] == (north["store"], original_key)
+    assert completed["status"] == "COMPLETED" and completed["id"] == first["work_id"]
+    assert not affected()
+    assert accept(routine, "restart") == dict(first, status="COMPLETED", replayed=True)
+    condition, = completed["completion_conditions"]
+    evidence, = completed["completion_evidence"]
+    assert condition["condition_id"] == f"item:{item_id}" and condition["satisfied"] is True
+    assert condition["evidence_ref"] == evidence["id"] and evidence["task_id"]["id"] == original["id"]
+    status, trace = _call(app, f"/v1/journeys/{first['work_id']}/trace", "north")
+    assert status == 200 and trace["work_status"] == "COMPLETED"
+    checked, = [t for t in trace["tasks"] if t["channel"] == "OTA"]
+    assert (checked["id"], checked["business_key"], checked["status"]) == (original["id"], original_key, "DONE")
+    proposal, = trace["improvements"]
+    effect = proposal["effect"]
+    assert proposal["id"] == first["proposal_id"] and effect["execution"]["work_id"] == first["work_id"]
+    assert [e["id"] for e in effect["execution"]["evidence_refs"]] == [evidence["id"]]
+    assert effect["summary_state"] == "UPDATED_AWAITING_OBSERVATION" and effect["causality"] == "not_established"
+    # 合成渠道只回傳版號和狀態。另查交辦步驟、實際批准的內容與原工作執行快照。
+    with manager.command(scope) as ctx:
+        steps, diff, payload, digest = ctx.conn.execute("""
+            SELECT wp.steps, p.content_diff, t.request_snapshot, t.request_hash
+              FROM work_plan wp JOIN change_proposal p USING (tenant_id,work_id)
+              JOIN execution_task t USING (tenant_id,work_id)
+             WHERE wp.tenant_id=%s AND wp.work_id=%s AND wp.plan_revision=1
+               AND p.id=%s AND p.case_id=%s AND t.kind='GROUP' AND t.business_key=%s""",
+            (ctx.tenant, first["work_id"], first["proposal_id"], north["case"],
+             "improvement:" + routine["option_version"])).fetchone()
+        assert [step["description"] for step in steps] == routine["steps"]
+        assert payload_hash(payload) == digest
+        assert payload["work_id"] == ref(ctx.tenant, first["work_id"])
+        assert payload["content_diff"] == diff == routine["content_diff"]
+        assert payload["cost_impact"] == routine["cost_impact"]
+        assert payload["shared_resource_impact"] == routine["shared_resource_impact"]
+
+    work = f"/v1/workbench/works/{second['work_id']}"
+    status, detail_view = _call(app, work + "/status", "north")
+    assert status == 200 and detail_view["can_review_improvement"]
+    card = detail_view["decision_card"]
+    assert card["display_payload"]["content_diff"] == commercial["content_diff"] != routine["content_diff"]
+    assert card["display_payload"]["work_revision"] == detail_view["revision"] + 1
+    item, = card["display_payload"]["manifest_items"]
+    assert item["item_id"] == item_id and item["resource_ref"] == ref(north["store"], service)
+    assert (item["account"], item["channel"], item["resource_revision"]) == (north["account"], "OTA", 1)
+    assert detail_view["waiting_decision"]["decision_ref"] == dict(tenant_id=north["store"], id=card["decision_id"])
+    match = dict(if_match_revision=card["revision"], if_match_payload_hash=card["payload_hash"])
+    status, confirm = _call(app, work + "/request-decision", "north", method="POST",
+                            body=dict(match, expires_at=card["expires_at"], decision_id=card["decision_id"]))
+    assert status == 200 and confirm["work"]["id"] == second["work_id"]
+    if action in {"revoke", "renew"}:
+        with manager.command(scope) as ctx:
+            publication_repository.set_channel_access(ctx.conn, **access, publication_enabled=False,
+                                                      reason="MERCHANT_PAUSED")
+            if action == "renew":
+                # 同帳號及服務版本重新啟用，舊授權版本仍不能沿用。
+                publication_repository.set_channel_access(ctx.conn, **access, publication_enabled=True, reason=None)
+                resumed = publication_repository.get_channel_access(ctx.conn, **access)
+                assert resumed is not None and resumed["publication_enabled"] and resumed["revision"] == 3
+    selected = "defer" if action == "defer" else "approve"
+    args = dict(method="POST", body=dict(match, selected_option_id=selected), headers={
+        "HTTP_X_APPROVAL_NONCE": confirm["approval_nonce_id"], "HTTP_IDEMPOTENCY_KEY": "improvement-confirm"})
+    status, result = _call(app, f"/v1/workbench/decisions/{card['decision_id']}/submit", "north", **args)
+    if action in {"revoke", "renew"}:
+        assert status == 409 and result["code"] == "AUTHORIZATION_STALE"
+    else:
+        assert status == 200 and result["status"] == ("RUNNING" if action == "approve" else "CANCELLED")
+    if action != "approve":
+        with pytest.raises(WorkPhaseMismatchError):
+            tick(second)
+    with manager.command(scope) as ctx:
+        action_tasks = ctx.conn.execute("""SELECT id,business_key FROM execution_task
+            WHERE tenant_id=%s AND work_id=%s AND kind='ACTION'""", (ctx.tenant, second["work_id"])).fetchall()
+        assert len(action_tasks) == (1 if action == "approve" else 0)
+        assert not ctx.conn.execute("""SELECT FROM execution_attempt a JOIN execution_task t
+            ON (t.tenant_id,t.id)=(a.tenant_id,a.task_id) WHERE a.tenant_id=%s AND t.work_id=%s""",
+            (ctx.tenant, second["work_id"])).fetchall()
+    assert writes == [(north["store"], original_key, "OTA")]
+    if action == "approve":
+        approved_key = action_tasks[0][1]
+        assert approved_key == f"improvement:{commercial['option_version']}:{item_id}"
+        assert approved_key != original_key
+        assert tick(second)["status"] == "WAITING_EXTERNAL"
+        assert writes == [(north["store"], original_key, "OTA"), (north["store"], approved_key, "OTA")]
+        _check_observation(stores, app_database_url, app, report, first, second, effect)
+        assert writes == [(north["store"], original_key, "OTA"), (north["store"], approved_key, "OTA")]
+
+
+def _check_observation(stores, url, read_only, report, first, second, effect):
+    work_id = first["work_id"]
+    target = _improvement_app(stores, url, report=report, observe_work=work_id)
+    original = effect["observation"]["plan"]
+    path = f"/v1/workbench/works/{work_id}/status"
+    assert not _call(read_only, path, "north")[1]["can_track"]
+    assert _call(target, path, "north")[1]["can_track"]
+    identity = dict(work_id=work_id, proposal_id=first["proposal_id"], expected_revision=original["revision"])
+    end = (report.plans[0].observe_end + timedelta(days=2)).isoformat()
+    extend = dict(identity, sequence=0, control="EXTEND", end=end)
+
+    def submit(key, body, *, app=target, store="north"):
+        return _call(app, "/v1/metrics/observe", store, method="POST", body=body,
+                     headers={"HTTP_IDEMPOTENCY_KEY": key})
+
+    assert submit("readonly", extend, app=read_only)[0] == 403
+    assert submit("other", extend, store="south")[0] == 403
+    assert submit("other-plan", dict(extend, proposal_id=second["proposal_id"]))[0] == 403
+    assert submit("stale", dict(extend, expected_revision=original["revision"] + 1))[0] == 409
+    status, change = submit("extend", extend)
+    assert status == 200 and change["sequence"] == 1 and change["end"] == end
+    assert submit("extend", extend) == (200, dict(change, replayed=True))
+    assert submit("concurrent", extend)[0] == 409
+    stop = dict(identity, sequence=1, control="STOP")
+    status, stopped = submit("stop", stop)
+    assert status == 200 and stopped["sequence"] == 2
+    assert submit("stop", stop) == (200, dict(stopped, replayed=True))
+    assert submit("closed", dict(stop, sequence=2))[0] == 409
+    status, view = _call(read_only, path, "north")
+    assert status == 200 and view["status"] == "COMPLETED"
+    row, = view["improvements"]
+    current = row["effect"]
+    assert current["summary_state"] == "OBSERVATION_STOPPED" and current["execution"] == effect["execution"]
+    assert current["observation"]["plan"] == dict(original, end=end, original_end=original["end"],
+                                                  sequence=2, control="STOP")
+    assert current["observation"]["comparisons"] == [] and current["causality"] == "not_established"
+
+
+def test_improvement_unknown_publication_reconciles_via_support_without_resending(stores, app_database_url):
+    from services.application.store import ReportingScope
+    from tests.full_v1.application.test_merchant_connection import policies
+
+    manager, north, _, _ = stores
+    now = datetime.now(timezone.utc)
+    plans, _, item_id, _, _ = _prepare_plans(manager, north, now)
+    connector = make_mock_connector(north["store"], north["account"], now.isoformat())
+    submit = connector.submit_publication
+    connector.submit_publication = Mock(side_effect=lambda *args, **kw: submit(*args, simulate_response_lost=True))
+    connector.reconcile = Mock(wraps=connector.reconcile)
+    report = ReportingScope(north["case"], "Asia/Taipei", plans=plans, minimum_sample=8)
+    app = _improvement_app(
+        stores, app_database_url, connector=connector, report=report,
+        onboarding=Onboarding(connectors={north["account"]: connector}),
+        operation_policies=policies(north["store"], north["account"], "TEST"),
+        support_ops=True,
+    )
+    status, metrics = _call(app, "/v1/metrics", "north")
+    assert status == 200 and metrics["can_plan"]
+    routine = metrics["plans"]["options"][0]
+    status, first = _call(
+        app, "/v1/metrics/plan", "north", method="POST",
+        body=dict(option_id=routine["option_id"], option_version=routine["option_version"], objective=routine["title"]),
+        headers={"HTTP_IDEMPOTENCY_KEY": "routine-lost"},
+    )
+    assert status == 200 and first["mode"] == "POLICY_AUTHORIZED"
+    app.run_worker("Bearer north", "publication", work_id=first["work_id"])
+    connector.submit_publication.assert_called_once()
+    repo = app._workbench._repo
+    action = due(repo, north["store"], first["work_id"], "publication.update")
+    assert action["status"] == "UNKNOWN"
+    assert action["business_key"] == f"improvement:{routine['option_version']}:{item_id}"
+    status, viewed = detail(app, action["id"])
+    assert status == 200 and viewed["source"]["account_id"] == north["account"]
+    assert viewed["available_actions"] == ["reconcile"]
+    status, reconciled = post(app, action, key="reconcile-improvement")
+    assert status == 200 and reconciled["status"] == "WAITING"
+    assert [row["attempt_kind"] for row in reconciled["attempts"]] == ["DISPATCH", "RECONCILE"]
+    assert post(app, action, key="reconcile-improvement") == (200, reconciled)
+    connector.submit_publication.assert_called_once()
+    connector.reconcile.assert_called_once()
+    assert connector.reconcile.call_args.args[:2] == (north["store"], action["business_key"])

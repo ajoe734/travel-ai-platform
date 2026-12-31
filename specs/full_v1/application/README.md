@@ -541,3 +541,47 @@ python3 -m pytest -q --disable-warnings --tb=short tests/full_v1/application/tes
 兩組均退出 0。本機未配置隔離庫。交審版本的兩組回歸、快速檢查及實際檢出版本見
 [PR #642](https://github.com/ajoe734/travel-ai-platform/pull/642) 與交審紀錄。
 原驗收 3、5 仍須經新候選獨審與同版完整檢查，母卡接回位置及外部驗收分工不變。
+
+## FV1-UI-OPERATIONS-DEV-9 受管營運報表、改善方案交辦與原工作觀察期控制（基線 18e75cd8，驗收 1、2、3、5）
+
+母卡 `FV1-UI-OPERATIONS` 合併後沿現有 `clients/full_v1/application.mjs` 與 `Interaction`
+接回營運報表、方案交辦與觀察期 UI 及瀏覽器驗收，保留 `FV1-UI-MERCHANT` 前置。
+本卡保留 #642 的 `Recovery`、`ManagedWorkbench`、`threads.create_application` 與 `Application.run_worker`，
+僅逐檔取用草稿 `be109db4` 的報表期間／分項、改善選項交辦與原工作觀察控制，不引入舊組裝、
+舊支援分支、題庫或商家 DEV-7 寫入檔。
+
+### 端點與授權
+
+| 入口 | 授權與輸入 | 受管行為 |
+| --- | --- | --- |
+| `GET /v1/metrics`（選填 `start`、`end`） | 商家 `workbench:read`（主管或操作員）；只接受據點當地 ISO 起日與不包含的迄日（`start < end <= tomorrow`），預設近 30 日。 | 由 `_read_source` 從同一批來源查詢建立四面向 `Source` 快照與 `breakdown`（成本／結算、工時／人工補救、客訴／已知解決分母），保留缺成本、無資料與 `SOURCE_FAILED`；啟用 `plans` 時回傳 `plans`、`can_plan` 與可追蹤的 `improvements`。啟用 `StoreSelection` 時綁定 `store_revision` 於 `option_version`，重選原店須重比新版本但沿用原業務鍵。 |
+| `POST /v1/metrics/plan` | 商家 `workbench:read` + `workbench:write`、交易內主管、`Idempotency-Key`、`{"option_id","option_version","objective"}`。 | 依 `proposal_fence` 與 `current_publication_target(..., lock_rows=True)` 取鎖後重驗登入、政策、渠道、版本與期限；`deepcopy` 鎖定方案內容。既有政策由 `approval_manager_retained(a.id)` 驗證原批准主管資格，涵蓋者走 `POLICY_AUTHORIZED`；未涵蓋或涉及商業承諾變更者走 `REQUIRES_DECISION` 並建立既有 `DecisionRequest`，不回傳 nonce。同鍵重播重驗原工作／提案／追蹤授權並回傳最新狀態，換請求鍵仍綁定原業務鍵 `improvement:<version>`。 |
+| `POST /v1/metrics/observe` | 商家 `workbench:read` + `workbench:write`、交易內主管、`work.trace` + `metrics.observe`、`Idempotency-Key`、`{"work_id","proposal_id","expected_revision","sequence","control"[,"end"]}`。 | 取得提案列鎖 `FOR UPDATE OF p` 後重驗登入、成員角色、原工作類型 `IMPROVEMENT`、原提案歸屬與追蹤授權，再委派 `InsightService.control_observation` 延長（`EXTEND`）或停止（`STOP`）觀察期。過期、撤權、跨店、舊版、非改善工作或順序不符均拒絕且不寫入。 |
+| `GET /v1/workbench/works/{id}/status` | 既有工作詳情讀取授權。 | 改善工作具備 `improvements` 時額外回傳 `can_track`（由 `StoreServices.can_track` 交易內判定）。 |
+| `POST /v1/workbench/works/{id}/request-decision`、`POST /v1/workbench/decisions/{id}/submit` | 既有決策核發與送出授權。 | 轉傳已驗證 `context=context` 供改善商業決定核對當前登入、選店版本與主管權限。 |
+
+- `services/application/journey.py::trace` 僅列出該工作所屬的 `change_proposal`（含 `cost_impact`、`shared_resource_impact`），`fees` 保留 `currency_scale_ref` 並以十進位字串輸出 `amount_minor_units`，且在 `assemble_trace` 回傳 `None` 時拋出 `WorkNotFoundError`。
+- `services/application/recovery.py::ManagedWorkbench.run_worker_tick` 在無 `ACTION` 分項且工作處於非執行階段（如 `WAITING_DECISION`、`CANCELLED`）時拋出 `WorkPhaseMismatchError`；其餘無分項情境維持 `VersionConflictError`。
+- `services/application/store.py` 沿用既有 `ReportingScope` 並擴充選填 `target_currency`、`target_scale_ref`、`fx_rates`、`minimum_sample`、`plans`；`services/application/improvement.py` 獨立定義與 `services.insights.sources` 對齊的 `STORE_REFS`，不改動 `services/insights/*` 或 `services/workbench/*`。
+
+### 修復與驗證紀錄
+
+| 驗收與觸發情境 | 原始碼依據與修改位置 | 舊版 `18e75cd8` 重現 → 修正版結果 | 命令、退出碼與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1 受管報表期間、匯率、缺成本、來源失敗與方案比較 | `services/application/store.py`（`ReportingScope`、`_window`、`_breakdown`、`_read_source`、`_report`、`StoreServices.view`）、`services/application/http.py` | 舊版 `GET /v1/metrics` 僅回固定 30 日且缺 `plans`／`can_plan`／`improvements`／`breakdown`；帶 `start`/`end` 回 `400`。修後回傳完整欄位，帶期間回 `200`（`2026-12-30`～`2027-01-01`），單批讀取並保留缺成本、`SOURCE_FAILED` 與過期匯率分幣呈現。 | `test_improvement_operations.py`（41 通過，退出 0）；正式工廠 probe 退出 0。 | 隔離 PG `test_store_report_uses_real_payment_currency_and_missing_costs` 本機略過，待 hosted `db-repository-tests`。 |
+| 2 改善方案交辦、原主管政策與商業決定 | `services/application/improvement.py`（`ImprovementPlan`、`planning`、`delegate`）、`services/application/store.py`、`services/application/http.py`、`services/application/journey.py` | 舊版 `POST /v1/metrics/plan` 回 `404`。修後無方案回 `422 CAPABILITY_UNAVAILABLE`，有方案依鎖後狀態走 `POLICY_AUTHORIZED`（查核 `approval_manager_retained`）或 `REQUIRES_DECISION`（建立既有 `DecisionRequest`，不吐 nonce），決策端點轉傳 `context`。 | `test_improvement_operations.py` 涵蓋 `test_plan_replay_reads_only_the_original_authorized_work`、換鍵綁定、鎖後到期與重選店；正式工廠 probe 退出 0。 | 隔離 PG `test_plan_checks_the_original_policy_manager_under_rls` 與 `test_plan_policy_then_commercial_decision_and_same_work_observation` 本機略過，待 hosted CI。 |
+| 2、3 原工作觀察期延長／停止與撤權／過期拒絕 | `services/application/store.py`（`_improvement_scope`、`can_track`、`_observe`）、`services/application/http.py`、`services/application/recovery.py` | 舊版 `POST /v1/metrics/observe` 回 `404`。修後缺欄回 `400`，合法延長／停止走 `InsightService.control_observation` 並重驗鎖後權限、成員、原工作與時限；`status` 附加 `can_track`。 | `test_observation_changes_recheck_work_member_and_original_scope`、`test_waiting_for_proposal_lock_cannot_extend_after_deadline_or_revocation` 均通過（退出 0）。 | 實庫並行提案列鎖與原工作狀態重讀待 hosted `db-repository-tests`。 |
+| 3 同鍵重播、回應遺失與支援復原相容 | `services/application/store.py`、`services/application/improvement.py`、`services/application/recovery.py` | 保留 #642 `Recovery` 與 `Application.run_worker`；重播僅查原工作不重派，未知結果經 `/v1/support/reconcile` 沿原鍵查核。 | `tests/full_v1/{application,ops,publication,delivery,booking,aftercare,execution,organization,workbench,improvement}` 2,557 通過、0 失敗、0 略過（退出 0）。 | 隔離 PG `test_improvement_unknown_publication_reconciles_via_support_without_resending` 與既有 11 項 #642 測試（共 19 項收集）待 hosted CI。 |
+| 5 刪改核對、範圍與完整檢查 | `services/application/{improvement,store,http,journey,recovery}.py`、`specs/full_v1/application/README.md`、`tests/...` | 未修改 `threads.py`、`clients/*`、`prototypes/*`、`services/insights/*`、`services/workbench/*`；已移除舊固定 30 日內聯報表查詢。 | `python3 scripts/validate_repository.py` 通過（退出 0）。本機無 PostgreSQL，未啟動產品伺服器、瀏覽器或 Docker Compose。 | 完整 CI（含 `db-repository-tests`）與異家獨審待 PR 核准流程收證。 |
+
+本機使用 `/tmp/fv1-ui-operations-venv/bin/python` 執行 pytest（系統 `python3` 缺 `psycopg`），
+並以系統 `python3` 執行 `scripts/validate_repository.py`。所有非 DB 測試以合成登入、記憶體連線與供應商替身驗證，
+未操作真實供應商、部署或外部交易。
+
+```bash
+/tmp/fv1-ui-operations-venv/bin/python -m pytest -q --disable-warnings --tb=short tests/full_v1/application/test_improvement_operations.py
+/tmp/fv1-ui-operations-venv/bin/python -m pytest -q --disable-warnings --tb=short tests/full_v1/{application,ops,publication,delivery,booking,aftercare,execution,organization,workbench,improvement}
+/tmp/fv1-ui-operations-venv/bin/python -m pytest --collect-only -q tests/db/full_v1_application/test_managed_operations.py
+/tmp/fv1-ui-operations-venv/bin/python -m pytest -q --disable-warnings --tb=short tests/db/full_v1_application/test_managed_operations.py
+python3 scripts/validate_repository.py
+```
