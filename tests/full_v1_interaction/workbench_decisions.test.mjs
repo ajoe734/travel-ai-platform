@@ -4404,3 +4404,49 @@ test('導入命令 422 CAPABILITY_UNAVAILABLE 顯示經跳脫的限制原因', a
   assert.ok(d2.html().includes('&lt;script&gt;x&lt;/script&gt;限制說明'));
   assert.ok(!d2.html().includes('<script>x</script>'));
 });
+
+test('導入補問列顯示服務名稱與項目以區分同名缺漏與衝突', async () => {
+  const d = await openOnboarding({
+    ...onboardingFixture(),
+    questions_to_ask: [
+      { field: 'faq', service: '外海潛水', predicate: 'issuer', reason: 'MISSING', detail: '尚無有效來源回答', evidence_refs: [] },
+      { field: 'faq', service: '機場接送', predicate: 'collector', reason: 'MISSING', detail: '尚無有效來源回答', evidence_refs: [] },
+      { field: 'faq', service: '<img src=x>', predicate: 'transfer', reason: 'CONFLICT', detail: '來源內容互相衝突，請確認', evidence_refs: ['doc-a', 'doc-b'] },
+      { field: 'equipment', reason: 'MISSING', detail: '尚未從已登記來源或商家說明取得此項目', evidence_refs: [] },
+    ],
+  });
+  const html = d.html();
+  assert.ok(html.includes('一般詢問 · 外海潛水 · 出票 · 缺漏'));
+  assert.ok(html.includes('一般詢問 · 機場接送 · 收款 · 缺漏'));
+  assert.ok(html.includes('一般詢問 · &lt;img src=x&gt; · 接駁 · 衝突'));
+  assert.ok(!html.includes('<img src=x>'));
+  assert.ok(html.includes('裝備 · 缺漏'));
+  assert.ok(!html.includes('裝備 ·  ·'));
+});
+
+test('導入理解清單依服務與項目去重，faq 與 transfer／meeting 併選不重複列印答案與依據', async () => {
+  const source = (ref, version) => ({ ref, version, observed_at: '2026-12-30T00:00:00Z', purpose: 'guest_terms' });
+  const d = await openOnboarding({
+    ...onboardingFixture(),
+    work: ['faq', 'transfer', 'meeting'],
+    answers: [
+      { field: 'faq', service: '外海潛水', predicate: 'transfer', state: 'CONFIRMED', value: '港口接駁', sources: [source('doc-t', 1)] },
+      { field: 'transfer', service: '外海潛水', predicate: 'transfer', state: 'CONFIRMED', value: '港口接駁', sources: [source('doc-t', 1)] },
+      { field: 'faq', service: '外海潛水', predicate: 'meeting', state: 'CONFIRMED', value: '碼頭集合', sources: [source('doc-m', 1)] },
+      { field: 'meeting', service: '外海潛水', predicate: 'meeting', state: 'CONFIRMED', value: '碼頭集合', sources: [source('doc-m', 1)] },
+      { field: 'faq', service: '機場接送', predicate: 'transfer', state: 'CONFIRMED', value: '機場大廳', sources: [source('doc-a', 2)] },
+      { field: 'transfer', service: '機場接送', predicate: 'transfer', state: 'CONFIRMED', value: '機場大廳', sources: [source('doc-a', 2)] },
+    ],
+  });
+  const html = d.html();
+  for (const pattern of [
+    /接駁　港口接駁/g,
+    /依據 doc-t/g,
+    /集合　碼頭集合/g,
+    /依據 doc-m/g,
+    /接駁　機場大廳/g,
+    /依據 doc-a/g,
+  ]) {
+    assert.equal(html.match(pattern)?.length, 1, String(pattern));
+  }
+});

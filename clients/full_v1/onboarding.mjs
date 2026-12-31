@@ -178,20 +178,27 @@ function understanding(data, edit, { esc, deadline }) {
   return `<section class="card"><h3>已理解的服務與責任關係</h3>
     <p>依本渠道的條件逐項核對。相似名稱不會合併，原訂單仍以成交時的條件為準。</p>
     ${services.map(name => {
-      const items = data.answers.filter(a => a.service === name);
+      const byPredicate = new Map();
+      for (const a of data.answers) {
+        if (a.service === name && !byPredicate.has(a.predicate)) byPredicate.set(a.predicate, a);
+      }
+      const extras = [...byPredicate.values()].filter(a => !Object.hasOwn(ROLE, a.predicate));
       return `<details open><summary>${esc(name)}</summary>
-        ${rows(ROLE).map(([role, label]) => answers(items.find(a => a.predicate === role), label)).join('')}
-        ${items.filter(a => !Object.hasOwn(ROLE, a.predicate)).map(a => answers(a, SUBJECT[a.predicate])).join('')}</details>`;
+        ${rows(ROLE).map(([role, label]) => answers(byPredicate.get(role), label)).join('')}
+        ${extras.map(a => answers(a, SUBJECT[a.predicate])).join('')}</details>`;
     }).join('') || '<p>尚無已核對的服務、銷售、履約、收款、出票或通知關係。請先核對來源。</p>'}
     ${edit && data.work.includes('faq') ? `<label for="understand-service">希望查核的服務名稱</label>
       <input id="understand-service" maxlength="200">
       ${select('understand-subject', '查核項目', choices(SUBJECT))}
       ${submit('UNDERSTAND', '加入此渠道的查核項目')}` : ''}
     <h3>需要補充或釐清</h3>
-    ${data.questions_to_ask.map(q => `<p>${esc(valueOf(FIELD, q.field))} · ${q.reason === 'CONFLICT' ? '衝突' :
-      q.reason === 'MISSING_LIVE_SOURCE' ? '缺少即時來源' : '缺漏'}　${esc(q.detail)}
-      ${Array.isArray(q.verticals) && q.verticals.length ? `（適用業態：${q.verticals.map(v => esc(valueOf(SERVICE, v))).join('、')}）` : ''}
-      ${(q.evidence_refs ?? []).map(esc).join('、')}</p>`).join('') || '<p>目前沒有待補項目。</p>'}
+    ${data.questions_to_ask.map(q => {
+      const target = [q.service, q.predicate ? valueOf(SUBJECT, q.predicate) : ''].filter(Boolean).map(esc).join(' · ');
+      return `<p>${esc(valueOf(FIELD, q.field))}${target ? ` · ${target}` : ''} · ${q.reason === 'CONFLICT' ? '衝突' :
+        q.reason === 'MISSING_LIVE_SOURCE' ? '缺少即時來源' : '缺漏'}　${esc(q.detail)}
+        ${Array.isArray(q.verticals) && q.verticals.length ? `（適用業態：${q.verticals.map(v => esc(valueOf(SERVICE, v))).join('、')}）` : ''}
+        ${(q.evidence_refs ?? []).map(esc).join('、')}</p>`;
+    }).join('') || '<p>目前沒有待補項目。</p>'}
     ${settings(data).map((key, i) => `<details${edit ? ' open' : ''}><summary>${esc(valueOf(FIELD, key))} ·
       ${esc(data.confirmations?.[key] ?? '尚無內部設定依據')}</summary>
       <p>只補充此渠道的店內設定，不會更改對客條件或指定交易結果。</p>

@@ -60,6 +60,28 @@
 | **F5 窄屏 `scrollWidth` 斷言範圍補齊（同輪補證據）** | `tests/full_v1_browser/api.spec.mjs`、`docs/ux/unified-conversation/interaction-evidence.md` | `bf5c539f` 導入段僅在第 0 版空白表單呼叫 `assertNarrow` → 修正後於第 0 版空白表單、`DIRECT` `START` 後第 1 版完整內容頁、`LINE` `CONFIRM_VERTICAL` 後及 `DIRECT` `SYNC_VERTICAL` 後各呼叫一次 `assertNarrow(page)`；`interaction-evidence.md` 同步更新為實測四處檢核點 | 靜態核對與 `node --check tests/full_v1_browser/api.spec.mjs`（退出碼 0） | 三瀏覽器 Playwright 實跑待 `ci-full` |
 | **F6 瀏覽器畫面送出舊版命令反例（同輪補證據）** | `tests/full_v1_browser/api.spec.mjs` | `bf5c539f` 僅以 `apiCall` 直呼舊版 400 → 修正後在 `DIRECT` 第 4 版畫面下，先經並發 `apiCall` 推進至第 5 版，再由畫面點擊 `onboard-ADVANCE` 送出舊版命令，斷言顯示「導入版本已變更」並按 `recheck-btn` 恢復第 5 版「已儲存至來源」，同步更新 `cut('commands')` 後北店第 6 版與 `facts.onboarding_revisions` 期望 | 靜態核對與 `node --check tests/full_v1_browser/api.spec.mjs`（退出碼 0）；`grep -c '^test('` 維持 **32** | 三瀏覽器 Playwright 實跑待 `ci-full` |
 
+### PR #643 第二輪獨審退修（`6400c280`）G1–G4 §0.7 最小重現、修正邊界與進度
+
+> **狀態**：`G3`、`G4` 已於現行 `write_scopes` 內完成修正並驗證；`G1`、`G2(a)`、`G2(b)` 無法純前端修復，已補齊最小重現、不可純前端修復證明與修正邊界，待 Supervisor 核對平行任務並擴充 `write_scopes`（納入 `services/onboarding/service.py`，可視需要一併納入 `tests/full_v1/onboarding/test_dynamic_vertical.py`）後續修。
+
+- **無法純前端修復證明（G1 + G2 + 回歸 4）**：
+  1. 導入第 0 版時，`GET /v1/onboarding?channel=<ch>` 僅回傳 `{"revision": 0, "milestone": "SCOPE", "state": "EMPTY"}`，並無任何 HTTP 端點可在 `START` 前揭露既有租戶業態版本或已登記 DB 來源欄位。
+  2. 若前端省略 `args.work`，`services/onboarding/service.py:1143` 會強制套用 `common_work = ("faq", "policy", "booking", "payment", "refund")`，默默加入商家未勾選的共通工作（違反回歸 4）並遺失已勾選的內建業態專屬項。
+  3. 若前端明列 `args.work`，`services/onboarding/service.py:1221-1222` 遇到 `work is not None` 即略過 `drafted_work`，導致既有業態（G2a）、已登記來源（G2b）與說明帶出的欄位不會進入 `work` 與 `questions_to_ask`。
+- **G1／G2 修正邊界（待 `write_scopes` 擴充）**：
+  1. `services/onboarding/service.py:1221-1222`：`unknown` 非空且 `work is not None` 時，以 `dict.fromkeys` 將各 `custom_configs` 的 `clarification_fields` 併入 `work`（不加入商家未勾選的 `COMMON_FIELDS`）。
+  2. `clients/full_v1/onboarding.mjs`：移除 `DESCRIPTION_CUES`／`descriptionCues`；`START` 僅送商家實際勾選的工作（僅在純自訂且未勾任何項目時省略 `args.work`）。本輪暫保留 `DESCRIPTION_CUES` 以免在後端修正前破壞既有 F1 回歸。
+  3. 補齊 4 條正式 WSGI 與瀏覽器回歸：(1) 已確認業態＋第二渠道＋說明含新關鍵詞可建立；(2) 第二渠道說明無關鍵詞時，既有欄位出現在 `work` 與 `questions_to_ask`；(3) 單渠道已登記來源欄位於 `START` 後即出現；(4) 商家未勾的共通工作不被加入。
+- **平行任務衝突核對（2026-12-31 唯讀查核）**：`in_progress`／`review`／`todo` 任務（`FV1-RETIRE-DUPLICATES-DEV-17`、`FV1-RAG-ANSWER-QUALITY`、`VOICE-E2E-TRAVEL-01-DEV-72`）之 `write_scopes` 皆不含 `services/onboarding/`；`FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 含 `services/onboarding/`，目前狀態為 `blocked`。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `6400c280` 重現 → 本輪結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **G1 已確認同名業態之第二渠道無法建立（回歸，驗收 2）** | `clients/full_v1/onboarding.mjs`（`DESCRIPTION_CUES`、`onboardingChange` `START`）、`services/onboarding/service.py:1143,1221-1222` | `6400c280` probe：前端 `onboardingChange` 送出 `work=["faq","equipment","certification"]` → `Onboarding.change`（`WEB` 第 0 版）拋 **`ValueError("工作不適用於目前服務")`** → **待修（Blocked）**：需將 `services/onboarding/service.py` 納入 `write_scopes` | 本機 Node `onboardingChange` probe + Python `Onboarding` probe（`6400c280`，均退出碼 0） | 尚未修改 `services/onboarding/service.py`；待 `write_scopes` 擴充與 4 條回歸補齊 |
+| **G2(a) 第二渠道說明無關鍵詞時既有業態欄位不進 `work` 與補問（驗收 2、3）** | `services/onboarding/service.py:1221-1222` | `6400c280` probe：`DIRECT` 既有 `dive`（含 `equipment`）已確認，`WEB` 說明「潛水活動」、`work=["faq"]` → `verticals.dive.clarification_fields=['equipment']`，但 `work=('faq',)`、`questions_to_ask=['faq']` → **待修（Blocked）** | 本機 Node `onboardingChange` probe + Python `Onboarding` probe（`6400c280`，均退出碼 0） | 同 G1 |
+| **G2(b) 單渠道已登記來源欄位未於 `START` 後進入 `work` 與補問（驗收 2、3）** | `services/onboarding/service.py:1221-1222` | `6400c280` probe：單一 `DIRECT` 具已登記來源（`instructor`、`seller`），說明「潛水裝備」、`work=["faq","equipment"]` → `verticals.dive.clarification_fields=['equipment','instructor','seller']`，但 `work=('faq','equipment')`、`questions_to_ask=['faq','equipment']` → **待修（Blocked）** | 本機 Python `Onboarding` probe（`6400c280`，退出碼 0） | 同 G1 |
+| **G3 補問列未顯示 `q.service` 與 `q.predicate`（驗收 3）** | `clients/full_v1/onboarding.mjs`（`understanding()`）、`tests/full_v1_interaction/workbench_decisions.test.mjs`、`tests/full_v1_interaction/node_tap.py` | `6400c280` probe：兩筆缺漏列皆顯示相同 `一般詢問 · 缺漏　尚無有效來源回答` → 修正版顯示 `一般詢問 · 外海潛水 · 出票 · 缺漏` 與 `一般詢問 · 機場接送 · 收款 · 缺漏`（`q.service` 經 `esc()` 跳脫；無 `service`/`predicate` 時不產生多餘分隔點） | 修後 Node `renderOnboarding` probe（退出碼 0）+ `test_node_tap.py` & `test_client.py` **105 passed, 59 warnings**（`workbench_decisions` **221/221**）+ `tests/full_v1/onboarding` **113 passed, 15 warnings**（退出碼 0） | 三瀏覽器 Playwright 與 PG 16 未在本 VM 執行 |
+| **G4 `faq` 與 `transfer`／`meeting` 併選時答案與依據重複列印（驗收 3）** | `clients/full_v1/onboarding.mjs`（`understanding()` 以 `Map` 依 `(service, predicate)` 去重）、`tests/full_v1_interaction/workbench_decisions.test.mjs`、`tests/full_v1_interaction/node_tap.py` | `6400c280` probe：`接駁　港口接駁` 與 `集合　碼頭集合` 各出現 **2 次** → 修正版各出現 **1 次**（DOM 回歸另驗跨服務 `機場接送` 獨立保留 `接駁　機場大廳` 1 次與 `依據 doc-t/doc-m/doc-a` 各 1 次） | 修後 Node `renderOnboarding` probe（退出碼 0，`G4_TRANSFER_COUNT: 1`, `G4_MEETING_COUNT: 1`）+ `workbench_decisions` **221/221** + 靜態檢查 `node --check`／`validate_repository.py`（12 原檔、1737 連結、5 JS）／`check_secret_hygiene.py`／`git diff --check origin/dev`（皆退出碼 0） | 三瀏覽器 Playwright 與 PG 16 未在本 VM 執行 |
+
 ## FV1-UI-MERCHANT-DEV-6 商家工作台設定、渠道連線與持續授權接線
 
 基線：`origin/dev` `2a252b73`（含 `#639` 據點三組受管 HTTP 與交易契約、`#638` 移除模擬審核入口、`#630` 瀏覽器鎖順序修復、`#612` 旅客單一入口、`#603` 工作台內容、`#598` 單一工作台、`#539` 同源隔離登入、`#523` 重繪與原鍵查核）。
