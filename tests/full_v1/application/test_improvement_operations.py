@@ -72,6 +72,8 @@ def _report_store(managed_store, monkeypatch):
 
 def prepare_plan(merchant, monkeypatch, *, environment="PRODUCTION"):
     config, db, users = merchant
+    # 目前登入由工廠以 UTC 核對，資料庫另用可控制的 clock_timestamp 模擬等候。
+    db.today = db.today.replace(year=2090)
     version, account, service = (str(uuid4()) for _ in range(3))
     db.plans = plans_for(db.today, version, account)
     db.principal = dict(actor_kind="AI_AGENT", actor_id=str(uuid4()))
@@ -755,6 +757,7 @@ def test_failed_source_is_never_reported_as_an_empty_store(managed_store, monkey
 
 def test_late_metrics_response_does_not_outlive_login(managed_store, monkeypatch):
     config, db, users = _report_store(managed_store, monkeypatch)
+    db.today = db.today.replace(year=2090)
     app = create_application(**config)
     deadline = db.today + timedelta(minutes=1)
     users["Bearer merchant"] = replace(users["Bearer merchant"], expires_at=deadline.isoformat())

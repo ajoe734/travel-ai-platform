@@ -585,3 +585,51 @@ python3 -m pytest -q --disable-warnings --tb=short tests/full_v1/application/tes
 /tmp/fv1-ui-operations-venv/bin/python -m pytest -q --disable-warnings --tb=short tests/db/full_v1_application/test_managed_operations.py
 python3 scripts/validate_repository.py
 ```
+
+### PR #647 完整檢查退修定位（run 52968885617/1）
+
+候選 `9837b1b1a89a2293bd2a64db619d7db869da190b`（PR #647 合併檢出 `f4d2237`，將 `9837b1b1` 併入 `18e75cd8`）
+於完整 CI run `52968885617` attempt 1 的兩個工作失敗；兩者**不同因**。`db-migration-lifecycle`（job `163999723930`）通過。
+
+1. **Job `163999724209`（`validate`，步驟 12 `make test`）— 無關既有執行緒競態**
+   - 完整失敗清單（`1 failed, 10162 passed, 1916 warnings`，退出 2）：
+     `tests/full_v1/voice/test_travel_gateway.py::test_slow_engine_returns_within_deadline_and_call_continues[silent]`
+   - 去識別化 traceback：
+     ```text
+     tests/full_v1/voice/test_travel_gateway.py:1173: AssertionError
+     > assert len(server.requests) == 1
+     E assert 0 == 1
+     E  + where 0 = len([])
+     E  +   where [] = <tests.full_v1.source_context.test_ragflow_retrieval.SlowRagflow object>.requests
+     ```
+   - `18e75cd8` 與 `9837b1b1` 對照：`tests/full_v1/voice/`、`tests/full_v1/source_context/`、`connectors/ragflow/`、`services/voice/`、`services/source_context/`、`services/application/threads.py` 均無差異。兩版於本機低負載實跑 `-k test_slow_engine_returns_within_deadline_and_call_continues` 皆為 `3 passed`（退出 0）。
+   - 根因：測試在 `with SlowRagflow(...) as server:` 區塊內、300ms 客戶端逾時返回後立刻斷言 `len(server.requests) == 1`，未等待 `SlowRagflow._thread` 執行完畢（相較 `test_ragflow_retrieval.py:3076` 在離開 context manager、`join()` 執行緒後才斷言）。非候選缺陷，未改動無關測試。
+
+2. **Job `163999723636`（`db-repository-tests`，步驟 6 `pytest tests/db -v`）— 候選缺口，待擴充 `write_scopes`**
+   - 完整失敗清單（`4 failed, 1853 passed, 734 warnings`；`test_managed_operations.py` 其餘 15 項在 PG 16 通過）：
+     - `tests/db/full_v1_application/test_managed_operations.py::test_plan_policy_then_commercial_decision_and_same_work_observation[approve]`
+     - `tests/db/full_v1_application/test_managed_operations.py::test_plan_policy_then_commercial_decision_and_same_work_observation[defer]`
+     - `tests/db/full_v1_application/test_managed_operations.py::test_plan_policy_then_commercial_decision_and_same_work_observation[revoke]`
+     - `tests/db/full_v1_application/test_managed_operations.py::test_plan_policy_then_commercial_decision_and_same_work_observation[renew]`
+   - 去識別化 traceback（4 例相同）：
+     ```text
+     tests/db/full_v1_application/test_managed_operations.py:566: ValueError
+     > pending, = affected()
+     E ValueError: not enough values to unpack (expected 1, got 0)
+     ```
+   - 根因：`affected()` 呼叫 `GET /v1/connection` → `services/application/connection.py::_account` → `account["affected_works"]`。基線 `18e75cd8` 的 `_account` 只查 `ops.affected_operations(..., source_kind="channel_publication")`（inner-join `channel_publication`），但工作台一般 `GROUP`+`ACTION` 的 `IMPROVEMENT`／`SERVICE_REVISION` 發布不建立 `channel_publication` 列，只記錄 `execution_task`、`execution_attempt(DISPATCH)` 與 `work_event(execution.dispatch_started)`。
+   - 修正邊界：須自草稿 `be109db4:services/application/connection.py:116-167` 移入 `_workbench_publications`（限定 `if managing:`，避免影響 `recovery.py` 與 `test_recovery_operations.py`），使在途工作台發布可見並阻止 `POST /v1/connection/renew` 且維持 `account["version"]` 一致。兩檔目前不在本卡 `write_scopes`，待 Supervisor 擴充：
+     - `services/application/connection.py`
+     - `tests/full_v1/application/test_merchant_connection.py`（須在 `if "FROM channel_publication " in sql:` 前補 `if "execution.dispatch_started" in sql:` 模擬匹配，因 `_workbench_publications` 的 `NOT EXISTS` 子查詢亦含該字串且使用 `dict` 參數）
+   - 衝突核對：目前 `review` 的 `FV1-UI-MERCHANT-DEV-7` 僅含 JS／browser 檔，無上述兩檔重疊。不得削弱 `test_managed_operations.py` 的 `affected()` 斷言。
+
+3. **共用基準時鐘回歸（UTC 已逾 `2026-12-31T17:00:00Z`）**
+   - `tests/full_v1/application/test_http_entrypoint.py:379` 固定 `today = datetime.fromisoformat("2026-12-31T17:00:00+00:00")`，而 `services/application/threads.py:821`（`BoundSessions.resolve`）以真實 `datetime.now(timezone.utc)` 檢查 `expires_at`。
+   - 隔離 `18e75cd8` 與本分支重現完全相同的 23 項 `401` 失敗（`test_merchant_connection.py` 9、`test_merchant_rules.py` 9、`test_merchant_settings.py` 5），屬共用基準缺陷，保留證據不改無關測試檔。
+   - 另 `tests/full_v1/application/test_improvement_operations.py` 內受相同時鐘影響的 5 項已於本卡範圍內比照 `test_recovery_operations.py:32-35` 以 `db.today = db.today.replace(year=2090)` 修補（`prepare_plan`、`test_late_metrics_response_does_not_outlive_login`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `52968885617/1` job `163999724209` 步驟 12（`validate`） | `tests/full_v1/voice/test_travel_gateway.py:1173`、`test_ragflow_retrieval.py:2931` | CI `9837b1b1→f4d2237` 1 失敗（競態）；本機 `18e75cd8` 與本分支皆 `3 passed` | 本機 `pytest -v ... -k test_slow_engine_returns_within_deadline_and_call_continues`（退出 0）；hosted run `52968885617/1` | 既有執行緒競態；未改動無關測試。 |
+| `52968885617/1` job `163999723636` 步驟 6（`db-repository-tests`） | `services/application/connection.py::_account`、`tests/db/full_v1_application/test_managed_operations.py:566` | CI 4 失敗（`ValueError: not enough values to unpack`）；待擴充 `write_scopes` 後修補 | 本機無 PG：`pytest tests/db/full_v1_application/test_managed_operations.py` 19 skipped（退出 0）；hosted run `52968885617/1` | 本 VM 無 PostgreSQL；待 Supervisor 擴充 `connection.py` 與 `test_merchant_connection.py` 後實修並跑 hosted CI。 |
+| 共用基準測試時鐘（`UTC > 2026-12-31T17:00:00Z`） | `tests/full_v1/application/test_http_entrypoint.py:379`、`tests/full_v1/application/test_improvement_operations.py` | 範圍內 5 失敗 → `41 passed`；範圍外 `test_merchant_{connection,rules,settings}.py` 在 `18e75cd8` 與本分支皆 23 失敗 | `pytest tests/full_v1/application/test_improvement_operations.py` 41 passed（退出 0）；`test_recovery_operations.py` 75 passed（退出 0）；`18e75cd8` 對照 23 failed, 82 passed（退出 1）；`validate_repository.py`（退出 0） | 範圍外 23 項基準失敗須於 `dev` 共用修正，否則後續 `validate` 仍會失敗。 |
