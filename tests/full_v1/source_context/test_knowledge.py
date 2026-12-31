@@ -162,8 +162,8 @@ def test_deadline_covers_retrieval_and_judgement(monkeypatch, deadline_in, expec
                     EvidenceJudge(client, "synthetic", 4.0),
                     **({} if deadline_in is None else dict(deadline=1000.0 + deadline_in)))["result"]
     assert [c.kwargs["timeout"] for c in client.with_options.call_args_list] == (
-        [] if expected is None else [pytest.approx(expected)] * 4)
-    assert len(sent) == (0 if expected is None else 4)
+        [] if expected is None else [pytest.approx(expected)] * 3)
+    assert len(sent) == (0 if expected is None else 3)
     assert result["status"] == ("UNKNOWN" if expected is None else "FOUND")
     assert len(result["citations"]) == (expected is not None)
 

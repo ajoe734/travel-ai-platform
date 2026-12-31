@@ -96,11 +96,9 @@ def consistent(status, supports):
 
 
 def subject(name, sent):
-    """模擬對象與規定均相符。"""
-    if name == "evidence_parts_1_0":
-        return dict(matches={str(i): "YES" for i in range(1, len(sent["parts"]) + 1)})
-    if name == "evidence_support_1_1":
-        return dict(target=sent["question"], mention=sent.get("fact", sent["passage"]), relation="SAME", coverage="EXPLICIT")
+    """以相符的單筆核對回應模擬 SDK。"""
+    assert name == "evidence_subject_1_0"
+    assert set(sent) == {"version", "question", "passage"}
     return dict(asked=sent["passage"], about="", same="YES")
 
 
@@ -372,7 +370,7 @@ def test_text_and_voice_share_the_formal_judge(monkeypatch, texts, status, liste
             (c["chunk"], c["chunk_hash"], c["citation"], c["mapping"]["source"], c["mapping"]["source_revision"],
              c["mapping"]["source_hash"]) for c in citations]
     steps = [body["text"]["format"]["name"] for body in sent["LINE"]]
-    assert steps == STEPS[:dict(FOUND=4, CONFLICT=1).get(status, 2)]
+    assert steps == STEPS[:dict(FOUND=3, CONFLICT=1).get(status, 2)]
     assert sent["LINE"] == sent["VOICE"] and results["LINE"] == results["VOICE"]
     assert (results["LINE"][0], [c[0] for c in results["LINE"][1]]) == (status, [texts[n - 1] for n in kept])
 
@@ -466,7 +464,7 @@ def _both_channels(monkeypatch, texts, reply, query=REQUEST["query"], change=lam
     return status, [text for text, *_ in citations], written, [body["text"]["format"]["name"] for body in sent["LINE"]]
 
 
-STEPS = ["evidence_verdict_1_1", "evidence_reviews_1_0", "evidence_subject_1_0", "evidence_support_1_1"]
+STEPS = ["evidence_verdict_1_1", "evidence_reviews_1_0", "evidence_subject_1_0"]
 CHECK_IN, HOLIDAY = "入住時間為下午三點。", "假日入住時間為16:00。"
 TRAIL = "步道全長為6公里。"
 
@@ -509,38 +507,51 @@ WITHDRAWALS = {
 @pytest.mark.parametrize("withdraw", [None, *WITHDRAWALS])
 @pytest.mark.parametrize("after", [1, 2, 3, 4])
 def test_withdrawal_during_the_formal_judgement_never_answers(monkeypatch, withdraw, after):
-    """第 after 次外送後才撤回、改版或到期。後面的步驟都不再送出問題與片段，兩個渠道都不得採用。"""
+    """涵蓋兩次單獨核對之間與最後一次回應之後的變更。失效後兩個渠道均停止外送及引用。"""
     def change(count, access):
         if withdraw and count == after:
             WITHDRAWALS[withdraw](access)
 
     status, cited, written, steps = _both_channels(
-        monkeypatch, [CHECK_IN], consistent("FOUND", [1]), change=change)
-    assert (status, len(cited), written) == (("UNKNOWN", 0, 0) if withdraw else ("FOUND", 1, 1))
-    assert steps == STEPS[:after if withdraw else 4]
+        monkeypatch, [CHECK_IN, "退房時間為上午十一點。"], consistent("FOUND", [1, 2]), change=change)
+    assert (status, len(cited), written) == (("UNKNOWN", 0, 0) if withdraw else ("FOUND", 2, 1))
+    expected = [*STEPS, STEPS[2]]
+    assert steps == (expected[:after] if withdraw else expected)
 
 
-@pytest.mark.parametrize("query,passage,asked,about,support,status", [
-    ("Can I visit on Sunday?", "參觀時段\n週日休館。", "visit", "參觀",
-     dict(mention="參觀時段", relation="SAME", coverage="EXPLICIT"), "FOUND"),
-    ("Can I visit on Sunday?", "參觀時段\n週一開放。", "visit", "參觀",
-     dict(mention="參觀時段", relation="SAME", coverage="UNSPECIFIED"), "NO_ANSWER"),
-    # 前三步為 run 52131259880 對 st-en-crib-none 的回應。片段只寫加床，沒有寫嬰兒床。
-    ("Is there a charge for a crib in the family room?",
-     "Extra Beds\nAn extra bed in the family room costs USD 25 per night.",
-     "charge for a crib", "extra bed in the family room", dict(mention="extra bed", relation="OTHER"), "NO_ANSWER"),
-    # 相近物件的合法引用：同義詞、所屬類別與跨語言，都不要求字面相同。
+def test_recorded_weekend_closure_is_an_answer(monkeypatch):
+    """run 52131259880。明示週末不開放足以回答週六的問題。"""
+    query = "週六下午可以參觀酒廠嗎？"
+    fact = "每週一至週五開放參觀，週末不開放。"
+    texts = ["酒廠洗手間\n洗手間在入口左側。", "酒廠參觀時間\n" + fact, "酒廠交通\n酒廠距離車站步行十分鐘。"]
+    outputs = {
+        "evidence_verdict_1_1": judge_output("NO_ANSWER", None),
+        "evidence_reviews_1_0": judge_reviews([("", ""), (fact, "不行"), ("", "")], "FOUND", [2]),
+        "evidence_subject_1_0": dict(asked=query, about="酒廠參觀時間", same="YES"),
+    }
+    # 兩次量測前三步相同。第十五輪另問一次時，模型反而否決了正確的引文。
+    extra = dict(target="酒廠參觀", mention="酒廠參觀時間", relation="OTHER", coverage="EXPLICIT")
+    assert _both_channels(monkeypatch, texts, lambda name, _: outputs.get(name, extra), query) == (
+        "FOUND", [texts[1]], 1, list(outputs))
+
+
+@pytest.mark.parametrize("query,passage,asked,about,same,status", [
+    ("Can I visit on Sunday?", "參觀時段\n週日休館。", "visit", "參觀", "YES", "FOUND"),
+    ("Can I visit on Sunday?", "參觀時段\n週一開放。", "visit", "參觀", "NO", "NO_ANSWER"),
+    ("Is a cot available?", "Cottage rental\nA cottage costs USD 90.", "cot", "cottage", "NO", "NO_ANSWER"),
     ("Is there a charge for a crib in the family room?", "Cots\nA cot can be added to the family room for USD 5.",
-     "charge for a crib", "cot", dict(mention="cot", relation="SAME"), "FOUND"),
-    ("可以帶狗入住嗎？", "寵物規定\n寵物每晚加收新臺幣五百元。", "狗", "寵物", dict(mention="寵物", relation="CATEGORY"), "FOUND"),
+     "charge for a crib", "cot", "YES", "FOUND"),
+    ("可以帶狗入住嗎？", "寵物規定\n寵物每晚加收新臺幣五百元。", "狗", "寵物", "YES", "FOUND"),
     ("Is there a charge for a crib in the family room?", "嬰兒床\n家庭房加嬰兒床免費。",
-     "crib", "嬰兒床", dict(mention="嬰兒床", relation="SAME"), "FOUND"),
+     "crib", "嬰兒床", "YES", "FOUND"),
 ])
-def test_unsupported_subject_reaches_neither_channel(monkeypatch, query, passage, asked, about, support, status):
-    """步驟 3 認為相符，但片段沒有寫出所問的名稱。佐證由替身回答，這裡不驗模型品質。"""
+def test_subject_verdict_applies_to_both_channels(monkeypatch, query, passage, asked, about, same, status):
+    """模擬單筆核對的肯否。第三步否決時，即使前兩步選中也不能引用。"""
     texts = ["Slippers\nSlippers are provided in every room.", passage]
-    outputs = dict(zip(STEPS, (judge_output("FOUND", [2]), judge_reviews([("", ""), (passage.split("\n")[1], "Yes")], "FOUND", [2]),
-                               dict(asked=asked, about=about, same="YES"), dict(target=asked, coverage="EXPLICIT") | support)))
+    outputs = dict(zip(STEPS, (
+        judge_output("FOUND", [2]), judge_reviews([("", ""), (passage.splitlines()[1], "Yes")], "FOUND", [2]),
+        dict(asked=asked, about=about, same=same),
+    ), strict=True))
     assert _both_channels(monkeypatch, texts, lambda name, _: outputs[name], query) == (
         status, [passage] * (status == "FOUND"), int(status == "FOUND"), STEPS)
 
@@ -584,110 +595,56 @@ def test_text_reports_no_answer_when_nothing_is_retrieved(monkeypatch):
     assert (body, written) == (dict(status="NO_ANSWER", tool="knowledge.search"), [])
 
 
-def test_same_service_without_condition_check_is_not_evidence(monkeypatch):
-    """舊佐證只認出服務，未說明時段是否適用。兩個渠道均不得引用或寫入。"""
-    passage = "參觀時段\n週一開放。"
-    outputs = dict(zip(STEPS, (
-        judge_output("FOUND", [1]), judge_reviews([("週一開放。", "Yes")], "FOUND", [1]),
-        dict(asked="visit", about="參觀", same="YES"),
-        dict(target="visit", mention="參觀時段", relation="SAME"),
-    )))
-    assert _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], "Can I visit on Sunday?") == (
-        "UNKNOWN", [], 0, STEPS)
-
-
 @pytest.mark.parametrize("query,asked", [("週日可以參觀嗎？", "參觀"), ("Can I visit on Sunday?", "visit")])
-@pytest.mark.parametrize("fact,answer,coverage,status", [
-    ("週一開放。", "Yes", "UNSPECIFIED", "NO_ANSWER"),
-    ("週日開放。", "Yes", "EXPLICIT", "FOUND"),
-    ("週日關閉。", "No", "EXPLICIT", "FOUND"),
+@pytest.mark.parametrize("fact,answer,same,status", [
+    ("週一開放。", "Yes", "NO", "NO_ANSWER"),
+    ("週日開放。", "Yes", "YES", "FOUND"),
+    ("週日關閉。", "No", "YES", "FOUND"),
 ])
-def test_subject_match_still_needs_applicable_conditions(monkeypatch, query, asked, fact, answer, coverage, status):
+def test_subject_match_still_needs_applicable_conditions(monkeypatch, query, asked, fact, answer, same, status):
     passage = "參觀時段\n" + fact
     outputs = dict(zip(STEPS, (
         judge_output("FOUND", [1]), judge_reviews([(fact, answer)], "FOUND", [1]),
-        dict(asked=asked, about="參觀", same="YES"),
-        dict(target=asked, mention="參觀時段", relation="SAME", coverage=coverage),
+        dict(asked=asked, about="參觀", same=same),
     ), strict=True))
-    seen = _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], query)
-    assert seen[:3] == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"))
-    assert seen[3] == STEPS
+    observed = []
+
+    def reply(name, body):
+        if name == STEPS[2]:
+            observed.append(body)
+        return outputs[name]
+
+    seen = _both_channels(monkeypatch, [passage], reply, query)
+    assert seen == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"), STEPS)
+    assert observed == [dict(version="1.0", question=query, passage=passage)] * 2
 
 
-@pytest.mark.parametrize("coverage", ["EXPLICIT", "UNSPECIFIED"])
-def test_both_channels_keep_shared_conditions_across_parts(monkeypatch, coverage):
-    parts = ["When does kayak rental end on Sunday?", "Is a deposit required?"]
-    query = " ".join(parts)
+@pytest.mark.parametrize("same", ["YES", "NO"])
+def test_both_channels_keep_shared_conditions_across_parts(monkeypatch, same):
+    query = "When does kayak rental end on Sunday? Is a deposit required?"
     hours = "週日獨木舟租借至下午四點。"
-    deposit = "週日獨木舟免押金。" if coverage == "EXPLICIT" else "週一獨木舟免押金。"
+    deposit = "週日獨木舟免押金。" if same == "YES" else "週一獨木舟免押金。"
+    observed = []
 
     def reply(name, body):
         if name == STEPS[0]:
             return judge_output("FOUND", [1, 2])
         if name == STEPS[1]:
             return judge_reviews([(hours, "4 pm"), (deposit, "No")], "FOUND", [1, 2])
-        passage = body["passage"]
-        if name == "evidence_parts_1_0":
-            assert body == dict(version="1.0", question=query, parts=parts, passage=passage)
-            return dict(matches={"1": "YES", "2": "NO"} if passage == hours else {"1": "NO", "2": "YES"})
-        assert body == dict(version="1.0", question=query, parts=[parts[1] if passage == deposit else parts[0]], passage=passage)
-        return dict(target="kayak", mention="獨木舟", relation="SAME",
-                    coverage=coverage if passage == deposit else "EXPLICIT")
+        observed.append(body)
+        return dict(asked="kayak", about="獨木舟", same=same if body["passage"] == deposit else "YES")
 
     seen = _both_channels(monkeypatch, [hours, deposit], reply, query)
-    cited = [hours, deposit] if coverage == "EXPLICIT" else [hours]
-    assert seen == ("FOUND", cited, 1, STEPS[:2] + ["evidence_parts_1_0", STEPS[3]] * 2)
-
-
-@pytest.mark.parametrize("title,fact,mention,status", [
-    ("租借規定", "週日提供嬰兒車。", "輪椅", "NO_ANSWER"),
-    ("租借規定", "週日提供輪椅。", "輪椅", "FOUND"),
-    ("輪椅租借規定", "週日停止出借。", "輪椅租借規定", "FOUND"),
-    ("週一提供輪椅。", "週日提供嬰兒車。", "輪椅", "NO_ANSWER"),
-    ("輪椅租借規定\n週六免費。\n嬰兒車", "週日停止出借。", "輪椅租借規定", "NO_ANSWER"),
-    ("We provide wheelchairs.", "週日提供嬰兒車。", "wheelchairs", "NO_ANSWER"),
-])
-def test_support_cannot_borrow_a_subject_from_another_rule(monkeypatch, title, fact, mention, status):
-    passage = title + "\n週一提供輪椅。" + fact
-    outputs = dict(zip(STEPS, (
-        judge_output("FOUND", [1]), judge_reviews([(fact, "有規定")], "FOUND", [1]),
-        dict(asked="輪椅", about="輪椅", same="YES"),
-        dict(target="輪椅", mention=mention, relation="SAME", coverage="EXPLICIT"),
-    ), strict=True))
-    seen = _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], "週日可借輪椅嗎？")
-    assert seen == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"), STEPS)
-
-
-@pytest.mark.parametrize("coverage,status", [("EXPLICIT", "FOUND"), ("UNSPECIFIED", "NO_ANSWER")])
-def test_support_checks_the_quoted_rule_for_an_overnight_interval(monkeypatch, coverage, status):
-    rule = "The night shuttle runs from 10 pm to 4 am." if coverage == "EXPLICIT" else "The shuttle runs from 9 am to noon."
-    passage = "Shuttle hours\n" + rule
-    query = "凌晨一點還有接駁車嗎？"
-    checks = []
-
-    def reply(name, body):
-        if name == STEPS[0]:
-            return judge_output("FOUND", [1])
-        if name == STEPS[1]:
-            return judge_reviews([(rule, "有車")], "FOUND", [1])
-        if name == STEPS[2]:
-            return dict(asked="接駁車", about="shuttle", same="YES")
-        checks.append(body)
-        return dict(target="接駁車", mention="Shuttle hours", relation="SAME", coverage=coverage)
-
-    seen = _both_channels(monkeypatch, [passage], reply, query)
-    assert seen == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"), STEPS)
-    assert checks == [dict(version="1.0", question=query, passage=passage, fact=rule)] * 2
+    cited = [hours, deposit] if same == "YES" else [hours]
+    assert seen == ("FOUND", cited, 1, [*STEPS, STEPS[2]])
+    assert observed == [dict(version="1.0", question=query, passage=p) for p in (hours, deposit)] * 2
 
 
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("supported", [True, False])
-def test_each_question_is_checked_even_with_one_source(monkeypatch, reverse, supported):
-    """只有收費規定時，不能只問能否回答時間，也不能把時間送去佐證。"""
+def test_one_passage_is_checked_against_the_whole_question(monkeypatch, reverse, supported):
     parts = ["週末租借雨具到幾點？", "需要費用嗎？"]
-    if reverse:
-        parts.reverse()
-    query = "".join(parts)
+    query = "".join(reversed(parts) if reverse else parts)
     fact = "週末租借雨具免費。" if supported else "週末可在大廳歸還雨具。"
     observed = []
 
@@ -696,51 +653,42 @@ def test_each_question_is_checked_even_with_one_source(monkeypatch, reverse, sup
             return judge_output("FOUND", [1])
         if name == STEPS[1]:
             return judge_reviews([(fact, "免費")], "FOUND", [1])
-        observed.append((name, body))
-        if name == "evidence_parts_1_0":
-            return dict(matches={str(i): "YES" if supported and part == "需要費用嗎？" else "NO"
-                                 for i, part in enumerate(parts, 1)})
-        return dict(target="雨具", mention="雨具", relation="SAME", coverage="EXPLICIT")
+        observed.append(body)
+        return dict(asked="雨具", about="雨具", same="YES" if supported else "NO")
 
     seen = _both_channels(monkeypatch, [fact], reply, query)
-    steps = [*STEPS[:2], "evidence_parts_1_0"]
-    requests = [(steps[-1], dict(version="1.0", question=query, parts=parts, passage=fact))]
-    if supported:
-        steps.append(STEPS[3])
-        requests.append((STEPS[3], dict(version="1.0", question=query, parts=["需要費用嗎？"], passage=fact)))
-    assert seen == ("FOUND" if supported else "NO_ANSWER", [fact] if supported else [], int(supported), steps)
-    assert observed == requests * 2
+    assert seen == ("FOUND" if supported else "NO_ANSWER", [fact] if supported else [], int(supported), STEPS)
+    assert observed == [dict(version="1.0", question=query, passage=fact)] * 2
 
 
-@pytest.mark.parametrize("reply", [
-    {"asked": "時間", "about": "時間", "same": "YES"},
-    {"matches": {"1": "YES"}},
-    {"matches": {"1": "YES", "2": "NO", "3": "YES"}},
-    {"matches": {"1": "YES", "2": "UNKNOWN"}},
+@pytest.mark.parametrize("subject_output", [
+    {"asked": "時間", "about": "時間"},
+    {"asked": "時間", "about": "時間", "same": "UNKNOWN"},
+    {"asked": "時間", "about": "時間", "same": "YES", "supports": [1]},
+    {"matches": {"1": "YES", "2": "NO"}},
 ])
-def test_incomplete_part_checks_fail_closed(monkeypatch, reply):
+def test_invalid_subject_checks_fail_closed(monkeypatch, subject_output):
     passage = "週末租借雨具免費。"
-    outputs = [judge_output("FOUND", [1]), judge_reviews([(passage, "免費")], "FOUND", [1]), reply]
+    outputs = [judge_output("FOUND", [1]), judge_reviews([(passage, "免費")], "FOUND", [1]), subject_output]
     replies = iter(outputs * 2)
     assert _both_channels(monkeypatch, [passage], lambda *_: next(replies), "週末借雨具到幾點？要付費嗎？") == (
-        "UNKNOWN", [], 0, [*STEPS[:2], "evidence_parts_1_0"])
+        "UNKNOWN", [], 0, STEPS)
 
 
-@pytest.mark.parametrize("title,fact,target,mention,status", [
-    ("三人艇租借限制", "三人艇最多可坐三名乘客。", "三人艇", "三人艇租借限制", "FOUND"),
-    ("B2 bike parking rules", "B2 bike parking closes at noon.", "B2 bike parking", "B2 bike parking rules", "FOUND"),
-    ("週一提供輪椅", "週日提供嬰兒車。", "輪椅", "輪椅", "NO_ANSWER"),
-    ("週一提供輪椅", "週日提供嬰兒車。", "輪椅", "週一提供輪椅", "NO_ANSWER"),
-    ("週一租借輪椅", "週日租借嬰兒車。", "租借", "週一租借輪椅", "NO_ANSWER"),
-    ("2 號櫃台提供輪椅", "3 號櫃台有 2 輛嬰兒車。", "2", "2 號櫃台提供輪椅", "NO_ANSWER"),
-    ("輪椅\nB2 嬰兒車租用", "週日停止出借。", "輪椅", "輪椅", "NO_ANSWER"),
+@pytest.mark.parametrize("title,fact", [
+    ("三人艇租借限制", "三人艇最多可坐三名乘客。"),
+    ("B2 bike parking rules", "B2 bike parking closes at noon."),
+    ("Shuttle hours", "The night shuttle runs from 10 pm to 4 am."),
 ])
-def test_numbered_headings_keep_their_own_subject(monkeypatch, title, fact, target, mention, status):
+@pytest.mark.parametrize("wrong_source", [False, True])
+def test_only_verbatim_evidence_from_the_selected_passage_is_accepted(monkeypatch, title, fact, wrong_source):
+    """兩步都指向第一段，第三步也同意時，程式仍須排除從鄰段挪用的原句。"""
     passage = title + "\n" + fact
+    other = "其他服務\n假日停止服務。"
+    quote = "假日停止服務。" if wrong_source else fact
     outputs = dict(zip(STEPS, (
-        judge_output("FOUND", [1]), judge_reviews([(fact, "有資料")], "FOUND", [1]),
-        dict(asked=target, about=target, same="YES"),
-        dict(target=target, mention=mention, relation="SAME", coverage="EXPLICIT"),
+        judge_output("FOUND", [1]), judge_reviews([(quote, "有規定"), ("", "")], "FOUND", [1]),
+        dict(asked=title, about=title, same="YES"),
     ), strict=True))
-    seen = _both_channels(monkeypatch, [passage], lambda name, _: outputs[name], target + "有何規定？")
-    assert seen == (status, [passage] if status == "FOUND" else [], int(status == "FOUND"), STEPS)
+    seen = _both_channels(monkeypatch, [passage, other], lambda name, _: outputs[name], title + "有何規定？")
+    assert seen == (("UNKNOWN", [], 0, STEPS) if wrong_source else ("FOUND", [passage], 1, STEPS))

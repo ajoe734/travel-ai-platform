@@ -114,7 +114,7 @@ def test_work_verdict_runs_outside_transactions_and_rechecks_source(stores):
     assert len(withdrawn) == 1 and states == ["IDLE"] * 4
 
 
-@pytest.mark.parametrize("withdrawn", [None, 1, 2, 3, 4])
+@pytest.mark.parametrize("withdrawn", [None, 1, 2, 3])
 def test_work_judgement_rechecks_source_before_each_request(stores, withdrawn):
     """正式判定器分多次外送，每次都不持有交易。任一步送出後來源撤回，不再送出後面的步驟。"""
     from services.data_governance import access as governance
@@ -143,7 +143,7 @@ def test_work_judgement_rechecks_source_before_each_request(stores, withdrawn):
     result = search_work(REQUEST, case_id=x["case"], session=session, selected=selected, work_id=x["work"],
                          authorize=internal_policy(x, retrieval), connector=retrieval, judge_evidence=judge)
     assert (result["status"], len(result["citations"])) == (("UNKNOWN", 0) if withdrawn else ("FOUND", 1))
-    assert states == ["IDLE"] * len(sent) and len(sent) == (withdrawn or 4)
+    assert states == ["IDLE"] * len(sent) and len(sent) == (withdrawn or 3)
 
 
 def test_agent_response_reuses_verified_evidence(stores):
