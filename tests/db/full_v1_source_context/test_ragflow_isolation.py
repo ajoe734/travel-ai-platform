@@ -684,6 +684,7 @@ def test_sync_reconcile_drift_recovery_unknown_retry_and_cross_tenant_zero_leak(
         session,
         scope_a,
         source_id=source_id,
+        require_index_change=False,
         revision=rev,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds_a, cred_a),
@@ -712,6 +713,7 @@ def test_sync_reconcile_drift_recovery_unknown_retry_and_cross_tenant_zero_leak(
         session,
         scope_a,
         source_id=source_id,
+        require_index_change=False,
         revision=rev,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds_a, cred_a),
@@ -921,7 +923,7 @@ def test_approval_derive_consent_channel_scope_and_visibility_isolation(stores, 
         ),
     )
     ragflow_sync.reconcile_document_index(
-        session, scope_a, source_id=source_id, revision=rev,
+        session, scope_a, require_index_change=False, source_id=source_id, revision=rev,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred),
             transport=_FakeSyncTransport([
@@ -1032,7 +1034,7 @@ def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_ter
         ),
     )
     ragflow_sync.reconcile_document_index(
-        session, scope_a, source_id=source_id, revision=rev,
+        session, scope_a, require_index_change=False, source_id=source_id, revision=rev,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred),
             transport=_FakeSyncTransport([
@@ -1043,7 +1045,7 @@ def test_withdrawal_stops_retrieval_handles_5xx_recovery_and_preserves_order_ter
 
     # 撤回時刪除遇 503 → TX1 耐久提交 WITHDRAW_PENDING、立即停止檢索
     wd = ragflow_sync.withdraw_source_document(
-        session, scope_a, source_id=source_id, revision=rev, purpose="guest_terms", reason="停止適用",
+        session, scope_a, require_index_change=False, source_id=source_id, revision=rev, purpose="guest_terms", reason="停止適用",
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred),
             transport=_FakeSyncTransport([_sync_ok({}), SyncHttpResponse(503, b"unavailable")]),
@@ -1565,6 +1567,7 @@ def test_unknown_durability_second_connection_visibility_crash_recovery_and_stri
         session,
         scope_retry,
         source_id=source_id,
+        require_index_change=False,
         revision=rev,
         purpose="guest_terms",
         reason="撤回未確認上傳",
@@ -1901,6 +1904,7 @@ def test_missing_code_unknown_and_dual_connection_reconcile_interleaving(
             session2,
             scope2,
             source_id=src1,
+            require_index_change=False,
             revision=rev1,
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred),
@@ -2123,7 +2127,7 @@ def test_parse_unknown_reconcile_deferred_parse_and_web_snapshot_isolation(
     bad_web_doc = _remote_doc(a["store"], doc3, ds, src3, rev3, web_payload, instance_id=inst)
     bad_web_doc["size"] = len(web_bytes) + 5
     w_bad = ragflow_sync.reconcile_document_index(
-        session, scope_a, source_id=src3, revision=rev3,
+        session, scope_a, require_index_change=False, source_id=src3, revision=rev3,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred),
             transport=_FakeSyncTransport([_sync_ok({"docs": [bad_web_doc]})]),
@@ -2135,7 +2139,7 @@ def test_parse_unknown_reconcile_deferred_parse_and_web_snapshot_isolation(
 
     ok_web_doc = _remote_doc(a["store"], doc3, ds, src3, rev3, web_payload, instance_id=inst)
     w_ok = ragflow_sync.reconcile_document_index(
-        session, scope_a, source_id=src3, revision=rev3,
+        session, scope_a, require_index_change=False, source_id=src3, revision=rev3,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred),
             transport=_FakeSyncTransport([_sync_ok({"docs": [ok_web_doc]})]),
@@ -2323,7 +2327,7 @@ def test_parse_attempt_version_guards_interleaved_sync_and_index_reconcile(
                 return _sync_ok({"docs": [_remote_doc(a["store"], doc2, ds, src2, rev2, payload, instance_id=inst, run="FAIL")]})
 
         r_res = ragflow_sync.reconcile_document_index(
-            session, scope_a, source_id=src2, revision=rev2,
+            session, scope_a, require_index_change=False, source_id=src2, revision=rev2,
             ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_InterleaveReconcileTransport()),
         )
         assert (bc2_holder["B"]["parse_state"], bc2_holder["B"]["parse_attempt"]) == ("FAILED", 1)
@@ -2356,7 +2360,7 @@ def test_parse_attempt_version_guards_interleaved_sync_and_index_reconcile(
         t3_ing = RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=t3_tr)
         u3 = ragflow_sync.sync_source_document(session, scope_a, ingestion_connector=t3_ing, **kw3)
         assert (u3["status"], u3["parse_state"], u3["parse_attempt"]) == ("UNKNOWN", "UNKNOWN", 1)
-        f3 = ragflow_sync.reconcile_document_index(session2, scope2, source_id=src3, revision=rev3, ingestion_connector=t3_ing)
+        f3 = ragflow_sync.reconcile_document_index(session2, scope2, require_index_change=False, source_id=src3, revision=rev3, ingestion_connector=t3_ing)
         assert (f3["status"], f3["parse_state"], f3["parse_attempt"], f3["index_state"]) == ("SUCCEEDED", "FAILED", 1, "FAILED")
         ok3 = ragflow_sync.sync_source_document(session, scope_a, ingestion_connector=t3_ing, **kw3)
         assert (ok3["status"], ok3["parse_state"], ok3["parse_attempt"], ok3["index_state"], ok3["operation_key"]) == ("SUCCEEDED", "SCHEDULED", 2, "PENDING", op3)
@@ -2436,7 +2440,7 @@ def test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recover
                 **_kw(src, rev, aid, ts),
             )
             init_res = ragflow_sync.reconcile_document_index(
-                session, scope_a, source_id=src, revision=rev,
+                session, scope_a, require_index_change=False, source_id=src, revision=rev,
                 ingestion_connector=RagflowIngestionConnector(
                     _boundary(a["store"], inst, ds, cred),
                     transport=_FakeSyncTransport([
@@ -2457,13 +2461,13 @@ def test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recover
                         _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, src, rev, payload, instance_id=inst, status="0")]})
                     ])
                     b_holder["B"] = ragflow_sync.reconcile_document_index(
-                        session2, scope2, source_id=src, revision=rev,
+                        session2, scope2, require_index_change=False, source_id=src, revision=rev,
                         ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=b_tr),
                     )
                     return _sync_ok({"docs": [_remote_doc(a["store"], doc_id, ds, src, rev, payload, instance_id=inst, status="1")]})
 
             res_a = ragflow_sync.reconcile_document_index(
-                session, scope_a, source_id=src, revision=rev,
+                session, scope_a, require_index_change=False, source_id=src, revision=rev,
                 ingestion_connector=RagflowIngestionConnector(_boundary(a["store"], inst, ds, cred), transport=_InterleaveDisabledTransport()),
             )
             assert (b_holder["B"]["status"], b_holder["B"]["reason"], b_holder["B"]["index_state"], b_holder["B"]["parse_attempt"]) == ("FAILED", "REMOTE_DOCUMENT_DISABLED", "LAGGING", 1)
@@ -2502,7 +2506,7 @@ def test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recover
 
             # 後續新鮮合法對帳可復原至 INDEXED 並重新引用
             rec_c = ragflow_sync.reconcile_document_index(
-                session, scope_a, source_id=src, revision=rev,
+                session, scope_a, require_index_change=False, source_id=src, revision=rev,
                 ingestion_connector=RagflowIngestionConnector(
                     _boundary(a["store"], inst, ds, cred),
                     transport=_FakeSyncTransport([
@@ -2534,7 +2538,7 @@ def test_reconcile_version_guards_same_attempt_interleaved_reconcile_and_recover
 
             # 撤回目前 subTest 文件，避免影響下一組之 INDEX_LAG 驗證
             ragflow_sync.withdraw_source_document(
-                session, scope_a, source_id=src, revision=rev,
+                session, scope_a, require_index_change=False, source_id=src, revision=rev,
                 purpose="guest_terms", reason="cleanup between subtests",
                 ingestion_connector=RagflowIngestionConnector(
                     _boundary(a["store"], inst, ds, cred),
@@ -3683,7 +3687,7 @@ def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync
     )
     with pytest.raises(PermissionError):
         ragflow_sync.withdraw_source_document(
-            session, scope_a, source_id=src1, revision=rev1,
+            session, scope_a, require_index_change=False, source_id=src1, revision=rev1,
             purpose="guest_terms", reason="old cred must fail",
             ingestion_connector=old_ing, withdraw_governance=False,
         )
@@ -3695,7 +3699,7 @@ def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync
             credential_resolver=lambda _r: "ci-rotated-placeholder", transport=w1_tr,
         )
     w1_res = ragflow_sync.withdraw_source_document(
-        session, scope_a, source_id=src1, revision=rev1,
+        session, scope_a, require_index_change=False, source_id=src1, revision=rev1,
         purpose="guest_terms", reason="withdraw after rotation",
         ingestion_connector=w1_ing, withdraw_governance=False,
     )
@@ -3736,7 +3740,7 @@ def test_endpoint_immutability_fk_binding_rotation_migration_and_concurrent_sync
             credential_resolver=lambda _r: "ci-rotated-placeholder", transport=wp_tr,
         )
     wp_res = ragflow_sync.withdraw_source_document(
-        session, scope_a, source_id=src2, revision=rev2,
+        session, scope_a, require_index_change=False, source_id=src2, revision=rev2,
         purpose="guest_terms", reason="pending delete before migration",
         ingestion_connector=wp_ing, withdraw_governance=False,
     )
@@ -3874,7 +3878,7 @@ def test_v1_1_0_ingestion_status_lifecycle_reconcile_and_unknown_recovery(stores
     assert (sync1["status"], sync1["parse_state"], sync1["index_state"]) == ("SUCCEEDED", "SCHEDULED", "PENDING")
 
     rec1_ok = ragflow_sync.reconcile_document_index(
-        session, scope_a, source_id=src1, revision=rev1,
+        session, scope_a, require_index_change=False, source_id=src1, revision=rev1,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred, base_url=base_url),
             transport=_FakeSyncTransport([
@@ -3907,7 +3911,7 @@ def test_v1_1_0_ingestion_status_lifecycle_reconcile_and_unknown_recovery(stores
     # reconcile_document_index 遇官方 FAILED / STOPPED 同步回寫 parse_state='FAILED'
     for bad_status, exp_idx in (("FAILED", "FAILED"), ("STOPPED", "LAGGING")):
         rec_bad = ragflow_sync.reconcile_document_index(
-            session, scope_a, source_id=src1, revision=rev1,
+            session, scope_a, require_index_change=False, source_id=src1, revision=rev1,
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred, base_url=base_url),
                 transport=_FakeSyncTransport([
@@ -3967,7 +3971,7 @@ def test_v1_1_0_ingestion_status_lifecycle_reconcile_and_unknown_recovery(stores
     assert (r3_stopped["status"], r3_stopped["parse_state"]) == ("FAILED", "FAILED")
     r3_retry = ragflow_sync.sync_source_document(session, scope_a, ingestion_connector=ing3, **_kw(src3, rev3, aid3, ts3))
     assert (r3_retry["status"], r3_retry["parse_state"], r3_retry["parse_attempt"]) == ("SUCCEEDED", "SCHEDULED", 2)
-    r3_done = ragflow_sync.reconcile_document_index(session, scope_a, source_id=src3, revision=rev3, ingestion_connector=ing3)
+    r3_done = ragflow_sync.reconcile_document_index(session, scope_a, require_index_change=False, source_id=src3, revision=rev3, ingestion_connector=ing3)
     assert (r3_done["status"], r3_done["parse_state"], r3_done["index_state"]) == ("SUCCEEDED", "DONE", "INDEXED")
 
 
@@ -4035,7 +4039,7 @@ def test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_
         assert (init["status"], init["parse_state"], init["parse_attempt"]) == ("SUCCEEDED", "SCHEDULED", 1)
 
         rec_fail = ragflow_sync.reconcile_document_index(
-            session, scope_a, source_id=src, revision=rev,
+            session, scope_a, require_index_change=False, source_id=src, revision=rev,
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred, base_url=base_url),
                 transport=_FakeSyncTransport([
@@ -4046,7 +4050,7 @@ def test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_
         assert (rec_fail["index_state"], rec_fail["parse_state"], rec_fail["parse_attempt"]) == ("FAILED", "FAILED", 1)
 
         rec_unc = ragflow_sync.reconcile_document_index(
-            session, scope_a, source_id=src, revision=rev,
+            session, scope_a, require_index_change=False, source_id=src, revision=rev,
             ingestion_connector=RagflowIngestionConnector(
                 _boundary(a["store"], inst, ds, cred, base_url=base_url),
                 transport=_FakeSyncTransport([
@@ -4083,7 +4087,7 @@ def test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_
         **_kw(src2, rev2, aid2, ts2, trigger_parse=False),
     )
     rf0 = ragflow_sync.reconcile_document_index(
-        session, scope_a, source_id=src2, revision=rev2,
+        session, scope_a, require_index_change=False, source_id=src2, revision=rev2,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred, base_url=base_url),
             transport=_FakeSyncTransport([
@@ -4093,7 +4097,7 @@ def test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_
     )
     assert (rf0["parse_state"], rf0["parse_attempt"]) == ("FAILED", 0)
     rs0 = ragflow_sync.reconcile_document_index(
-        session, scope_a, source_id=src2, revision=rev2,
+        session, scope_a, require_index_change=False, source_id=src2, revision=rev2,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred, base_url=base_url),
             transport=_FakeSyncTransport([
@@ -4121,7 +4125,7 @@ def test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_
         **_kw(src3, rev3, aid3, ts3),
     )
     ragflow_sync.reconcile_document_index(
-        session, scope_a, source_id=src3, revision=rev3,
+        session, scope_a, require_index_change=False, source_id=src3, revision=rev3,
         ingestion_connector=RagflowIngestionConnector(
             _boundary(a["store"], inst, ds, cred, base_url=base_url),
             transport=_FakeSyncTransport([SyncHttpResponse(504, b"")]),
@@ -4137,7 +4141,7 @@ def test_consecutive_reconcile_uncertain_blocks_stale_failed_and_enforces_check_
                 assert req.method == "GET"
                 assert conn.info.transaction_status == TransactionStatus.IDLE
                 r_holder["R"] = ragflow_sync.reconcile_document_index(
-                    session2, scope2, source_id=src3, revision=rev3,
+                    session2, scope2, require_index_change=False, source_id=src3, revision=rev3,
                     ingestion_connector=RagflowIngestionConnector(
                         _boundary(a["store"], inst, ds, cred, base_url=base_url),
                         transport=_FakeSyncTransport([
@@ -4250,7 +4254,7 @@ def _publish(env, content: bytes, *, source_id: str | None = None, expected_revi
         env, content, _FakeSyncTransport([_sync_ok([{"id": doc_id}]), _sync_ok({"id": doc_id}), _sync_ok({})]),
         doc_id=doc_id, source_id=source_id, expected_revision=expected_revision)
     indexed = ragflow_sync.reconcile_document_index(
-        env.session, env.scope, source_id=doc.source_id, revision=doc.revision,
+        env.session, env.scope, require_index_change=False, source_id=doc.source_id, revision=doc.revision,
         ingestion_connector=_env_connector(env, _FakeSyncTransport([_sync_ok({"docs": [doc.remote]})])),
     )
     assert indexed["index_state"] == "INDEXED"
@@ -4280,7 +4284,7 @@ def _sync_row(env, doc):
 def _withdrawn_document(env) -> SimpleNamespace:
     doc = _publish(env, b"policy withdrawn after backup")
     result = ragflow_sync.withdraw_source_document(
-        env.session, env.scope, source_id=doc.source_id, revision=doc.revision, purpose="guest_terms",
+        env.session, env.scope, require_index_change=False, source_id=doc.source_id, revision=doc.revision, purpose="guest_terms",
         reason="停止適用", ingestion_connector=_env_connector(env, _FakeEngine(dict(doc.remote))),
     )
     assert result["index_state"] == "DELETED"
@@ -4453,7 +4457,7 @@ def test_superseded_version_cleanup_keeps_current_version_searchable(stores):
     engine = _FakeEngine(dict(old.remote), dict(current.remote))
 
     removed = ragflow_sync.withdraw_source_document(
-        session, env.scope, source_id=old.source_id, revision=old.revision, purpose="guest_terms",
+        session, env.scope, require_index_change=False, source_id=old.source_id, revision=old.revision, purpose="guest_terms",
         reason="已由新版取代", ingestion_connector=_env_connector(env, engine), withdraw_governance=False,
     )
     assert removed["index_state"] == "DELETED"
@@ -4470,7 +4474,7 @@ def test_superseded_version_cleanup_keeps_current_version_searchable(stores):
 
 def _withdraw(env, doc, transport) -> dict:
     return ragflow_sync.withdraw_source_document(
-        env.session, env.scope, source_id=doc.source_id, revision=doc.revision, purpose="guest_terms",
+        env.session, env.scope, require_index_change=False, source_id=doc.source_id, revision=doc.revision, purpose="guest_terms",
         reason="停止適用", ingestion_connector=_env_connector(env, transport))
 
 

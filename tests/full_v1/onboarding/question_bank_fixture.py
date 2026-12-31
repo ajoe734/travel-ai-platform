@@ -60,16 +60,10 @@ class Merchant(Store):
     def __init__(self):
         super().__init__(OnboardingDatabase())
         self.questions["ANSWERABLE", "breakfast"] = "早餐幾點開始？"
-        self.source = self.record(BREAKFAST, BREAKFAST_FACT)
-        self.upload(self.source)
-        self.target = dict(source_id=self.source, revision=1)
-        payload = self.payloads[self.source]
-        remote = self.case._remote_doc(
-            f"doc-{self.source}-1", **self.target, source_revision="etag-v1",
-            source_uri=payload.source_uri, source_hash=payload.source_hash, size=payload.content_size,
-            document_name=sync.build_remote_document_name(payload.document_name, self.case._op_key(**self.target)),
-        )
-        self.engine = unit._FakeEngine([remote])
+        self.engine = unit._FakeEngine([])
+        self.staged = set()
+        self.target = self.stage(BREAKFAST, BREAKFAST_FACT)
+        self.source = self.target["source_id"]
         self.connector = RagflowIngestionConnector(self.case._boundary(), transport=self.engine)
         self.resolved = []
         self.fail_next = False
@@ -79,8 +73,23 @@ class Merchant(Store):
         )
         self.api = Onboarding({}, question_bank=self.coordinator, ingestion_connector_for=self.resolve)
 
+    def stage(self, passages, *facts, revision=1, **options):
+        """登記、核准並上傳文件，停在等待對帳。"""
+        source = self.record(passages, *facts, revision=revision, **options)
+        self.upload(source, revision)
+        target, payload = dict(source_id=source, revision=revision), self.payloads[source]
+        remote = self.case._remote_doc(
+            f"doc-{source}-{revision}", **target, source_revision=f"etag-v{revision}",
+            service_id=self.services[source],
+            source_uri=payload.source_uri, source_hash=payload.source_hash, size=payload.content_size,
+            document_name=sync.build_remote_document_name(payload.document_name, self.case._op_key(**target)),
+        )
+        self.engine.docs[remote["id"]] = remote
+        self.staged.add((source, revision))
+        return target
+
     def resolve(self, tenant, source_id, revision):
-        assert (tenant, source_id, revision) == (self.tenant, self.source, 1)
+        assert tenant == self.tenant and (source_id, revision) in self.staged
         assert self.db.info.transaction_status.name == "IDLE"
         self.resolved.append((tenant, source_id, revision))
         return self.connector
@@ -89,19 +98,19 @@ class Merchant(Store):
         assert session is self.session and scope == self.scope
         assert self.db.info.transaction_status.name == "IDLE"
         assert bank_scope.channel == "LINE"
-        return self.observe
+        return lambda request: self.observe(request, bank_scope)
 
     def author(self, request):
         assert self.db.info.transaction_status.name == "IDLE" and self.db.revisions
         self.asked.append(request)
         return self.questions.get((request["kind"], request["topic"]), "有提供嬰兒用品嗎？")
 
-    def observe(self, request):
+    def observe(self, request, *scope):
         if self.fail_next:
             self.fail_next = False
             self.observed.append(request["query_id"])
             raise TimeoutError("合成檢索暫時無法使用")
-        return super().observe(request)
+        return super().observe(request, *scope)
 
     def read_text(self, source):
         assert self.db.info.transaction_status.name == "IDLE"

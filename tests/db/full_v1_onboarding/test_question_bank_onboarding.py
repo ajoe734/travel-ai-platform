@@ -139,6 +139,12 @@ def test_managed_onboarding_pg_replay_withdrawal_and_cross_tenant_isolation(stor
             connectors[shop.tenant, sid, rev] = connector
             result = command(shop, "RECONCILE_SOURCE", target)
             assert result["index_change"]["status"] == "MEASURED"
+        # 商家收到的補問只含本店來源識別，不含任何一店的原文與檔案位置。
+        merchant = command(shop, "REPLAY_SOURCE", target)["index_change"]["merchant"]
+        assert merchant["tenant_id"] == shop.tenant and merchant["questions"]
+        assert {s for q in merchant["questions"] for s in q["source_ids"]} <= {sid}
+        assert not any(text in str(merchant) for other in (north, south) for text in (
+            "gs://", *(p for source in other.texts.values() for p in source.passages)))
         assert shop.bank().tenant_id == shop.tenant and set(shop.bank().sources) == {sid}
         assert [row["question"] for row in shop.view()["can_answer"]] == ["早餐幾點開始？"]
         before = bank_events(shop), len(asked), len(shop.sent), len(reads)

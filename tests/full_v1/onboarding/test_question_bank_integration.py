@@ -9,6 +9,11 @@ from services.onboarding.question_bank import OnboardingQuestionBank
 from services.onboarding.service import Onboarding
 from services.source_context import question_bank as qb
 from tests.full_v1.onboarding.question_bank_fixture import Merchant, unit
+from tests.full_v1.source_context.test_question_bank import (
+    OTHER_BREAKFAST, OTHER_BREAKFAST_FACT, TRANSFER, TRANSFER_FACT,
+)
+
+DIVE = qb.BankScope("LINE", "dive-course", "zh-TW")
 
 
 @pytest.mark.parametrize("indexed", [False, True])
@@ -120,3 +125,69 @@ def test_low_level_change_never_silently_ignores_bank_options(options):
         with pytest.raises(ValueError, match="受管"):
             Onboarding({}).change(ctx, "LINE", 0, "START", services=["diving_school"], description="裝備", **options)
     assert not store.db.revisions and not store.db.verticals
+
+
+def start(store, bindings, **options):
+    """以受管解析器登記各文件的業態後開始導入。"""
+    store.api.source_resolver = lambda *_: tuple(
+        Source(Scope(store.tenant, store.tenant), ref, "etag-v1", unit.BASE_TIME.isoformat(), "LINE",
+               ReadState.READ, fields=("faq",), vertical=vertical) for ref, vertical in bindings.items())
+    return store.api.change_with_question_bank(
+        store.session, store.scope, "LINE", 0, "START", services=["lodging", "diving_school"],
+        description="潛水裝備", **options)
+
+
+def send(store, action, target, **args):
+    return store.api.change_with_question_bank(
+        store.session, store.scope, "LINE", 1, action, **target, **args)["source"]["index_change"]
+
+
+def test_withdrawing_an_unbound_document_retests_the_bank_it_started():
+    store = Merchant()
+    store.index(store.source)
+    refresh, = start(store, {}, vertical_key="diving_school")["question_bank_refresh"]
+    assert refresh["index_change"]["status"] == "MEASURED"
+    change = send(store, "WITHDRAW_SOURCE", store.target, reason="下架")
+    assert change and change["status"] == "MEASURED"
+    assert store.bank().business["key"] == "diving_school"
+    assert store.items("WITHDRAWN") and not store.items("ANSWERABLE")
+
+
+def test_requested_vertical_never_rebinds_a_bank_registered_to_another():
+    store = Merchant()
+    dive = store.stage(TRANSFER, TRANSFER_FACT, service=DIVE.service_id)
+    start(store, {store.source: "lodging", dive["source_id"]: "diving_school"})
+    for target in (store.target, dive):
+        assert send(store, "RECONCILE_SOURCE", target)["status"] == "MEASURED"
+    lodging = store.bank()
+    result = store.api.change_with_question_bank(
+        store.session, store.scope, "LINE", 1, "CONFIRM_VERTICAL", vertical="diving_school",
+        capacity_model="TIMESLOT", vertical_key="diving_school")
+    assert len(result["question_bank_refresh"]) == 2
+    assert store.bank().business == lodging.business and store.bank().items == lodging.items
+    assert (store.bank(DIVE).business["key"], store.bank(DIVE).business["revision"]) == ("diving_school", 2)
+
+
+def test_every_document_in_a_bank_uses_the_registered_vertical():
+    store = Merchant()
+    shared = store.stage(TRANSFER, TRANSFER_FACT)
+    start(store, {store.source: "lodging", shared["source_id"]: None})
+    for target in (store.target, shared):
+        change = send(store, "RECONCILE_SOURCE", target)
+        assert change and change["status"] == "MEASURED"
+        assert store.bank().business["key"] == "lodging"
+
+
+def test_documents_registered_to_different_verticals_never_share_a_bank():
+    store = Merchant()
+    other = store.stage(OTHER_BREAKFAST, OTHER_BREAKFAST_FACT)
+    start(store, {store.source: "lodging", other["source_id"]: "diving_school"})
+    assert send(store, "RECONCILE_SOURCE", store.target)["status"] == "MEASURED"
+    before, asked = store.bank(), len(store.asked)
+    change = send(store, "RECONCILE_SOURCE", other)
+    assert change == dict(status="VERTICAL_CONFLICT", retryable=False, bank_id=before.bank_id,
+                          refresh_status=None, measurement=None)
+    assert store.bank() == before and len(store.asked) == asked
+    # 撤回其中一份後，剩餘文件的業態明確，題庫恢復更新。
+    assert send(store, "WITHDRAW_SOURCE", other, reason="歸屬錯誤")["status"] == "UNCHANGED"
+    assert store.bank().business["key"] == "lodging"

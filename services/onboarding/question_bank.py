@@ -132,28 +132,10 @@ def _require_vertical_key(vertical_key: str, services: Sequence[str]) -> str:
 def _vertical_business(
     ctx: Any,
     progress: Progress,
-    vertical_key: str | None,
-    source_id: str | None,
+    target_vertical: str,
     topic_labels: Mapping[str, str] | None,
 ) -> dict[str, Any]:
     from services.onboarding import service as onboarding_service
-
-    if vertical_key is None:
-        if len(progress.services) == 1:
-            target_vertical = progress.services[0]
-        else:
-            matched = None
-            if isinstance(source_id, str) and source_id.strip():
-                matched = next(
-                    (s.vertical for s in progress.sources if s.ref == source_id and s.vertical is not None),
-                    None,
-                )
-            if matched is not None and matched in progress.services:
-                target_vertical = matched
-            else:
-                raise ValueError("多業態導入須明確指定 vertical_key")
-    else:
-        target_vertical = _require_vertical_key(vertical_key, progress.services)
 
     if target_vertical in BUILTIN_VERTICALS:
         version_no, config = 1, BUILTIN_VERTICALS[target_vertical]
@@ -217,6 +199,33 @@ class OnboardingQuestionBank:
             if other is not None and (self.author == other or model and model == _distinct_model_name(other)):
                 raise ValueError("標註與量測判定須獨立於出題模型")
 
+    def _bank_verticals(self, ctx, progress, bank_scope, source_id, revision, requested):
+        """同一範圍共用一份題庫，業態由範圍內全部有效文件決定，不隨本次通知的文件改變。
+
+        已登記的歸屬優先。沒有登記時依序採用指定業態、受管解析器、題庫原業態與唯一服務。
+        """
+        if requested is not None:
+            _require_vertical_key(requested, progress.services)
+        mappings = sync.list_indexed_sources(
+            ctx, bank_scope.retrieval(ctx), instance_id=self.instance_id, clock=self.clock)
+        # 最後一份文件撤回後沒有有效文件，改看本次通知的來源。
+        active = {m.source["id"]: m.revision for m in mappings} or {source_id: revision}
+        registered = {s.vertical for s in progress.sources if s.ref in active and s.vertical is not None}
+        if not registered and requested is None and self.vertical_resolver is not None:
+            registered = {self.vertical_resolver(ctx, dict(
+                tenant_id=ctx.tenant, source_id=ref, revision=rev, **vars(bank_scope))) for ref, rev in active.items()}
+            registered.discard(None)
+        if registered:
+            return {_require_vertical_key(v, progress.services) for v in registered}
+        if requested is not None:
+            return {requested}
+        previous = qb.load_bank(ctx, bank_scope).business
+        if previous is not None and previous["key"] in progress.services:
+            return {previous["key"]}
+        if len(progress.services) != 1:
+            raise ValueError("多業態導入須明確指定 vertical_key")
+        return set(progress.services)
+
     def __call__(self, session, scope, result, *, vertical_key=None, run_id=None):
         from .service import _load
 
@@ -239,10 +248,11 @@ class OnboardingQuestionBank:
                 # 索引可早於導入，START 會依已提交的來源紀錄補送。
                 return dict(status="ONBOARDING_NOT_STARTED", retryable=True, bank_id=None,
                             refresh_status=None, measurement=None)
-            if vertical_key is None and self.vertical_resolver is not None:
-                vertical_key = self.vertical_resolver(ctx, dict(
-                    tenant_id=ctx.tenant, source_id=source_id, revision=revision, **vars(bank_scope)))
-            business = _vertical_business(ctx, progress, vertical_key, source_id, self.topic_labels)
+            verticals = self._bank_verticals(ctx, progress, bank_scope, source_id, revision, vertical_key)
+            if len(verticals) > 1:
+                return dict(status="VERTICAL_CONFLICT", retryable=False, bank_id=bank_scope.bank_id(ctx.tenant),
+                            refresh_status=None, measurement=None)
+            business = _vertical_business(ctx, progress, *verticals, self.topic_labels)
 
         sync._assert_session_connection_idle(session)
         if callable(run_id):
@@ -259,4 +269,8 @@ class OnboardingQuestionBank:
             session, scope, business=business, read_text=self.read_text, author=self.author,
             label=self.label, run_id=run_id, clock=self.clock, instance_id=self.instance_id, **observer,
         )
-        return hook(result)
+        change = hook(result)
+        with session.command(scope) as ctx:
+            merchant = qb.merchant_projection(
+                ctx, bank_scope, business=business, instance_id=self.instance_id, clock=self.clock)
+        return dict(change, merchant=merchant)

@@ -132,6 +132,7 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
         sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
                                         "dev-traveler": traveler, "dev-no-scope": no_scope}),
         # 與受管入口共用 StoreServices 驗證，掛載協作器不會賦予合成登入寫入權。
+        # 未提供協作器時，已有索引的導入以及來源索引、撤回與重播一律回 422，不會略過題庫通知。
         organization_id=organization, onboarding=onboarding if onboarding is not None else Onboarding({}),
         booking=bookings, refunds=refunds, journey=journey,
         reporting={tenant: ReportingScope(store["case"], "UTC")} if store_label else None,

@@ -1400,6 +1400,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=1,
             ingestion_connector=rec_ing,
             now=BASE_TIME,
@@ -1471,6 +1472,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=1,
             purpose="guest_terms",
             reason="政策撤回",
@@ -1497,6 +1499,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=1,
             ingestion_connector=rec_ing,
             now=BASE_TIME,
@@ -1580,6 +1583,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=self.source_id,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=bad_ing,
                     now=BASE_TIME,
@@ -1589,6 +1593,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=self.source_id,
+                    require_index_change=False,
                     revision=1,
                     purpose="guest_terms",
                     reason="test",
@@ -1674,6 +1679,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 self.session_a,
                 self.scope_a,
                 source_id=self.source_id,
+                require_index_change=False,
                 revision=1,
                 ingestion_connector=RagflowIngestionConnector(
                     self._boundary(), transport=_SyncFakeTransport([_sync_ok({"docs": [bad_doc]})])
@@ -1703,6 +1709,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(), transport=_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc()]})])
@@ -1735,6 +1742,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -1795,6 +1803,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=2,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -1809,6 +1818,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=2,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -1978,6 +1988,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=2,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -2497,6 +2508,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=1,
             purpose="guest_terms",
             reason="撤回來源",
@@ -2914,6 +2926,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                         outer_session,
                         outer_scope,
                         source_id=src2,
+                        require_index_change=False,
                         revision=1,
                         ingestion_connector=RagflowIngestionConnector(
                             boundary, transport=_SyncFakeTransport([_sync_ok({"docs": [remote_doc_2]})])
@@ -3519,6 +3532,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src_web,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(), transport=_SyncFakeTransport([_sync_ok({"docs": [bad_doc]})])
@@ -3534,6 +3548,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_web,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(), transport=_SyncFakeTransport([_sync_ok({"docs": [ok_web_doc]})])
@@ -3569,6 +3584,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_web,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=_SyncFakeTransport([])),
             now=BASE_TIME,
@@ -3831,7 +3847,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             return resp
 
         tr_c.send = _hook_c
-        rR = ragflow_sync.reconcile_document_index(self.session_a, self.scope_a, source_id=src_c, revision=1, ingestion_connector=ing_c, now=BASE_TIME)
+        rR = ragflow_sync.reconcile_document_index(self.session_a, self.scope_a, require_index_change=False, source_id=src_c, revision=1, ingestion_connector=ing_c, now=BASE_TIME)
         self.assertEqual((obs_c["B"]["parse_state"], obs_c["B"]["parse_attempt"]), ("FAILED", 1))
         self.assertEqual((obs_c["C"]["parse_state"], obs_c["C"]["parse_attempt"]), ("UNKNOWN", 2))
         self.assertEqual((rR["status"], rR["reason"], rR["parse_state"], rR["parse_attempt"], rR["index_state"]), ("UNKNOWN", "STALE_RESULT_IGNORED", "UNKNOWN", 2, "LAGGING"))
@@ -3874,6 +3890,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_c,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -3899,6 +3916,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_c,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -3924,7 +3942,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         ing_d1 = RagflowIngestionConnector(self._boundary(), transport=tr_d1)
         d1_u = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_d1, **kw_d1)
         self.assertEqual((d1_u["status"], d1_u["parse_state"], d1_u["parse_attempt"]), ("UNKNOWN", "UNKNOWN", 1))
-        d1_f = ragflow_sync.reconcile_document_index(self.session_a, self.scope_a, source_id=src_d1, revision=1, ingestion_connector=ing_d1, now=BASE_TIME)
+        d1_f = ragflow_sync.reconcile_document_index(self.session_a, self.scope_a, require_index_change=False, source_id=src_d1, revision=1, ingestion_connector=ing_d1, now=BASE_TIME)
         self.assertEqual((d1_f["status"], d1_f["parse_state"], d1_f["parse_attempt"], d1_f["index_state"]), ("SUCCEEDED", "FAILED", 1, "FAILED"))
         d1_ok = ragflow_sync.sync_source_document(self.session_a, self.scope_a, ingestion_connector=ing_d1, **kw_d1)
         self.assertEqual((d1_ok["status"], d1_ok["parse_state"], d1_ok["parse_attempt"], d1_ok["index_state"], d1_ok["operation_key"]), ("SUCCEEDED", "SCHEDULED", 2, "PENDING", d1_u["operation_key"]))
@@ -4034,6 +4052,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(),
@@ -4059,6 +4078,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                         self.session_a,
                         self.scope_a,
                         source_id=_src,
+                        require_index_change=False,
                         revision=1,
                         ingestion_connector=_ing,
                         now=BASE_TIME,
@@ -4070,6 +4090,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=ing,
                     now=BASE_TIME,
@@ -4098,6 +4119,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(),
@@ -4124,6 +4146,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(),
@@ -4230,6 +4253,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_sync,
+            require_index_change=False,
             revision=1,
             ingestion_connector=ing_sync,
             now=BASE_TIME,
@@ -4580,6 +4604,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 self.session_a,
                 self.scope_a,
                 source_id=self.source_id,
+                require_index_change=False,
                 revision=1,
                 purpose="guest_terms",
                 reason="forged endpoint",
@@ -4610,6 +4635,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=self.source_id,
+                    require_index_change=False,
                     revision=1,
                     purpose="guest_terms",
                     reason="tampered mapping",
@@ -4621,6 +4647,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=self.source_id,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=repl_ing,
                     now=BASE_TIME,
@@ -4699,6 +4726,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 self.session_a,
                 self.scope_a,
                 source_id=self.source_id,
+                require_index_change=False,
                 revision=1,
                 purpose="guest_terms",
                 reason="old cred blocked",
@@ -4733,6 +4761,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=self.source_id,
+            require_index_change=False,
             revision=1,
             purpose="guest_terms",
             reason="withdraw on original endpoint",
@@ -4818,6 +4847,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_u,
+            require_index_change=False,
             revision=1,
             purpose="guest_terms",
             reason="withdraw unknown",
@@ -5128,6 +5158,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_ok,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5170,6 +5201,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src_ok,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(), transport=_SyncFakeTransport([_sync_ok({"docs": [bad_doc]})])
@@ -5330,6 +5362,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src_idx,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(),
@@ -5371,6 +5404,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src_leg,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(),
@@ -5387,6 +5421,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_leg,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5462,6 +5497,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(),
@@ -5476,6 +5512,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(),
@@ -5509,6 +5546,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_504,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5522,6 +5560,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_504,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5552,6 +5591,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                         self.session_a,
                         self.scope_a,
                         source_id=src,
+                        require_index_change=False,
                         revision=1,
                         ingestion_connector=RagflowIngestionConnector(
                             self._boundary(),
@@ -5584,6 +5624,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                         self.session_a,
                         self.scope_a,
                         source_id=src,
+                        require_index_change=False,
                         revision=1,
                         ingestion_connector=RagflowIngestionConnector(
                             self._boundary(),
@@ -5611,6 +5652,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_dis,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5624,6 +5666,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_dis,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5653,6 +5696,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(
                         self._boundary(),
@@ -5683,6 +5727,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_f0,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5697,6 +5742,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_f0,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5732,6 +5778,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     self.session_a,
                     self.scope_a,
                     source_id=src,
+                    require_index_change=False,
                     revision=1,
                     ingestion_connector=RagflowIngestionConnector(self._boundary(), transport=_SyncFakeTransport([resp])),
                     now=BASE_TIME,
@@ -5765,13 +5812,13 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 obs_c1["done"] = True
                 tr_c1.send = orig_send_c1
                 obs_c1["R2"] = ragflow_sync.reconcile_document_index(
-                    self.session_a, self.scope_a, source_id=src_c1, revision=1, ingestion_connector=ing_c1, now=BASE_TIME
+                    self.session_a, self.scope_a, require_index_change=False, source_id=src_c1, revision=1, ingestion_connector=ing_c1, now=BASE_TIME
                 )
             return resp
 
         tr_c1.send = _hook_c1
         r_c1 = ragflow_sync.reconcile_document_index(
-            self.session_a, self.scope_a, source_id=src_c1, revision=1, ingestion_connector=ing_c1, now=BASE_TIME
+            self.session_a, self.scope_a, require_index_change=False, source_id=src_c1, revision=1, ingestion_connector=ing_c1, now=BASE_TIME
         )
         self.assertEqual((obs_c1["R2"]["index_state"], obs_c1["R2"]["parse_state"], obs_c1["R2"]["parse_attempt"]), ("LAGGING", "UNKNOWN", 1))
         self.assertEqual((r_c1["reason"], r_c1["parse_state"], r_c1["parse_attempt"]), ("STALE_RESULT_IGNORED", "UNKNOWN", 1))
@@ -5795,6 +5842,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             self.session_a,
             self.scope_a,
             source_id=src_c2,
+            require_index_change=False,
             revision=1,
             ingestion_connector=RagflowIngestionConnector(
                 self._boundary(),
@@ -5816,7 +5864,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                 obs_c2["done"] = True
                 tr_c2.send = orig_send_c2
                 obs_c2["R"] = ragflow_sync.reconcile_document_index(
-                    self.session_a, self.scope_a, source_id=src_c2, revision=1, ingestion_connector=ing_c2, now=BASE_TIME
+                    self.session_a, self.scope_a, require_index_change=False, source_id=src_c2, revision=1, ingestion_connector=ing_c2, now=BASE_TIME
                 )
             return resp
 
@@ -5842,7 +5890,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "on_index_change"):
             ragflow_sync.reconcile_document_index(
                 session, self.scope_a, source_id=self.source_id, revision=1,
-                ingestion_connector=self._connector(transport), require_index_change=True,
+                ingestion_connector=self._connector(transport),
             )
         self.assertEqual(transport.requests, [])
 
@@ -5852,7 +5900,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "on_index_change"):
             ragflow_sync.withdraw_source_document(
                 session, self.scope_a, source_id=self.source_id, revision=1, purpose="guest_terms",
-                reason="停止適用", ingestion_connector=self._connector(transport), require_index_change=True,
+                reason="停止適用", ingestion_connector=self._connector(transport),
             )
         self.assertEqual(transport.requests, [])
 
@@ -5910,12 +5958,12 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         self._sync(self._seed_approval(), _SyncFakeTransport(
             [_sync_ok([{"id": "doc-a-1"}]), _sync_ok({"id": "doc-a-1"}), _sync_ok({})]))
         indexed = ragflow_sync.reconcile_document_index(
-            self.session_a, self.scope_a, source_id=self.source_id, revision=1, now=BASE_TIME,
+            self.session_a, self.scope_a, require_index_change=False, source_id=self.source_id, revision=1, now=BASE_TIME,
             ingestion_connector=self._connector(_SyncFakeTransport([_sync_ok({"docs": [self._remote_doc()]})])),
         )
         self.assertEqual(indexed["index_state"], "INDEXED")
         withdrawn = ragflow_sync.withdraw_source_document(
-            self.session_a, self.scope_a, source_id=self.source_id, revision=1, purpose="guest_terms",
+            self.session_a, self.scope_a, require_index_change=False, source_id=self.source_id, revision=1, purpose="guest_terms",
             reason="政策撤回", ingestion_connector=self._connector(_FakeEngine([self._remote_doc()])),
             withdraw_governance=False,
         )
@@ -6109,7 +6157,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
         engine = _FakeEngine([self._remote_doc()])
         engine.delete_fails_silently = True
         withdrawn = ragflow_sync.withdraw_source_document(
-            self.session_a, self.scope_a, source_id=self.source_id, revision=1, purpose="guest_terms",
+            self.session_a, self.scope_a, require_index_change=False, source_id=self.source_id, revision=1, purpose="guest_terms",
             reason="政策撤回", ingestion_connector=self._connector(engine), withdraw_governance=False)
         self.assertEqual((withdrawn["index_state"], withdrawn["deleted"], withdrawn["retryable"]),
                          ("WITHDRAW_PENDING", False, True))
@@ -6499,7 +6547,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
 
     def _withdraw(self, transport) -> dict:
         return ragflow_sync.withdraw_source_document(
-            self.session_a, self.scope_a, source_id=self.source_id, revision=1, purpose="guest_terms",
+            self.session_a, self.scope_a, require_index_change=False, source_id=self.source_id, revision=1, purpose="guest_terms",
             reason="政策撤回", ingestion_connector=self._connector(transport), withdraw_governance=False)
 
     def _retry_delete(self, transport) -> dict:

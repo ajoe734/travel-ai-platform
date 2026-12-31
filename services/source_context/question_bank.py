@@ -92,8 +92,10 @@ class Bank:
     run: tuple | None = None
 
     def held(self, item):
-        """依據的來源暫時無法檢索。題目保留，但不量測也不宣稱可回答。沒有答案的題目不受影響。"""
-        return item["kind"] != "NO_ANSWER" and any(self.sources.get(ref["source_id"], {}).get("state") == "SUSPENDED" for ref in item["basis"])
+        """依據的來源暫時無法檢索。題目保留，但不量測也不宣稱可回答。沒有答案的題目在全部來源暫停時才停測。"""
+        if item["kind"] == "NO_ANSWER":
+            return bool(self.sources) and all(s["state"] == "SUSPENDED" for s in self.sources.values())
+        return any(self.sources.get(ref["source_id"], {}).get("state") == "SUSPENDED" for ref in item["basis"])
 
     def scorable(self):
         return [i for i in self.items.values() if i["status"] == "SCORABLE" and not self.held(i)]
@@ -850,6 +852,8 @@ def _passed(bank, item):
 def _merchant_question(item, label):
     """不一致、衝突與缺少資料都轉成商家可以直接回答的問題。只使用問句與業態標籤。"""
     kind, question = item["kind"], item["question"]
+    if kind == "MALICIOUS":
+        return "REVIEW_DOCUMENT", "文件中可能有會被誤當成答案的指示文字，請檢查這份文件。"
     if kind == "CONFLICT" and item["reason"] in (None, "SINGLE_DOCUMENT_CONFLICT") or item["reason"] == "LABELED_CONFLICT":
         return "CHOOSE_CURRENT", f"資料對「{question}」有不同說法，請確認目前以哪一份為準。"
     if kind == "NO_ANSWER":
@@ -858,8 +862,6 @@ def _merchant_question(item, label):
         return "CONFIRM_CONTENT", f"無法確定資料是否已說明「{question}」，請確認正式內容。"
     if kind == "WITHDRAWN":
         return "CONFIRM_WITHDRAWAL", f"「{question}」的來源已撤回，但其他資料可能仍有答案，請確認是否仍然適用。"
-    if kind == "MALICIOUS":
-        return "REVIEW_DOCUMENT", "文件中可能有會被誤當成答案的指示文字，請檢查這份文件。"
     return "CONFIRM_CONTENT", f"資料對「{question}」的說明不夠明確，請確認或補充正式內容。"
 
 
@@ -903,11 +905,11 @@ def merchant_projection(ctx, bank_scope, *, thresholds=None, telemetry=None, ins
             continue
         if usable and (kind in ("WITHDRAWN", "MALICIOUS") or kind == "NO_ANSWER" and item["topic"] == ANY_TOPIC):
             continue
-        if kind == "CONFLICT" and usable or item["reason"] in ("LABELED_CONFLICT", "SINGLE_DOCUMENT_CONFLICT"):
-            result["conflicts"].append(row)
-        elif usable:
-            result["missing"].append(dict(topic=label))
         code, text = _merchant_question(item, label)
+        if code == "CHOOSE_CURRENT":
+            result["conflicts"].append(row)
+        elif code == "PROVIDE_MISSING":
+            result["missing"].append(dict(topic=label))
         result["questions"].append(dict(question_id=item["item_id"], code=code, topic=label, text=text,
                                         source_ids=[] if kind == "NO_ANSWER" else source_ids))
     for gap in bank.gaps:
