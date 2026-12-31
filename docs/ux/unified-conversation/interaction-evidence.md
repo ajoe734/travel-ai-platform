@@ -86,6 +86,23 @@
   - 靜態檢查：`node --check`（12 檔）、`py_compile`（5 檔）、`validate_repository.py`（12 原檔、1737 連結、5 JS）、`check_secret_hygiene.py`、`git diff --check origin/dev`（移除末尾多餘空行後退出碼 0）。
   - **未驗／另卡／外部條件**：隔離 PG 16 與三瀏覽器 Playwright（`ci-full`，因 VM 限制未在本機執行，待 Claude 新 SHA 獨審核准後觸發）、自動題庫與來源撤回（`FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`）、實體手機與具名設計審查（外部收據）。
 
+### `43d1c350` hosted `ci-full` `workbench-api-browser` 退修分析與修正
+
+- **CI 判讀（PR `#643`，PR head SHA `43d1c350a350d56393e79d6e0f38922cc47e8bff`，實際合併檢出 SHA `1790985f8624aba7fa9a4e3497f798ae3679cb2d`）**：
+  - `Repository validation` run `52958812892`/1：**SUCCESS**（`validate` job `163966315673`、`db-migration-lifecycle` job `163966315504`、`db-repository-tests` job `163966315402` 全為 `SUCCESS`）。
+  - `Workbench browser` run `52958812904`/1：**FAILURE**
+    - `workbench-browser`（job `163966315319`）：**SUCCESS**（三引擎各 21 例，共 63/63）。
+    - `workbench-api-browser`（job `163966315713`）：步驟 9（`Run API browser cases`）與步驟 10（`Require every API case`）**FAILURE**。artifact `workbench-api-browser-52958812904-1/results.json` 統計：`expected: 96`、`unexpected: 6`、`flaky: 0`、`skipped: 0`（102/102 實跑、0 漏跑／0 略過；失敗為 `chromium`/`firefox`/`webkit` 的 `FLOW-01` 與 `chromium-touch`/`firefox-touch`/`webkit-touch` 的 `TOUCH-FLOW`）。步驟 10 依同一份 `results.json` 因該 6 筆 `unexpected (failed)` 失敗，無缺項。
+    - **首錯與同類問題**：6 筆全數失敗於 `tests/full_v1_browser/api.spec.mjs:1262`（`merchantControls`）：斷言期待 `'WEB · 第 0 版'`，實際畫面渲染 `'目前渠道　網站 · 第 0 版'`（`clients/full_v1/onboarding.mjs:4,241` 已將 `WEB` 對映為 `'網站'`、`DIRECT` 對映為 `'直營'`、`EMAIL` 對映為 `'電子郵件'`）。同類缺陷位於第 1267 行（`'WEB · 第 1 版'`，實際應為 `'網站 · 第 1 版'`）。
+    - **已確認通過段**：在 CI `52958812904` 失敗點 `:1262` 之前，初始 `QUOTE` 來源版本匯出、3 筆 `guest_terms` 責任與衝突資料、`viewer`／`operator`／`reader` RBAC 與 `403`、商家三組設定、`DIRECT`／`LINE` `START` 與 `CONFIRM_VERTICAL`、320px 窄屏觸控與桌面鍵盤操作皆在 6 個瀏覽器專案全數通過；本機以正式 `create_application` + `Onboarding` + `thread-workbench.mjs` + `onboarding.mjs` 記憶體 WSGI+DOM 重放 `:1262–1388`（`WEB` `START`、`DIRECT` `SYNC_VERTICAL`、`UNDERSTAND`、`CONFIRM`、F6 舊版 `ADVANCE` → `導入版本已變更` + `recheck`、舊版 `400`、未配置 `SOURCE`/`RECONCILE_SOURCE` `422`、`cut('commands')` → `無法從最新狀態判定上次操作是否生效` 且無 `#resend-store-btn`、`facts` 修訂與業態版本）全部通過。產品碼（`clients/full_v1/*`、`services/*`）無需變動。
+- **本輪修改（未放寬斷言、未改頂層測試數 32）**：
+  - `tests/full_v1_browser/api.spec.mjs`（`merchantControls`）：修正 `:1262`（`'網站 · 第 0 版'`）、`:1267`（`'網站 · 第 1 版'`）；並將同函式內 `:1187`／`:1200`／`:1312`／`:1341`／`:1354` 由僅檢查 `'第 N 版'` 收緊為 `'直營 · 第 N 版'`，於切回 `DIRECT`（`:1282` 後）補上 `'直營 · 第 1 版'`。
+  - `tests/full_v1_interaction/application.mjs`（`exerciseOnboarding` `mode === 'matrix'`）：補齊 `目前渠道　直營 · 第 0/1 版`、`目前渠道　LINE · 第 0/1 版`、`目前渠道　網站 · 第 0/1 版`（並斷言不含 `'WEB · 第 0/1 版'`）、`目前渠道　電子郵件 · 第 0/1 版` 回歸檢查。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `43d1c350` 重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `52958812904` 步驟 9/10 `FLOW-01`／`TOUCH-FLOW` 失敗（6/102） | `tests/full_v1_browser/api.spec.mjs`（`merchantControls`）、`tests/full_v1_interaction/application.mjs`（`exerciseOnboarding[matrix]`）；對照 `clients/full_v1/onboarding.mjs:4,241` | `43d1c350` hosted `results.json` 6 筆失敗於 `:1262`（期待 `WEB · 第 0 版`，實收 `目前渠道　網站 · 第 0 版`）；本機 WSGI+DOM 重放確認修正後 `:1262–1388` 全過（`NODE RC: 0`、`ALL_STEPS_PASSED`）；`git grep -n "WEB · 第\|DIRECT · 第\|EMAIL · 第\|VOICE · 第\|OTA · 第" tests/full_v1_browser/` 無命中 | 本機靜態檢查：`node --check` 12 檔、`py_compile` 5 檔、`api.spec.mjs` 頂層 `test(` = **32**（退出碼 0）；Suite 1（`tests/full_v1/onboarding` + `test_node_tap.py` + `test_client.py`）：**223 passed, 59 warnings**（退出碼 0，16.92s；`interaction` **91/91**、`thread_timeline` **31/31**、`thread_workbench_dom` **89/89**、`workbench_decisions` **222/222**）；Suite 2（商家三組、選店、題庫接線、recovery、voice 回歸）：**232 passed, 17 warnings**（退出碼 0，8.21s）；`validate_repository.py`（12 原檔、1737 連結、5 JS）、`check_secret_hygiene.py`、`git diff --check origin/dev`（均退出碼 0） | 本機未實跑隔離 PG 16 與三瀏覽器 Playwright（VM 限制，待 Claude 獨審新 SHA 核准後由 `ci-full` 實跑）；自動題庫／來源撤回（`FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`）、實體手機與具名設計審查屬他卡或外部條件 |
+
 ## FV1-UI-MERCHANT-DEV-6 商家工作台設定、渠道連線與持續授權接線
 
 基線：`origin/dev` `2a252b73`（含 `#639` 據點三組受管 HTTP 與交易契約、`#638` 移除模擬審核入口、`#630` 瀏覽器鎖順序修復、`#612` 旅客單一入口、`#603` 工作台內容、`#598` 單一工作台、`#539` 同源隔離登入、`#523` 重繪與原鍵查核）。

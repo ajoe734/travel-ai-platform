@@ -1042,10 +1042,12 @@ async function exerciseOnboarding({ mode }) {
   }
   if (mode === 'matrix') {
     // G1: DIRECT starts dive (equipment), confirms v2; WEB starts dive with new keyword (certification).
+    assert.ok(html().includes('目前渠道　直營 · 第 0 版'));
     x.input('custom-service', 'dive');
     x.input('service-description', '潛水裝備');
     check('work-faq');
     await change('START', 'DIRECT', 1);
+    assert.ok(html().includes('目前渠道　直營 · 第 1 版'));
     assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
     assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
     for (const absent of ['policy', 'booking', 'payment', 'refund']) {
@@ -1053,10 +1055,12 @@ async function exerciseOnboarding({ mode }) {
     }
     // G2(a) DRAFT stage: LINE with no keywords inherits equipment into work & questions_to_ask.
     await load('LINE');
+    assert.ok(html().includes('目前渠道　LINE · 第 0 版'));
     x.input('custom-service', 'dive');
     x.input('service-description', '潛水活動');
     check('work-faq');
     await change('START', 'LINE', 1);
+    assert.ok(html().includes('目前渠道　LINE · 第 1 版'));
     assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
     assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
     assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'equipment' && q.reason === 'MISSING'), true);
@@ -1071,10 +1075,14 @@ async function exerciseOnboarding({ mode }) {
     assert.match(html(), /已確認業態/);
     // G1: WEB starts dive with new keyword certification -> succeeds, does not add certification.
     await load('WEB');
+    assert.ok(html().includes('目前渠道　網站 · 第 0 版'));
+    assert.equal(html().includes('WEB · 第 0 版'), false);
     x.input('custom-service', 'dive');
     x.input('service-description', '潛水裝備與證照');
     check('work-faq');
     await change('START', 'WEB', 1);
+    assert.ok(html().includes('目前渠道　網站 · 第 1 版'));
+    assert.equal(html().includes('WEB · 第 1 版'), false);
     assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
     assert.equal(ui.state.data.verticals.dive.version, 'v2');
     assert.equal(ui.state.data.verticals.dive.status, 'CONFIRMED');
@@ -1084,10 +1092,12 @@ async function exerciseOnboarding({ mode }) {
     assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'certification'), false);
     // G2(a) CONFIRMED stage: EMAIL with no keywords inherits equipment into work & questions_to_ask.
     await load('EMAIL');
+    assert.ok(html().includes('目前渠道　電子郵件 · 第 0 版'));
     x.input('custom-service', 'dive');
     x.input('service-description', '潛水活動');
     check('work-faq');
     await change('START', 'EMAIL', 1);
+    assert.ok(html().includes('目前渠道　電子郵件 · 第 1 版'));
     assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
     assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
     assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'equipment' && q.reason === 'MISSING'), true);
