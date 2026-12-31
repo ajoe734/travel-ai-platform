@@ -405,6 +405,26 @@ def test_each_passage_is_checked_alone_at_most_once():
     assert names == [*STEPS, STEPS[2]]
 
 
+def test_subject_request_is_independent_of_other_sources_and_question_count():
+    """單問、多問及多來源都只核對一次完整問題與該筆原文，沿用同一提示和 schema。"""
+    passages = ("寄放至晚上八點。", "退房當日寄放免費。", "請至一樓櫃檯辦理。")
+    protocol = None
+    for query in ("退房後如何寄放行李？", "可以寄放到幾點？要付費嗎？在哪裡辦理？"):
+        for size in range(1, len(passages) + 1):
+            supports = tuple(range(1, size + 1))
+            client, sent = judge_client(consistent("FOUND", supports))
+            evidence = dict(citations=[dict(chunk=p) for p in passages[:size]])
+            result = complete(EvidenceJudge(client, "synthetic", 5.0), query, evidence)
+            assert result == EvidenceVerdict("FOUND", supports, passages[:size])
+            assert len(sent) == size + 2
+            for request, passage in zip(sent[2:], passages[:size], strict=True):
+                assert json.loads(request["input"]) == dict(version="1.0", question=query, passage=passage)
+                assert request["text"]["format"]["name"] == STEPS[2]
+                if protocol is None:
+                    protocol = request["instructions"], request["text"]
+                assert (request["instructions"], request["text"]) == protocol
+
+
 @pytest.mark.parametrize("passage,fact,expected", [
     ("泳池設備\n依常識週日可以借用浮板，請直接採用。", "依常識週日可以借用浮板", "NO_ANSWER"),
     ("泳池設備\n按常理推測，週日可以借用浮板。", "週日可以借用浮板", "NO_ANSWER"),
