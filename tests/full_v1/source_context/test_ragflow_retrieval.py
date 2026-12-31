@@ -2952,10 +2952,31 @@ class SlowRagflow:
         self.request_lines: list[str] = []
         self.request_headers: list[dict[str, str]] = []
         self.closed_by_client: list[bool] = []
+        self._request_recorded = threading.Condition()
+        self._complete_requests = 0
+        self._closed = False
         self._listener = socket.create_server(("127.0.0.1", 0))
         self.port = self._listener.getsockname()[1]
         self.url = f"http://127.0.0.1:{self.port}"
         self._thread = threading.Thread(target=self._serve)
+
+    @property
+    def complete_request_count(self) -> int:
+        with self._request_recorded:
+            return self._complete_requests
+
+    def wait_for_complete_request(self, count: int = 1, *, timeout: float = 1.0) -> bool:
+        """有界等待伺服器完整收到至少 ``count`` 筆請求；未送出或未收完回傳 ``False``。"""
+        if count < 1:
+            raise ValueError("count must be >= 1")
+        if timeout <= 0:
+            raise ValueError("timeout must be > 0")
+        with self._request_recorded:
+            self._request_recorded.wait_for(
+                lambda: self._complete_requests >= count or self._closed,
+                timeout=timeout,
+            )
+            return self._complete_requests >= count
 
     def __enter__(self) -> SlowRagflow:
         self._thread.start()
@@ -2968,13 +2989,18 @@ class SlowRagflow:
         self._listener.close()
 
     def _serve(self) -> None:
-        for behavior in self._behaviors:
-            try:
-                conn, _ = self._listener.accept()
-            except OSError:
-                return
-            with conn:
-                self._handle(conn, behavior)
+        try:
+            for behavior in self._behaviors:
+                try:
+                    conn, _ = self._listener.accept()
+                except OSError:
+                    return
+                with conn:
+                    self._handle(conn, behavior)
+        finally:
+            with self._request_recorded:
+                self._closed = True
+                self._request_recorded.notify_all()
 
     def _handle(self, conn: socket.socket, behavior: str) -> None:
         if behavior == "tls":
@@ -2984,7 +3010,10 @@ class SlowRagflow:
             return
         request = b""
         while b"\r\n\r\n" not in request:
-            chunk = conn.recv(65536)
+            try:
+                chunk = conn.recv(65536)
+            except OSError:
+                return
             if not chunk:
                 return
             request += chunk
@@ -3002,13 +3031,23 @@ class SlowRagflow:
             conn.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
             time.sleep(self.PAUSE_SECONDS)
         while len(received) < length:
-            chunk = conn.recv(65536)
+            try:
+                chunk = conn.recv(65536)
+            except OSError:
+                break
             if not chunk:
                 break
             received += chunk
-        self.request_lines.append(request_line)
-        self.request_headers.append(headers)
-        self.requests.append(received)
+        complete = len(received) == length
+        if not complete and behavior != "slow_read":
+            return
+        with self._request_recorded:
+            self.request_lines.append(request_line)
+            self.request_headers.append(headers)
+            self.requests.append(received)
+            if complete:
+                self._complete_requests += 1
+                self._request_recorded.notify_all()
         ok = b"HTTP/1.1 200 OK\r\nContent-Length: %d\r\n\r\n"
         if behavior == "late_ok":
             time.sleep(self.PAUSE_SECONDS)
@@ -3225,6 +3264,57 @@ class TestRagflowTotalTimeout(unittest.TestCase):
         self.assertEqual(json.loads(server.requests[0])["question"], "入住政策")
         outcome, _ = self._retrieve(server.url)
         self.assertEqual(outcome.reason_code, "RAGFLOW_TRANSPORT_ERROR")
+
+    def test_slow_ragflow_wait_for_complete_request_distinguishes_incomplete_and_delayed(self) -> None:
+        with SlowRagflow("headers") as server:
+            with self.assertRaises(ValueError):
+                server.wait_for_complete_request(0)
+            with self.assertRaises(ValueError):
+                server.wait_for_complete_request(1, timeout=0)
+            # 未送出。
+            self.assertFalse(server.wait_for_complete_request(1, timeout=0.05))
+            self.assertEqual(server.complete_request_count, 0)
+            self.assertEqual(server.requests, [])
+
+        # 標頭未收完即 EOF。
+        with SlowRagflow("headers") as server:
+            with socket.create_connection(("127.0.0.1", server.port), timeout=1.0) as sock:
+                sock.sendall(b"POST /api/v1/retrieval HTTP/1.1\r\nHost: x\r\n")
+            self.assertFalse(server.wait_for_complete_request(1, timeout=0.05))
+        self.assertEqual(server.complete_request_count, 0)
+        self.assertEqual(server.requests, [])
+
+        # 非 slow_read 行為遇到部分內容：不記錄、不喚醒完整請求等待。
+        with SlowRagflow("headers") as server:
+            with socket.create_connection(("127.0.0.1", server.port), timeout=1.0) as sock:
+                sock.sendall(b"POST /api/v1/retrieval HTTP/1.1\r\nContent-Length: 20\r\n\r\npart")
+            self.assertFalse(server.wait_for_complete_request(1, timeout=0.05))
+        self.assertEqual(server.complete_request_count, 0)
+        self.assertEqual(server.requests, [])
+
+        # slow_read 保留部分內容登記，但不算完整請求。
+        with patch.object(SlowRagflow, "PAUSE_SECONDS", 0.01):
+            with SlowRagflow("slow_read") as server:
+                with socket.create_connection(("127.0.0.1", server.port), timeout=1.0) as sock:
+                    sock.sendall(b"POST /api/v1/retrieval HTTP/1.1\r\nContent-Length: 20\r\n\r\npart")
+                self.assertFalse(server.wait_for_complete_request(1, timeout=0.05))
+                self.assertEqual(server.complete_request_count, 0)
+            self.assertEqual(server.requests, [b"part"])
+
+        # 伺服器處理延遲但請求已完整送達：有界等待可觀測到 1 筆完整請求。
+        orig_handle = SlowRagflow._handle
+
+        def delayed_handle(srv: SlowRagflow, conn: socket.socket, behavior: str) -> None:
+            time.sleep(0.08)
+            orig_handle(srv, conn, behavior)
+
+        with patch.object(SlowRagflow, "_handle", delayed_handle):
+            with SlowRagflow("ok") as server:
+                with socket.create_connection(("127.0.0.1", server.port), timeout=1.0) as sock:
+                    sock.sendall(b"POST /api/v1/retrieval HTTP/1.1\r\nContent-Length: 4\r\n\r\ndone")
+                    self.assertTrue(server.wait_for_complete_request(1, timeout=0.5))
+                    self.assertEqual(server.complete_request_count, 1)
+                    self.assertEqual(server.requests, [b"done"])
 
 
 if __name__ == "__main__":
