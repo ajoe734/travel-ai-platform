@@ -1919,6 +1919,243 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
             rv_run_updates={"conclusion": "failure"}, job_overrides={"validate": {"conclusion": "FAILURE"}},
             wb_run_updates={"status": "queued", "conclusion": None})))
 
+    DEV_TIP = "d" * 40
+
+    def _commit(self, sha: str, *parents: str, task: str | None = "FULL-GATE-001", subject: str = "續修") -> dict:
+        trailer = f"\n\nLLM-Agent: claude\n\nTask-ID: {task}\n\nReviewer: Codex" if task else ""
+        return {"sha": sha, "parents": [{"sha": parent} for parent in parents], "commit": {"message": subject + trailer}}
+
+    def _successor_world(self, *commits: dict, job_updates: dict | None = None, **run_updates) -> dict:
+        """候選 A 的完整 CI 失敗，同一 PR 已推進到 B。測試逐項改動 GitHub 回傳的資料。"""
+        commits = commits or (self._commit("b" * 40, self.SHA),)
+        head = commits[-1]["sha"]
+        run = self._run(101, "Repository validation", self.RV_PATH, name=f"pr-full {self.SHA}",
+                        **{"conclusion": "failure", "run_attempt": 1, **run_updates})
+        jobs = [{
+            "run_id": run["id"], "run_attempt": 1, "head_sha": self.SHA, "workflow_name": run["name"], "name": name,
+            "status": "completed", "conclusion": "failure" if name == "validate" else "success",
+            "started_at": "2026-12-27T01:01:05Z", "html_url": f"{run['html_url']}/job/{1010 + index}",
+        } for index, name in enumerate(self.RV_JOBS)]
+        jobs[0].update(job_updates or {})
+        # 新 head 的快速檢查正在執行，不能影響舊候選的判定。
+        fast = self._run(301, "Repository validation", self.RV_PATH, name=f"pr-fast {head}", head_sha=head,
+                         status="in_progress", conclusion=None)
+        return {
+            "pr": self._full_obs(headRefOid=head, statusCheckRollup=[
+                self._check(301, "Repository validation", "validate-fast", status="IN_PROGRESS", conclusion="")],
+                workflowRuns=None),
+            "compare": [{"status": "ahead", "behind_by": 0, "ahead_by": len(commits), "total_commits": len(commits),
+                         "base_commit": {"sha": self.SHA}, "merge_base_commit": {"sha": self.SHA},
+                         "commits": list(commits)}],
+            "landed": {"status": "ahead", "behind_by": 0, "base_commit": {"sha": self.DEV_TIP},
+                       "merge_base_commit": {"sha": self.DEV_TIP}},
+            "files": [{"filename": "tools/development-orchestrator/github_bus.py"}],
+            "runs": {self.SHA: [run], head: [fast]},
+            "jobs": {run["id"]: [{"total_count": len(jobs), "jobs": jobs}]},
+        }
+
+    def _successor_reply(self, world: dict, args: list[str]):
+        if args[:2] == ["pr", "view"]:
+            return copy.deepcopy({key: value for key, value in world["pr"].items() if key != "workflowRuns"})
+        url = args[1]
+        head = world["pr"]["headRefOid"]
+        if "/actions/runs?" in url:
+            return copy.deepcopy([{"workflow_runs": world["runs"][url.split("head_sha=")[1].split("&")[0]]}])
+        if "/jobs?" in url:
+            return copy.deepcopy(world["jobs"][int(url.split("/runs/")[1].split("/")[0])])
+        for route, reply in ((f"{self.SHA}...{head}", world["compare"]), (f"dev...{self.SHA}", {"files": world["files"]}),
+                             (f"{self.DEV_TIP}...dev", world["landed"])):
+            if f"/compare/{route}?" in url:
+                return copy.deepcopy(reply)
+        self.fail(f"Unexpected gh_json call: {args}")
+
+    def _classify_successor(self, world: dict, **edits) -> str | None:
+        """拒絕可以是 None，也可以是查詢錯誤。兩者在 ai_status 都不會寫入。"""
+        url = f"https://github.com/{self.REPO}/actions/runs/101"
+        identity = {**self._task(ci_run_url=url), "task_id": "FULL-GATE-001", **edits}
+        with (mock.patch.object(github_bus, "gh_json", side_effect=lambda args: self._successor_reply(world, args)),
+              mock.patch.object(github_bus, "run_gh") as writes):
+            try:
+                return github_bus.confirmed_candidate_failure(self._config(), identity)
+            except github_bus.GitHubBusError:
+                return None
+            finally:
+                writes.assert_not_called()
+
+    def test_owner_repair_after_push_uses_the_reviewed_candidates_own_failure(self):
+        job = f"https://github.com/{self.REPO}/actions/runs/101/job/1010"
+        self.assertEqual(self._classify_successor(self._successor_world()), job)
+        self.assertEqual(self._classify_successor(self._successor_world(), ci_run_url=job), job)
+        middle, last = "b" * 40, "c" * 40
+        world = self._successor_world(self._commit(middle, self.SHA), self._commit(last, middle))
+        self.assertEqual(self._classify_successor(world), job)
+        # compare 分頁時要合併全部頁面。
+        first = world["compare"][0]
+        world["compare"] = [{**first, "commits": first["commits"][:1]}, {**first, "commits": first["commits"][1:]}]
+        self.assertEqual(self._classify_successor(world), job)
+        # 推送新提交會取消舊候選的快速檢查，它不屬於完整 CI。
+        for updates in ({"conclusion": "cancelled"}, {"status": "in_progress", "conclusion": None}):
+            with self.subTest(old_fast=updates):
+                world = self._successor_world()
+                world["runs"][self.SHA].append(self._run(100, "Repository validation", self.RV_PATH,
+                                                         name=f"pr-fast {self.SHA}", **updates))
+                self.assertEqual(self._classify_successor(world), job)
+        # 新 head 的檢查、執行查詢與合併狀態都不是舊候選的證據。
+        for key, value in (("statusCheckRollup", []), ("mergeStateStatus", "DIRTY"), ("mergeStateStatus", "BLOCKED"),
+                           ("statusCheckRollup", [self._check(301, "Repository validation", "validate-fast",
+                                                              conclusion="FAILURE")])):
+            with self.subTest(new_head=key):
+                world = self._successor_world()
+                world["pr"][key] = value
+                self.assertEqual(self._classify_successor(world), job)
+
+    def test_owner_repair_after_push_relation_and_old_result_matrix(self):
+        head = "b" * 40
+        job = f"https://github.com/{self.REPO}/actions/runs/101/job/1010"
+        results = {
+            "failure": {},
+            "cancelled": {"conclusion": "cancelled", "job_updates": {"conclusion": "cancelled"}},
+            "timed_out": {"conclusion": "timed_out", "job_updates": {"conclusion": "timed_out"}},
+            "running": {"status": "in_progress", "conclusion": None,
+                        "job_updates": {"status": "in_progress", "conclusion": None}},
+        }
+        for relation in ("same_head", "successor", "diverged", "behind", "foreign_commit"):
+            for result, updates in results.items():
+                with self.subTest(relation=relation, result=result):
+                    world = self._successor_world(**updates)
+                    if relation == "same_head":
+                        world["pr"].update(headRefOid=self.SHA, statusCheckRollup=[
+                            self._check(101, "Repository validation", row["name"], status=row["status"].upper(),
+                                        conclusion=str(row["conclusion"] or "").upper(), detailsUrl=row["html_url"])
+                            for row in world["jobs"][101][0]["jobs"]])
+                    elif relation == "diverged":
+                        world["compare"][0].update(status="diverged", behind_by=1, merge_base_commit={"sha": "e" * 40})
+                    elif relation == "behind":
+                        world["compare"][0].update(status="behind", ahead_by=0, behind_by=1, total_commits=0,
+                                                   commits=[], merge_base_commit={"sha": head})
+                    elif relation == "foreign_commit":
+                        world["compare"][0]["commits"] = [self._commit(head, self.SHA, task="OTHER-CARD")]
+                    allowed = result == "failure" and relation in ("same_head", "successor")
+                    self.assertEqual(self._classify_successor(world), job if allowed else None)
+
+    def test_owner_repair_after_push_needs_one_matching_task_id_on_every_commit(self):
+        head, middle = "c" * 40, "b" * 40
+        for name, message in (
+            ("missing", "續修"), ("repeated", "續修\n\nTask-ID: FULL-GATE-001\nTask-ID: FULL-GATE-001"),
+            ("mixed", "續修\n\nTask-ID: FULL-GATE-001\nTask-ID: OTHER"),
+            ("mixed_case", "續修\n\nTask-ID: FULL-GATE-001\n  task-id : OTHER"),
+            ("list", "續修\n\nTask-ID: FULL-GATE-001, OTHER"), ("suffix", "續修\n\nTask-ID: FULL-GATE-001-UNBLOCK"),
+            ("wip_other", "wip(OTHER): anchor\n\nTask-ID: OTHER"),
+            ("subject_only", "wip(FULL-GATE-001): anchor"),
+        ):
+            for position in (0, 1):
+                with self.subTest(message=name, position=position):
+                    commits = [self._commit(middle, self.SHA), self._commit(head, middle)]
+                    commits[position]["commit"]["message"] = message
+                    self.assertIsNone(self._classify_successor(self._successor_world(*commits)))
+        self.assertIsNone(self._classify_successor(self._successor_world(), task_id=None))
+
+    def test_owner_repair_after_push_accepts_only_verified_dev_syncs(self):
+        head, own, landed = "c" * 40, "b" * 40, self._commit(self.DEV_TIP, "e" * 40, task="OTHER-CARD")
+        job = f"https://github.com/{self.REPO}/actions/runs/101/job/1010"
+
+        def world(**merge):
+            return self._successor_world(self._commit(own, self.SHA), landed, self._commit(head, own, self.DEV_TIP, **merge))
+
+        default = f"Merge remote-tracking branch 'origin/dev' into {self.BRANCH}"
+        for merge in ({}, {"task": None, "subject": default},
+                      {"task": None, "subject": f"Merge branch 'dev' into {self.BRANCH}"}):
+            with self.subTest(accepted=merge):
+                self.assertEqual(self._classify_successor(world(**merge)), job)
+        for merge in ({"task": "OTHER-CARD"}, {"task": "OTHER-CARD", "subject": default},
+                      {"task": None, "subject": "merge(FULL-GATE-001): 同步 dev"},
+                      {"task": None, "subject": "Merge remote-tracking branch 'origin/other' into " + self.BRANCH},
+                      {"task": None, "subject": default + "-other"}):
+            with self.subTest(refused=merge):
+                self.assertIsNone(self._classify_successor(world(**merge)))
+        # 沒有併入 dev 的分支不是同步，即使合併訊息符合。
+        for updates in ({"status": "diverged", "behind_by": 1, "merge_base_commit": {"sha": "e" * 40}},
+                        {"status": "behind", "behind_by": 1}, {"merge_base_commit": None}, {"base_commit": {"sha": own}}):
+            with self.subTest(landed=updates):
+                case = world(task=None, subject=default)
+                case["landed"].update(updates)
+                self.assertIsNone(self._classify_successor(case))
+        for name, commits in (
+            ("reversed_parents", [landed, self._commit(head, self.DEV_TIP, self.SHA)]),
+            ("octopus", [landed, self._commit(head, self.SHA, self.DEV_TIP, "e" * 40)]),
+            ("hidden_commit", [self._commit("f" * 40, "e" * 40, task="OTHER"), self._commit(head, self.SHA)]),
+        ):
+            with self.subTest(graph=name):
+                self.assertIsNone(self._classify_successor(self._successor_world(*commits)))
+
+    def test_owner_repair_after_push_refuses_incomplete_or_changed_evidence(self):
+        head = "b" * 40
+        for updates in ({"total_commits": 2}, {"total_commits": None}, {"base_commit": {"sha": self.OLD_SHA}},
+                        {"base_commit": None}, {"merge_base_commit": None}, {"behind_by": None}, {"commits": None},
+                        {"commits": []}, {"commits": [{"sha": head}]}, {"status": "identical"},
+                        {"commits": [self._commit("f" * 40, self.SHA)]},
+                        {"commits": [self._commit(head, self.OLD_SHA)]}):
+            with self.subTest(compare=updates):
+                world = self._successor_world()
+                world["compare"][0].update(updates)
+                self.assertIsNone(self._classify_successor(world))
+        for compare in (None, [], {}, [None]):
+            self.assertIsNone(self._classify_successor({**self._successor_world(), "compare": compare}))
+        for key, value in (("state", "CLOSED"), ("isDraft", True), ("isCrossRepository", True), ("headRefName", "other"),
+                           ("baseRefName", "main"), ("mergeCommit", {"oid": head}), ("headRefOid", ""),
+                           ("url", "https://github.com/other/repo/pull/543")):
+            with self.subTest(source=key):
+                world = self._successor_world()
+                world["pr"][key] = value
+                self.assertIsNone(self._classify_successor(world))
+        for updates in ({"conclusion": "success"}, {"event": "push"}, {"head_sha": self.OLD_SHA}, {"head_branch": "wrong"},
+                        {"name": f"pr-fast {self.SHA}"}, {"path": self.WB_PATH}, {"run_attempt": 2}, {"run_attempt": None},
+                        {"pull_requests": [{"number": 544, "base": {"ref": "dev"}}]}):
+            with self.subTest(run=updates):
+                world = self._successor_world()
+                world["runs"][self.SHA][0].update(updates)
+                self.assertIsNone(self._classify_successor(world))
+        for updates in ({"head_sha": head}, {"run_id": 102}, {"run_attempt": 2}, {"workflow_name": "Other"},
+                        {"name": "unrelated"}, {"conclusion": "skipped"}, {"conclusion": "success"},
+                        {"html_url": "https://github.com/other/repo/actions/runs/101/job/1010"}):
+            with self.subTest(job=updates):
+                self.assertIsNone(self._classify_successor(self._successor_world(job_updates=updates)))
+        for name, edit in (
+            ("job_page_missing", lambda w: w["jobs"][101][0].update(total_count=4)),
+            ("no_jobs", lambda w: w["jobs"][101][0].update(total_count=0, jobs=[])),
+            ("invalid_jobs", lambda w: w["jobs"].update({101: [{}]})),
+            ("no_runs", lambda w: w["runs"].update({self.SHA: []})),
+            ("no_files", lambda w: w.update(files=[])),
+            ("files_truncated", lambda w: w.update(files=[{"filename": f"docs/{i}.md"} for i in range(300)])),
+            ("browser_required_but_missing", lambda w: w.update(files=[{"filename": "services/app.py"}])),
+            ("browser_renamed_away", lambda w: w.update(
+                files=[{"filename": "docs/app.md", "previous_filename": "services/app.py"}])),
+        ):
+            with self.subTest(evidence=name):
+                world = self._successor_world()
+                edit(world)
+                self.assertIsNone(self._classify_successor(world))
+        url = f"https://github.com/{self.REPO}/actions/runs/102"
+        self.assertIsNone(self._classify_successor(self._successor_world(), ci_run_url=url))
+
+    def test_owner_repair_after_push_reads_the_latest_full_run_of_the_candidate(self):
+        world = self._successor_world()
+        run, page = world["runs"][self.SHA][0], world["jobs"][101][0]
+        world["runs"][self.SHA].append({**run, "id": 102, "created_at": "2026-12-27T01:02:00Z",
+                                       "html_url": run["html_url"].replace("101", "102")})
+        world["jobs"][102] = [{**page, "jobs": [{**job, "run_id": 102, "html_url": job["html_url"].replace("/101/", "/102/")}
+                                              for job in page["jobs"]]}]
+        newer = f"https://github.com/{self.REPO}/actions/runs/102"
+        # 較新一輪也失敗時，看板須指向該輪。舊網址不再成立。
+        self.assertEqual(self._classify_successor(world, ci_run_url=newer), newer + "/job/1010")
+        self.assertIsNone(self._classify_successor(world))
+        # 已被取代且尚未建立工作的取消輪，不影響最新失敗。
+        run.update(conclusion="cancelled")
+        world["jobs"][101] = [{"total_count": 0, "jobs": []}]
+        self.assertEqual(self._classify_successor(world, ci_run_url=newer), newer + "/job/1010")
+        world["runs"][self.SHA][1].update(status="in_progress", conclusion=None)
+        self.assertIsNone(self._classify_successor(world, ci_run_url=newer))
+
     def _try_auto_merge(self, obs: dict, *, task: dict | None = None, bus_state: dict | None = None,
                         file_rows: list[dict] | None = None,
                         changed_files_exc: Exception | None = None) -> tuple[bool, mock.Mock, list[dict]]:
