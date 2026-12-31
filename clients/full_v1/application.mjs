@@ -1,6 +1,8 @@
+import { memberSettings, channelConnections, rulesView, overlappingRules } from './merchant.mjs';
 import {
   ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
-  currentQuote, identifier, instant, object, scheduleCommands, text, travelerMessageAction, validate,
+  currentQuote, fields, identifier, instant, object, scheduleCommands, storeChange, text,
+  travelerMessageAction, validate,
 } from './forms.mjs';
 
 const segment = value => {
@@ -173,7 +175,10 @@ const decisionPath = ({ id, query }) => (query?.purpose === 'refund' ? 'refunds/
 const money = value => typeof value === 'string' && /^\d+$/.test(value);
 const denomination = value => text(value?.currency) && /^[A-Z]{3}$/.test(value.currency) && text(value.currency_scale_ref);
 const paymentActions = ['payment-handoff', 'payment-return'];
-const fields = (value, keys) => Object.fromEntries(keys.filter(k => Object.hasOwn(value, k)).map(k => [k, value[k]]));
+
+export const availableView = (context, group) => context?.subject_kind === 'MERCHANT_USER' &&
+  text(context.actor_id) && context.capabilities.includes('workbench:read') && Array.isArray(context.available_views) &&
+  context.available_views.includes(group);
 
 // GET 只讀本人工作。確認版本與付款權限均須另由同一工作的 challenge 授予。
 function bookingSummary(booking) {
@@ -387,8 +392,9 @@ function verifiedStore(context) {
 
 // fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
 export function application(fetchSession, domains = {}) {
-  // 旅客動作只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
-  const domainFor = group => ['traveler', 'travelerWork', 'travelerContent'].includes(group) ? undefined : domains[group];
+  // 旅客動作與商家三組受管功能只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
+  const domainFor = group => ['traveler', 'travelerWork', 'travelerContent', 'settings', 'connection', 'rules'].includes(group)
+    ? undefined : domains[group];
   async function send(path, body, headers = {}, { signal, verify, audio } = {}) {
     const activeSignal = signal || AbortSignal.timeout(15_000);
     const response = await fetchSession('/v1/' + path, body === undefined ?
@@ -519,6 +525,16 @@ export function application(fetchSession, domains = {}) {
             actions = paymentActions.filter(action => challenge.available_actions.includes(action));
           }
           return { data, actions, version: binding.payload_hash };
+        }
+        case 'rules':
+        case 'settings':
+        case 'connection': {
+          check(availableView(context, group), 'CAPABILITY_UNAVAILABLE');
+          check(!page.size && id === undefined, 'UNSUPPORTED_FILTER');
+          const result = await request(group);
+          check(result.tenant_id === undefined || result.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
+          if (group === 'rules') return rulesView(context, result, canWrite);
+          return group === 'settings' ? memberSettings(context, result, canWrite) : channelConnections(result, canWrite);
         }
         case 'support':
         case 'metrics':
@@ -696,6 +712,55 @@ export function application(fetchSession, domains = {}) {
         check(result.work_id === route.id && result.notification_id === body.notification_id &&
           result.if_match_version === body.if_match_version && result.action === action, 'INVALID_RESPONSE');
         return result;
+      }
+      if (storeChange(route.group, action)) {
+        requireAccess(context, 'MERCHANT_USER', 'workbench:read');
+        check(availableView(context, route.group) && text(key), 'CAPABILITY_UNAVAILABLE');
+        validate(route.group, action, body);
+        let payload = body;
+        if (route.group === 'rules' && action === 'save') {
+          check(text(approval?.nonce) && approval.rule === body.rule &&
+            approval.version === body.expected_version, 'STALE_RULE');
+          payload = { ...body, revision: approval.revision, payload_hash: approval.payload_hash };
+          headers['X-Approval-Nonce'] = approval.nonce;
+        }
+        const result = await request(route.group + '/' + action, payload, headers);
+        if (route.group === 'rules') {
+          check(result.rule === body.rule, 'INVALID_RULE');
+          if (action === 'preview') {
+            const { nonce, coverage, overlapping_rules, ...row } = result;
+            check(text(nonce) && row.version === body.expected_version && coverage === 'SINGLE_EFFECTIVE_RULE', 'INVALID_RULE');
+            return { nonce, row: rulesView(context, { rules: [row] }, true).data.rules[0],
+              overlapping_rules: overlappingRules(overlapping_rules ?? []) };
+          }
+          const expected = { save: 'APPROVED', pause: 'PAUSED', resume: 'ACTIVE', withdraw: 'WITHDRAWN' };
+          check(result.status === expected[action] && (action !== 'save' ||
+            (result.revision === payload.revision && text(result.approval_id))), 'INVALID_RESPONSE');
+          if (action === 'pause' || action === 'resume') {
+            check(text(result.approval_id) && Number.isSafeInteger(result.control_sequence) &&
+              result.control_sequence > 0, 'INVALID_RESPONSE');
+          }
+          const evidence = action === 'withdraw' ? [] : ['approval_id', action === 'save' ? 'revision' : 'control_sequence'];
+          return fields(result, ['rule', 'status', ...evidence]);
+        }
+        if (route.group === 'settings') {
+          if (action === 'notifications') {
+            check(result.status === body.change && text(result.version) && result.version !== body.expected_version &&
+              Number.isSafeInteger(result.revision) && result.revision > 1, 'INVALID_RESPONSE');
+            return fields(result, ['status', 'version', 'revision']);
+          }
+          if (action === 'export') {
+            check(result.status === 'EXPORTED_REFERENCE' && result.id === body.range && result.purpose === body.purpose &&
+              text(result.fragment_ref) && text(result.source_revision) && Number.isSafeInteger(result.revision), 'INVALID_RESPONSE');
+            return fields(result, ['status', 'id', 'purpose', 'fragment_ref', 'revision', 'source_revision']);
+          }
+          check(result.status === 'APPLIED' && Array.isArray(result.reassigned_work_ids) &&
+            result.reassigned_work_ids.every(text), 'INVALID_RESPONSE');
+          return fields(result, ['status', 'reassigned_work_ids']);
+        }
+        check(result.status === (action === 'pause' ? 'PAUSED' : 'RESUMED') &&
+          Number.isSafeInteger(result.revision) && result.revision > 0, 'INVALID_RESPONSE');
+        return fields(result, ['status', 'revision']);
       }
       // claim／release／reply／transfer 都打同一個受管入口，session_id／expected_epoch 等欄位已由 forms.validate 核對。
       if (route.group === 'thread') return request('threads/' + segment(route.id) + '/' + action, body, headers);

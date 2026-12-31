@@ -264,7 +264,7 @@ test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page
   await expect(page.locator('#login-btn')).toBeVisible();
   expect(scenario.server.address).toBe('127.0.0.1');
   expect(Object.keys(loaded).sort())
-    .toEqual(['application.mjs', 'forms.mjs', 'interaction.mjs', 'thread-workbench.html', 'thread-workbench.mjs']);
+    .toEqual(['application.mjs', 'forms.mjs', 'interaction.mjs', 'merchant.mjs', 'thread-workbench.html', 'thread-workbench.mjs']);
   for (const [name, body] of Object.entries(loaded)) {
     const sha256 = data => createHash('sha256').update(data).digest('hex');
     expect(sha256(await body), name).toBe(sha256(clientFile(name)));
