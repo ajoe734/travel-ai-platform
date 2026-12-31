@@ -2070,6 +2070,7 @@ class FullCiGateAndTriggerTests(DispatchEnvironmentIsolation, unittest.TestCase)
         for merge in ({"task": "OTHER-CARD"}, {"task": "OTHER-CARD", "subject": default},
                       {"task": None, "subject": "merge(FULL-GATE-001): 同步 dev"},
                       {"task": None, "subject": "Merge remote-tracking branch 'origin/other' into " + self.BRANCH},
+                      {"task": None, "subject": f"Merge origin/dev into {self.BRANCH}"},
                       {"task": None, "subject": default + "-other"}):
             with self.subTest(refused=merge):
                 self.assertIsNone(self._classify_successor(world(**merge)))

@@ -2040,7 +2040,7 @@ def _is_owned_successor(config: dict[str, Any], repo: str, identity: dict[str, A
 
     # git 預設的同步訊息沒有 Task-ID。其他合併一律要標明本卡，不能只憑「merge」字樣放行。
     default_sync = re.compile(
-        r"Merge (?:(?:remote-tracking )?branch '(?:origin/)?{0}'|origin/{0})(?: of \S+)? into '?{1}'?".format(
+        r"Merge (?:remote-tracking )?branch '(?:origin/)?{0}'(?: of \S+)? into '?{1}'?".format(
             re.escape(default_branch(config)), re.escape(identity["candidate_branch"])))
     own: set[str] = set()
     sync_tips: list[str] = []
