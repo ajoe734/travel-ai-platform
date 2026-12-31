@@ -22,6 +22,7 @@ from control_plane.infra.runtime_repo import (
     update_runtime_state,
 )
 from control_plane.runtime import supervisor_runtime as supervisor
+from orchestrator_test_support import DiskUsageIsolation
 from control_plane.usecases import supervisor_tick
 from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
@@ -1879,11 +1880,12 @@ class RealEntrypointBlockedSyncTests(unittest.TestCase):
         )
 
 
-class DeferredRotationDispatchRegressionTests(unittest.TestCase):
+class DeferredRotationDispatchRegressionTests(DiskUsageIsolation, unittest.TestCase):
     """Deferred Antigravity rotation must still redeliver candidate repair and
     owner verification events without bypassing duplicate-replay or staleness guards."""
 
     def setUp(self) -> None:
+        super().setUp()
         from adapters.base import DeliveryResult
 
         tmp = tempfile.TemporaryDirectory()

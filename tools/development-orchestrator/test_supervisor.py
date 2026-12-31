@@ -17,7 +17,7 @@ from unittest import mock
 
 from adapters.base import DeliveryResult
 from control_plane.runtime import supervisor_runtime as supervisor
-from orchestrator_test_support import DispatchEnvironmentIsolation, EvidenceOutputIsolation
+from orchestrator_test_support import DiskUsageIsolation, DispatchEnvironmentIsolation, EvidenceOutputIsolation
 from common import load_rotation_cooldowns
 from test_worktree_maintenance import _isolated_proc_dir, _live_child_proc, _unreadable_proc
 from worker_tree_guard import _worker_tree_guard_matches, worker_tree_guard_settings
@@ -608,7 +608,7 @@ class CandidateLifecycleMigrationTests(unittest.TestCase):
         command.assert_not_called()
 
 
-class ExecutionWorkspaceTests(unittest.TestCase):
+class ExecutionWorkspaceTests(DiskUsageIsolation, unittest.TestCase):
     def _repo_config(self, root: Path) -> dict:
         (root / "ai-status.json").write_text('{"tasks":[]}\n', encoding="utf-8")
         return {
@@ -1950,7 +1950,7 @@ class ExecutionWorkspaceTests(unittest.TestCase):
             self.assertTrue(notice_present(r4.message), "report/evidence review missing VM restriction")
 
 
-class RunOnceSupervisorStateTests(unittest.TestCase):
+class RunOnceSupervisorStateTests(DiskUsageIsolation, unittest.TestCase):
     def test_mode_occupancy_does_not_count_active_queue_event_as_pending(self) -> None:
         state = {
             "workers": {
@@ -2372,7 +2372,7 @@ class SingleSupervisorGuardTests(unittest.TestCase):
         self.assertEqual(payload["new_pid"], 202)
 
 
-class WorkerReassignmentTests(EvidenceOutputIsolation, unittest.TestCase):
+class WorkerReassignmentTests(DiskUsageIsolation, EvidenceOutputIsolation, unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.config = {
@@ -3024,10 +3024,11 @@ class CheckWorkerTreeGuardTests(unittest.TestCase):
 
 
 
-class CandidateDriftDispatchTests(unittest.TestCase):
+class CandidateDriftDispatchTests(DiskUsageIsolation, unittest.TestCase):
     """PR #24 的兩版。只替換 GitHub、佇列輸出及日誌，保留同步與派工判斷。"""
 
     def setUp(self):
+        super().setUp()
         import github_bus
         self.bus = github_bus
         root = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -3312,7 +3313,7 @@ class CandidateDriftDispatchTests(unittest.TestCase):
         self.queue.assert_called_once()
 
 
-class WorkerAttemptCooldownTests(unittest.TestCase):
+class WorkerAttemptCooldownTests(DiskUsageIsolation, unittest.TestCase):
     def test_ready_dispatch_skips_terminal_progress_attempt_before_redispatch(self) -> None:
         config = {
             "schema": {
@@ -4085,7 +4086,7 @@ class ArchivedUnblockGuardTests(unittest.TestCase):
         logged.assert_not_called()
 
 
-class ProactiveReassignmentAntiFlapTests(unittest.TestCase):
+class ProactiveReassignmentAntiFlapTests(DiskUsageIsolation, unittest.TestCase):
     """Stop the duplicate-empty-branch thrash without blocking the first claim.
 
     A genuine availability-first claim (owner busy on a *different* task) is
@@ -4243,11 +4244,12 @@ class WorktreeNodeModulesProvisioningTests(unittest.TestCase):
         self.assertFalse((dest / "node_modules").is_symlink())
 
 
-class AntigravityModelRotationTests(unittest.TestCase):
+class AntigravityModelRotationTests(DiskUsageIsolation, unittest.TestCase):
     """Antigravity lanes auto-rotate Gemini <-> fallback model instead of pausing
     the whole lane when a single model exhausts its quota."""
 
     def setUp(self) -> None:
+        super().setUp()
         self.rot_file = Path(tempfile.mkdtemp()) / "antigravity-rotation.json"
         self.config = {
             "paths": {"antigravity_rotation": str(self.rot_file)},
@@ -5013,7 +5015,7 @@ class ChairDecisionMalformedJsonTests(unittest.TestCase):
             self.assertIn("not valid JSON", logged)
 
 
-class ReviewDispatchSkipTests(unittest.TestCase):
+class ReviewDispatchSkipTests(DiskUsageIsolation, unittest.TestCase):
     """DEV-29 sat in review with nothing on record saying what held it.
 
     Board, event queue, activity log and runtime state are real files, and every
@@ -5024,6 +5026,7 @@ class ReviewDispatchSkipTests(unittest.TestCase):
     SHA = "57ff3b4cd707f1f25964d5c0e09cdd39829a71d6"
 
     def setUp(self) -> None:
+        super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = {
             "paths": {
@@ -5224,10 +5227,11 @@ class ReviewDispatchSkipTests(unittest.TestCase):
                              dict.fromkeys(kept, receipt))
 
 
-class ExternalGateIdleEscalationTests(unittest.TestCase):
+class ExternalGateIdleEscalationTests(DiskUsageIsolation, unittest.TestCase):
     """A board that can only wait on people must not look like a quiet idle tick."""
 
     def setUp(self) -> None:
+        super().setUp()
         self.root = Path(self.enterContext(tempfile.TemporaryDirectory()))
         self.config = {
             "paths": {
@@ -5296,7 +5300,7 @@ class ExternalGateIdleEscalationTests(unittest.TestCase):
         self.assertEqual(len(self.escalations()), 2)
 
 
-class BoundedContinuationTests(DispatchEnvironmentIsolation, unittest.TestCase):
+class BoundedContinuationTests(DiskUsageIsolation, DispatchEnvironmentIsolation, unittest.TestCase):
     """Bounded auto-continuation creates at most one child task for structured self-completable gaps."""
 
     def setUp(self) -> None:
@@ -5932,7 +5936,7 @@ class SupervisorTickContainmentTests(unittest.TestCase):
         self.assertEqual(code, 128 + 15)
 
 
-class AntigravityLanePreferenceTests(EvidenceOutputIsolation, unittest.TestCase):
+class AntigravityLanePreferenceTests(DiskUsageIsolation, EvidenceOutputIsolation, unittest.TestCase):
     """Ensure Antigravity and Antigravity2 are first-class preferred candidates."""
 
     ALL_LANES = (
@@ -8168,6 +8172,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 mock.patch.object(supervisor, "pid_is_alive", side_effect=fake_alive),
                 mock.patch.object(supervisor, "terminate_worker_pid") as terminate_mock,
                 mock.patch.object(supervisor, "detect_worker_failure", return_value=None),
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=ok_snap),
             ):
                 supervisor.poll_workers(config, state)
 
@@ -8838,6 +8843,7 @@ class DiskGuardActivationAndNotificationTests(unittest.TestCase):
                 mock.patch.object(supervisor, "pid_is_alive", return_value=True),
                 mock.patch.object(supervisor, "safe_load_approval_state", return_value=pending_approvals),
                 mock.patch.object(supervisor, "terminate_worker_pid", return_value=True) as terminate,
+                mock.patch.object(supervisor, "disk_usage_snapshot", return_value=ok_snap),
             ):
                 changed = supervisor.refresh_chair_review_state(config, state, provider_report={})
             self.assertTrue(changed)
@@ -11038,6 +11044,39 @@ class OwnerVerificationRetryTests(CandidateDriftDispatchTests):
                         self.assertFalse(oldest.exists(), (alias_mode, rel_res))
                         self.assertEqual(log_res["directories"]["logs"]["removed"], 2, (alias_mode, log_res))
                         self.assertFalse(only_log.exists(), (alias_mode, log_res))
+
+
+class DiskUsageIsolationTests(unittest.TestCase):
+    def test_isolation_is_reentrant_overridable_and_restores_host_reader(self) -> None:
+        high = types.SimpleNamespace(total=100 * 1024 ** 3, used=8512 * 1024 ** 3 // 100, free=1488 * 1024 ** 3 // 100)
+        custom = types.SimpleNamespace(total=100 * 1024 ** 3, used=92 * 1024 ** 3, free=8 * 1024 ** 3)
+        custom_snapshot = {
+            "path": "/tmp",
+            "total_bytes": 100 * 1024 ** 3,
+            "used_bytes": 96 * 1024 ** 3,
+            "free_bytes": 4 * 1024 ** 3,
+            "usage_percent": 96.0,
+            "free_gb": 4.0,
+        }
+
+        class _Sample(DiskUsageIsolation, unittest.TestCase):
+            def runTest(self) -> None:
+                pass
+
+        with mock.patch("shutil.disk_usage", return_value=high):
+            sample = _Sample()
+            # Reentrant setUp() calls (matching subTest loops) must not stack/leak patches.
+            sample.setUp()
+            sample.setUp()
+            sample.setUp()
+            self.assertEqual(shutil.disk_usage("."), DiskUsageIsolation.HEALTHY_DISK_USAGE)
+            with mock.patch("shutil.disk_usage", return_value=custom):
+                self.assertEqual(shutil.disk_usage("."), custom)
+            self.assertEqual(shutil.disk_usage("."), DiskUsageIsolation.HEALTHY_DISK_USAGE)
+            with mock.patch.object(supervisor, "disk_usage_snapshot", return_value=custom_snapshot):
+                self.assertEqual(supervisor.disk_usage_snapshot(Path(".")), custom_snapshot)
+            sample.doCleanups()
+            self.assertEqual(shutil.disk_usage("."), high)
 
 
 if __name__ == "__main__":
