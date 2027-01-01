@@ -1,5 +1,5 @@
 """將現有導入、來源治理與題庫綁至同一據點及渠道。此層不讀取或上傳文件。"""
-from connectors.errors import CapabilityUnavailableError
+from connectors.errors import CapabilityUnavailableError, ProviderNotConfiguredError, ProviderProtocolError
 from connectors.idempotency import request_hash
 from connectors.ragflow import SUPPORTED_CHANNELS, RagflowIngestionConnector
 from connectors.ragflow.ingestion import CAPABILITY_KNOWLEDGE_SYNC
@@ -110,7 +110,17 @@ class SourceKnowledge:
         for ref, rev in targets:
             try:
                 resolved[(ref, rev)] = resolver(context.tenant_id, ref, rev)
-            except (CapabilityUnavailableError, PermissionError, ValueError, LookupError, RuntimeError, OSError):
+            except (
+                CapabilityUnavailableError,
+                ProviderNotConfiguredError,
+                ProviderProtocolError,
+                PermissionError,
+                TypeError,
+                ValueError,
+                LookupError,
+                RuntimeError,
+                OSError,
+            ):
                 resolved[(ref, rev)] = None
         return resolved
 

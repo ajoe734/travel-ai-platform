@@ -6,6 +6,7 @@ from uuid import UUID, uuid4
 
 import pytest
 
+from connectors.errors import ProviderNotConfiguredError, ProviderProtocolError
 from connectors.ragflow import RagflowIngestionConnector
 from services.application.threads import create_application
 from services.onboarding.service import Onboarding
@@ -476,6 +477,9 @@ def test_replay_unindexed_pending_and_lagging_documents_returns_not_eligible(mer
 
 @pytest.mark.parametrize("exc", [
     PermissionError("denied"),
+    ProviderNotConfiguredError("ragflow", "missing config"),
+    ProviderProtocolError("bad protocol"),
+    TypeError("bad resolver arg"),
     ValueError("internal secret path"),
     LookupError("missing connector"),
     RuntimeError("boom"),
@@ -500,7 +504,9 @@ def test_single_document_connector_resolution_failure_isolated_on_read_and_rejec
     status, view, _ = call(app, "GET", READ)
     assert status == 200, view
     serialized = json.dumps(view, ensure_ascii=False)
-    for leak in ("internal secret path", "missing connector", "boom"):
+    leaks = ("internal secret path", "missing connector", "boom",
+             "missing config", "bad protocol", "bad resolver arg")
+    for leak in leaks:
         assert leak not in serialized
     by_id = {d["source_id"]: d for d in view["documents"]}
     assert set(by_id) == {first_id, second_id}
@@ -514,7 +520,9 @@ def test_single_document_connector_resolution_failure_isolated_on_read_and_rejec
     for action, extra in (("RECONCILE_SOURCE", {}), ("WITHDRAW_SOURCE", {"reason": "嘗試撤回"})):
         st, err, _ = call(app, "POST", WRITE, body=_command(by_id[second_id], action, **extra))
         assert st == 403
-        assert "internal secret path" not in json.dumps(err, ensure_ascii=False)
+        err_text = json.dumps(err, ensure_ascii=False)
+        for leak in leaks:
+            assert leak not in err_text
     assert not any(row[0] == "WITHDRAW" for row in h.db.audits)
 
     ok_status, ok_body, _ = call(app, "POST", WRITE, body=_command(by_id[first_id], "RECONCILE_SOURCE"))

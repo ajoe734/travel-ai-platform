@@ -60,7 +60,7 @@ def test_pg_managed_knowledge_index_withdraw_and_store_return(stores, app_databa
         admin.execute(
             """INSERT INTO source_account (tenant_id, id, source_id, channel)
                VALUES (%s, %s, %s, 'LINE') ON CONFLICT DO NOTHING""",
-            (north["store"], line_account, str(uuid4())),
+            (north["store"], line_account, north["source"]),
         )
     shop, target, engine, onboarding = _setup(stores, manager, line_account)
     with selected_merchant_store(stores, app_database_url) as app:

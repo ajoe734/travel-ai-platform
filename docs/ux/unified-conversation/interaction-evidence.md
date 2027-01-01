@@ -44,6 +44,16 @@
 
 本輪完整本機四目錄回歸（`/tmp/venv/bin/python -m pytest -q --disable-warnings --tb=short tests/full_v1/application/ tests/full_v1/onboarding/ tests/full_v1/source_context/ tests/full_v1_interaction/`）：**2691 passed, 85 warnings**（95.75s，exit 0，含 Node TAP 434/434：`interaction` 91/91、`thread_timeline` 31/31、`thread_workbench_dom` 89/89、`workbench_decisions` 223/223）；另補 `documentSelection({ relogin: true, missing: true })` 與 `node --check` 通過。
 
+### 完整 CI 退修（`d0d10660`）§0.7 修復與驗證
+
+`d0d10660` 在 hosted run `53146965353` 與 `53146965179` 通過 `validate`、`validate-fast`、`db-migration-lifecycle`、`workbench-browser` 與 `workbench-api-browser`，僅 `db-repository-tests`（job `164577290719`）失敗（1 failed、9 errors、1871 passed）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `d0d10660` 重現 → 修正版結果 | 命令、退出碼與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| **`test_merchant_knowledge.py` `ValueError: source account`（job `164577290719`）** | `tests/db/full_v1_application/test_merchant_knowledge.py::test_pg_managed_knowledge_index_withdraw_and_store_return`、`db/seeds/full_v1/__init__.py::source`、`db/repository/full_v1/__init__.py::record_source` | 舊版插入 `source_account` 時使用隨機 `str(uuid4())`，與 `stage(shop, ...)` 透過 `seed.source(shop.x)["source"]["id"]`（`north["source"]`）查詢條件不符 → 修正為使用 `north["source"]` | 離線 `seed.source` 鍵核對、語法與 `pytest --collect-only` 通過（exit 0） | PG16 實跑待新候選核准後 `ci-full` |
+| **`test_onboarding.py` 9 項 `DuplicateTable: onboarding_revision`（job `164577290719`）** | `tests/db/full_v1_onboarding/test_onboarding.py::schema` | 舊版在 `full_v1_application` 先安裝 `onboarding_schema` 後仍無條件先跑 `install.sql` 導致重複建表 → 修正為參照 `test_lifecycle.py`／`test_context.py`，僅在 `to_regclass('public.onboarding_revision')` 為 `None` 時先跑首次 `install.sql`，再照常執行 `uninstall.sql` → `install.sql` | 離線模擬連線探針驗證空庫（`install -> uninstall -> install`）與既有資料表（`uninstall -> install`）雙路徑皆通過；語法與 `pytest --collect-only` 通過（exit 0） | PG16 實跑待新候選核准後 `ci-full` |
+| **Claude 不阻擋建議：`SourceKnowledge.resolve` 例外隔離** | `services/application/knowledge.py::SourceKnowledge.resolve`、`tests/full_v1/application/test_merchant_knowledge.py::test_single_document_connector_resolution_failure_isolated_on_read_and_rejected_on_write` | 補齊捕捉 `ProviderNotConfiguredError`、`ProviderProtocolError` 與 `TypeError`，讀取時逐份隔離不洩漏訊息，寫入維持 `403` 拒絕 | 新增 3 組參數化案例並通過四目錄回歸與 `validate_repository.py`（見本次交審結果） | 完整 CI（含 `db-repository-tests` 與三瀏覽器）待新候選核准後 `ci-full` |
+
 ## FV1-UI-MERCHANT-DEV-8 受管文件索引、撤回與題庫事件查核
 
 本卡接續 `#643` 的 `7c0929b002fc034172938b8910e6212697fc9400`。交審前以 `db2079f4` 合併 `origin/dev@db73f599` 的 pytest 與 CI 選測更新，沒有衝突。以下為本卡的實測，後面 DEV-7 的「尚未組裝」是當時的畫面紀錄。母卡 `FV1-UI-MERCHANT` 合併後從 `thread-workbench.mjs` 的商家導入入口接回 `#650`，再驗六組流程、舊訂單責任與外部條件。本卡沿用 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 的服務，只交付工作台和測試接線。

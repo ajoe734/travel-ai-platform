@@ -26,8 +26,10 @@ from tests.db.full_v1_source_context.test_context import install, stores, permit
 def schema(install, admin_database_url):
     folder = Path(__file__).resolve().parents[3] / "services/onboarding"
     with psycopg.connect(admin_database_url, autocommit=True) as admin:
-        for filename in ("install.sql", "uninstall.sql", "install.sql"):
-            admin.execute((folder / filename).read_text())
+        if admin.execute("SELECT to_regclass('public.onboarding_revision')").fetchone()[0] is None:
+            admin.execute((folder / "install.sql").read_text())
+        admin.execute((folder / "uninstall.sql").read_text())
+        admin.execute((folder / "install.sql").read_text())
 
 
 def publish(ctx, store, service, predicate, value, kind, *, external_ref):
