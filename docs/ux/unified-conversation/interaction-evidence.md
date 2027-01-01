@@ -1,5 +1,56 @@
 # Full V1 互動元件與證據對照
 
+## FV1-UI-MERCHANT-DEV-8 受管文件索引、撤回與題庫事件查核
+
+本卡接續 `#643` 的 `7c0929b002fc034172938b8910e6212697fc9400`。交審前以 `db2079f4` 合併 `origin/dev@db73f599` 的 pytest 與 CI 選測更新，沒有衝突。以下為本卡的實測，後面 DEV-7 的「尚未組裝」是當時的畫面紀錄。母卡 `FV1-UI-MERCHANT` 合併後從 `thread-workbench.mjs` 的商家導入入口接回 `#650`，再驗六組流程、舊訂單責任與外部條件。本卡沿用 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 的服務，只交付工作台和測試接線。
+
+### 權威資料與操作邊界
+
+- 沿用 `docs/ux/README.md` 與 UX 2.1 `prototypes/merchant-assistant/ux-v2.1/index.html` 的 `material`、`review`、`result` 互動，在現有導入來源卡核對依據、提出撤回理由及分列結果。沿用 UI-02、UI-16～18、J-01，沒有新畫面或本機儲存。
+- `GET /v1/onboarding?channel=LINE` 由 `Onboarding.resume → _view → _answers → lookup` 依目前用途、同意與版本查回引用。限 `guest_terms` 的 `DOCUMENT`，由 `answers[].sources[].ref` 和正整數 `version` 對應 `source_id` 和 `revision`。登記快照 `sources[].version` 只有顯示文字，不能拆解。僅有快照、引用缺欄、同一來源修訂矛盾、已登記但缺權或觀察時間不符時拒絕該操作。不同來源有衝突時逐份列出。
+- `application(fetchSession)` 以當次 `X-Store-Snapshot` 先重讀，再經 `POST /v1/onboarding/commands` 送 `action`、`channel`、`expected_revision` 和 `args`，撤回另需 `reason`。讀取契約未公開派送器或連接器裝配旗標。可核對引用只代表可提出請求，最終由 `StoreServices.onboard` 與 `Onboarding._dispatch_document` 在據點交易內依角色及 `ragflow_document_sync` 的租戶、渠道、來源和整數版本判定。未裝配時忠實呈現 422 `CAPABILITY_UNAVAILABLE`。
+- 回應遺失時先重讀。只允許以 `REPLAY_SOURCE` 查核原事件，不能重送撤回。撤回會使引用消失，分頁只在同一登入、操作人、店家、渠道與導入版本保留原目標供查核，沒有保存理由。切店返回仍須用新快照。原版或權限不能核對時不推定結果，重新載入分頁且已無引用時無從還原舊目標。題庫由事件收據讀取，`resume` 沒有獨立的題庫查詢欄位。平台的 `DELETED` 不保證供應商已清除資料。
+
+### §0.7 缺陷與驗收對照
+
+| 驗收與觸發情境 | 正式依據與修改位置 | 修前與修後觀察 | 檢查、版本與證據 | 待驗限制 |
+| --- | --- | --- | --- | --- |
+| 1．文件命令和原版收據遭拒 | `forms.mjs` 的 `validate`、`application.mjs` 的 `command`、`onboarding.mjs` 的 `onboardingReceipt` | `7c0929b0` 在 HTTP 前拋出 `action`。僅在探針行程中把命令加入陣列，正式 HTTP 200、原版 1、題庫 `MEASURED` 仍拋出 `INVALID_RESPONSE`。修正後三種文件操作都保留第 1 版，一般操作仍驗證遞增版本與 `detail` | `81dcf747`、`ffa0ff36`、`3bd8d82c`，下列 A、B、C 退出 0 | 本機 WSGI 使用合成登入與記憶體 SQL 夾具 |
+| 2．來源、版本、渠道、權限或能力不符 | `documentTargets`、`storeChangeAllowed`、`readOnboarding`、`Interaction`，依 `_DOCUMENT_ACTIONS` 及 `_dispatch_document` | 顯示 `r900` 的來源只送引用修訂 7。拒絕錯店、錯渠道、舊版、額外參數、空理由、缺權、離線和切換中送出。唯讀無操作，切回同店恢復權限後才可查核 | `a9949d56`、`54c263c0`、`4ddb71dd`，B、C 退出 0，含 `documentContract`、`documentSelection` | D 的實際 RLS 與選店快照待 CI |
+| 3．分項失敗、重播、撤回回應遺失 | `checkDocument`、`checkBank`、`receiptNote`、`checkSource`、`refreshStore` | 索引完成仍可有題庫缺件。核對題庫、量測識別、已測與待補測清單及可重試狀態。拒絕錯配收據。寫前 GET 失敗不產生待查寫入，POST 失聯後無直接重送，撤回最後來源後只刪除一次 | `033ebd60` 至 `4ddb71dd`，A、B、C 退出 0，含 `documentControls`、`checkLostDocument` | 未連真實引擎或模型 |
+| 4．舊瀏覽器主機無題庫派送器 | `api_server.py` 的 `MerchantControlsScenario`、`MerchantDocumentsScenario` 與 `api.spec.mjs` 的 `merchantDocuments` | 保留未組裝入口和一般導入，新增正式 `create_application`、`OnboardingQuestionBank`、`SourceIngestionDispatcher` 與 PG 來源批准、撤回和題庫事件查表。沿用合成登入，原文、模型與引擎傳輸用測試替身，不注入導入 domain | `94b817ed`、`54c263c0`，C 語法與匯入退出 0。D 略過或未執行 | 完整 CI 須實跑 PG16、桌面與 320px |
+| 5．移除舊判讀與同版交付 | `sourceCards`、`renderStore`、`onboardingChange` 和下列刪改清單 | 移除固定未組裝文案與所有命令都需加一版的判讀。保留原有多業態、責任關係、一般導入與成員設定回歸 | C 退出 0。最終本機 SHA、遠端、PR head、快速檢查與實際檢出 SHA 以本卡 handoff 為準 | Antigravity2 獨審後由派工器觸發同版完整 CI，合併與外部驗收另記 |
+
+### 本機重現與待執行項目
+
+A. 基線與修正版探針均在工作樹內以 `python3` 子程序呼叫 `node --input-type=module`，透過標準輸入輸出把預設客戶端的請求交給 `tests/full_v1/application/test_onboarding_question_bank_wiring.py` 的 `application(monkeypatch, store, store.api)` 和 `call`。基線先用 `Merchant()` 與 `post(app, "START", 0, services=["lodging"], work=["faq"])`，對 `store.target` 送 `RECONCILE_SOURCE`，再在同一 Node 行程臨時執行 `ONBOARDING_ACTIONS.push("RECONCILE_SOURCE")` 隔離第二個錯誤。沒有改寫基線檔案。修正後在 `54c263c0` 驗直接命令，`db2079f4` 和 `4ddb71dd` 再用 `workbench_dom.mjs` 的 `environment` 掛載 `mount`，由原夾具補足引用與治理查詢的合成資料列，第一筆檢索失敗，撤回提交成功後截斷回應。正式導入 GET 和 POST 全部 200，結果如下。
+
+| 依畫面順序執行 | 導入版本 | 索引與題庫 | 重讀結果 |
+| --- | --- | --- | --- |
+| `START` 住宿、一般詢問 | 0 → 1 | 尚待索引 | 顯示可核對的文件 |
+| `RECONCILE_SOURCE` | 1 | `INDEXED`、`INCOMPLETE` | 待補測 1 題 |
+| `REPLAY_SOURCE` | 1 | `INDEXED`、`MEASURED` | 僅補測 1 題 |
+| `WITHDRAW_SOURCE` | 1 | 直接探針為 `DELETED`、`MEASURED` | 截斷時顯示未知，引用歸零，沒有重送按鈕 |
+| `REPLAY_SOURCE` 查回原事件 | 1 | `DELETED`、`UNCHANGED` | 引擎全程為 GET、PATCH、DELETE、GET，導入紀錄共一版 |
+
+B. Node 24.22.3 的 `node --test --test-name-pattern='讀取失敗與缺少授權|導入送出後遺失|導入收據驗|導入命令 422' tests/full_v1_interaction/{interaction,workbench_decisions}.test.mjs` 通過 4 項。此為 C 內既有案例的聚焦檢查，不另計總數。
+
+C. `4ddb71dd174570c84418e2978943d867e733d5ff`，Python 3.12.3。下列 pytest 通過 232 項，含 Node 四組 TAP 驗證，依序為 interaction 91、thread_timeline 31、thread_workbench_dom 89、workbench_decisions 222，均無跳過。變更的 MJS 逐檔 `node --check`、測試主機類別匯入、`git diff --check origin/dev...HEAD` 均退出 0。repository validation 核對 12 份原檔、1748 個本地連結和 5 份原型 JavaScript。
+
+```bash
+python3 -m pytest -q tests/full_v1_interaction/test_node_tap.py tests/full_v1_interaction/test_client.py tests/full_v1/application/test_onboarding_question_bank_wiring.py tests/full_v1/onboarding --tb=short --disable-warnings
+python3 -B -c 'from tests.full_v1_browser.api_server import MerchantDocumentsScenario, MerchantControlsScenario; assert issubclass(MerchantDocumentsScenario, MerchantControlsScenario)'
+python3 scripts/validate_repository.py
+```
+
+D. `python3 -m pytest -q -rs tests/db/full_v1_onboarding/test_question_bank_onboarding.py --disable-warnings` 退出 0，因沒有設定 `ENG02_ADMIN_DATABASE_URL` 或 `DATABASE_URL`，**1 項略過**。本 VM 禁止啟動測試主機、Playwright 或 Compose，**未跑瀏覽器**。同版完整 CI 的 `db-repository-tests`、`workbench-browser` 與 `workbench-api-browser` 仍須通過。受管瀏覽器沿用 `FLOW-01` 與 `TOUCH-FLOW`，以 Enter、Space、Tab 和窄屏觸控操作 `#onboard-RECONCILE_SOURCE-0`、`#onboard-REPLAY_SOURCE-0`、`#withdraw-reason-0`、`#onboard-WITHDRAW_SOURCE-0`、`#check-source-btn`，核對實際請求、快照、引用消失、一次撤回、題庫凍結與補測。預期附件為 `merchant-documents.json` 和 `source-event-320.png`。未連真實供應商、未部署、未操作真實訂單。
+
+### 刪改與回歸範圍
+
+- `clients/full_v1/{application,forms,interaction,onboarding,thread-workbench}.mjs` 修改既有讀寫、驗證與結果顯示。`git grep` 反查 `onboarding/commands`、`ONBOARDING_ACTIONS` 與三個文件命令，客戶端只由 `application.mjs` 送出，沒有增加其他寫入入口。
+- `tests/full_v1_interaction/{application.mjs,interaction.test.mjs,workbench_decisions.test.mjs,workbench_dom.mjs}` 和 `tests/full_v1_browser/{api_server.py,api.spec.mjs}` 更換無條件未組裝斷言，補合約、實際元件、HTTP 和查表案例。沒有刪檔，沒有改動合成主機的 `workbench.spec.mjs`、正式後端、題庫、來源服務、`#647` 或原始 UX。
+- 重查商家 DEV-5／6／7、`FV1-UI-TRAVELER`、`FV1-RETIRE-DUPLICATES-DEV-16`、語音 DEV-66／70／71 和 `DEV-FIX-AD48E70F1E62A0C8`。保留原受管登入、通知與規則、旅客、接手／交還／轉接、手機決定及先釋放遷移鎖再進組織擴充的順序。既有瀏覽器案例清單未變，舊卡通過紀錄不代替本候選的 CI。
+
 ## FV1-UI-MERCHANT-DEV-7 商家工作台導入、業態確認與服務責任關係接線
 
 基線：`origin/dev` `2691206b729d31f68cca1f403f22ebb627069c38`（含 `#654` `DEV-FIX-9EDC5C2523458903` 統一受管商家測試登入到期與資料庫時鐘、`#649`、`#641`、`#645`，透過 merge commit `1565822452877b9dbeb5f1f38d696ede0a02d74b` 正常合併，零衝突，保留原基線 `18e75cd8ac9b1ca9c22d4217ae7006e775ed257d` 的 `#639` `2a252b73`、`#640` `5baf3f09`、`#642` `18e75cd8` 與 `fc6e0a75` 歷史）。
