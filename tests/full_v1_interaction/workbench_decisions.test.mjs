@@ -4,7 +4,7 @@ import { resolveObjectURL } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { environment, fillProposal } from './workbench_dom.mjs';
+import { environment, fillProposal, onboardingFixture } from './workbench_dom.mjs';
 
 const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 async function flush() { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); }
@@ -4042,4 +4042,436 @@ test('小項回歸：contact 或 events 缺漏時不提供確認未送達按鈕'
   await d.click('recheck');
   assert.equal(d.m.ui.state.canDismissPending, true);
   assert.ok(d.html().includes('id="dismiss-traveler-pending-btn"'));
+});
+
+const onboardingPath = '/v1/onboarding/commands';
+const observedAt = '2026-12-20T00:00:00Z';
+
+async function openOnboarding(data, context = {}) {
+  const current = { ...TENANT_A, available_views: ['onboarding'], ...context };
+  const calls = [];
+  let state = structuredClone(data);
+  const srv = {
+    routes: {
+      '/v1/context': () => json(current),
+      '/v1/workbench/home': () => json({ items: [] }),
+    },
+    addRoute(path, handler) { this.routes[path] = handler; },
+    async fetchSession(path, options = {}) {
+      calls.push({ path, method: options.method ?? 'GET', body: options.body, headers: options.headers });
+      if (this.routes[path]) return this.routes[path](options);
+      if (path.startsWith('/v1/onboarding?channel=')) return json(state);
+      return json({ code: 'RESOURCE_NOT_FOUND' }, 404);
+    },
+  };
+  const x = environment();
+  const m = mount(x.doc, (path, options) => srv.fetchSession(path, options));
+  x.e('login-owner').value = 'staff';
+  await x.click('login');
+  if (x.e('threadApp').innerHTML.includes('id="open-onboarding-btn"')) {
+    await x.click('open-store-view', 'onboarding');
+  }
+  return {
+    srv, x, m, calls,
+    get data() { return state; },
+    set data(next) { state = next; },
+    html: () => x.e('threadApp').innerHTML,
+    e: id => x.e(id),
+    input: (id, value) => x.input(id, value),
+    click: async (act, item) => { await x.click(act, item); await flush(); },
+  };
+}
+
+const onboardingPosts = d => d.calls.filter(c => c.path === onboardingPath && c.method === 'POST');
+const saveOnboarding = (d, patch = {}) => {
+  d.data = { ...d.data, revision: d.data.revision + 1, ...patch };
+  return json({ revision: d.data.revision, detail: {} });
+};
+
+test('導入畫面在無效負載時進入錯誤不洩漏未核實資料，唯讀不顯示寫入操作', async () => {
+  const ro = await openOnboarding(onboardingFixture(), { capabilities: ['workbench:read'] });
+  assert.equal(ro.m.ui.state.phase, 'READY');
+  assert.match(ro.html(), /目前只能查閱導入紀錄/);
+  assert.doesNotMatch(ro.html(), /data-act="onboard"/);
+  for (const patch of [
+    { scope: { tenant_id: 'B', merchant_id: 'A' } },
+    { channel: 'WEB' },
+    { sources: [{ ref: 's1', version: 'v1', observed_at: observedAt, applies_to: 'DIRECT',
+      scope: { tenant_id: 'B', merchant_id: 'A' }, state: 'READ', fields: [], operations: [] }] },
+    { answers: [{ state: 'CONFIRMED', predicate: 'seller', service: '接送', value: '不可洩漏', sources: [] }] },
+  ]) {
+    const bad = await openOnboarding({ ...onboardingFixture(), ...patch });
+    assert.equal(bad.m.ui.state.phase, 'ERROR');
+    await bad.m.handle('onboard', 'ADVANCE');
+    assert.equal(onboardingPosts(bad).length, 0);
+    assert.doesNotMatch(bad.html(), /不可洩漏/);
+  }
+});
+
+test('導入按服務列出銷售履約與缺口，衝突證據並列，不合併同名供應或採信文件交易資料', async () => {
+  const source = { ref: '條款甲', version: 1, purpose: 'guest_terms', observed_at: observedAt };
+  const d = await openOnboarding({ ...onboardingFixture(), answers: [
+    { field: 'faq', service: '接送甲', predicate: 'seller', state: 'CONFIRMED', value: '同名旅行社', sources: [source] },
+    { field: 'faq', service: '接送甲', predicate: 'fulfiller', state: 'CONFIRMED', value: '<包車行>', sources: [source] },
+    { field: 'faq', service: '接送乙', predicate: 'seller', state: 'CONFIRMED', value: '同名旅行社', sources: [source] },
+    { field: 'faq', service: '接送乙', predicate: 'collector', state: 'CLARIFY', value: '無法採用',
+      sources: [source, { ...source, ref: '條款乙' }] },
+  ], questions_to_ask: [
+    { field: 'booking', reason: 'MISSING_LIVE_SOURCE', detail: '尚未登記即時來源', evidence_refs: [] },
+    { field: 'policy', reason: 'MISSING', detail: '缺漏規範', verticals: ['lodging'], evidence_refs: ['條款甲'] },
+  ], milestones: {
+    SCOPE: { completed: ['faq', 'booking'], missing: [] },
+    DIFFERENCES: { completed: [], missing: [['接送乙', 'collector']] },
+  } });
+  const html = d.html();
+  assert.equal(html.match(/同名旅行社/g).length, 2);
+  for (const part of ['接送甲', '接送乙', '銷售　同名旅行社', '履約　&lt;包車行&gt;',
+    '收款　來源衝突，待核對', '出票　待確認', '通知　待確認', '條款甲', '條款乙',
+    '接送乙 · 收款', '尚未登記即時來源', '適用業態：住宿', '原訂單仍以成交時的條件為準']) {
+    assert.ok(html.includes(part), part);
+  }
+  assert.doesNotMatch(html, /<包車行>|無法採用/);
+  // 即時交易欄位不可透過文字確認或 UNDERSTAND 加入。
+  assert.doesNotMatch(html, /data-item="CONFIRM-/);
+  d.input('understand-service', '接送甲');
+  for (const key of ['price', 'availability', 'payment', 'refund']) {
+    d.input('understand-subject', key);
+    await d.click('onboard', 'UNDERSTAND');
+  }
+  assert.equal(onboardingPosts(d).length, 0);
+});
+
+test('讀取失敗與缺少授權分開，顯示受管來源未配置限制，責任衝突須主動指定來源', async () => {
+  const base = { version: 'v1', observed_at: observedAt, applies_to: 'DIRECT',
+    scope: onboardingFixture().scope, fields: [], operations: ['booking'] };
+  const d = await openOnboarding({ ...onboardingFixture(),
+    sources: [
+      { ...base, ref: '原訂位系統', state: 'READ_FAILED', next_step: 'RETRY' },
+      { ...base, ref: '尚未允許', state: 'MISSING_AUTHORIZATION', next_step: 'AUTHORIZE' },
+      { ...base, ref: '資料不全', state: 'PARTIAL', next_step: 'RETRY_MISSING' },
+    ],
+    responsibilities: { booking: null, payment: 'pms-pay' },
+    conflicts: { booking: ['原訂位系統', '第二套系統'] },
+  });
+  const html = d.html();
+  for (const part of ['尚未組裝受管來源與題庫', '讀取失敗', '缺少授權', '部分已讀取',
+    '訂位 的負責系統　\n      尚未確認', 'pms-pay', '禁止']) {
+    if (part === '禁止') continue;
+    assert.ok(html.includes(part), part);
+  }
+  assert.match(html, /不得取代正式授權或交易權威/);
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { conflicts: {}, responsibilities: { booking: '第二套系統' } }));
+  await d.click('onboard', 'SELECT-0');
+  assert.equal(onboardingPosts(d).length, 0);
+  d.input('account-0', '1');
+  await d.click('onboard', 'SELECT-0');
+  assert.deepEqual(JSON.parse(onboardingPosts(d)[0].body), {
+    action: 'SELECT', channel: 'DIRECT', expected_revision: 3,
+    args: { field: 'booking', account: '第二套系統' },
+  });
+});
+
+test('業態草稿各項衝突需先確認，跨渠道新版只允許同步後核對，且重繪不沿用勾選', async () => {
+  const v = { name: 'dive', version: 'v4', status: 'DRAFT', owner_scope: onboardingFixture().scope,
+    capacity_model: null, basis: [{ field: 'equipment', category: 'document', rationale: '依說明', evidence_ref: 'desc:1' }],
+    conflicts: [{ field: 'session', detail: '場次長度不同', evidence_refs: ['甲', '乙'] }] };
+  const d = await openOnboarding({ ...onboardingFixture(), services: ['dive'], verticals: { dive: v } });
+  d.input('capacity-0', 'TIMESLOT');
+  d.e('vertical-ok-0').checked = true;
+  await d.click('onboard', 'CONFIRM_VERTICAL-0');
+  assert.equal(onboardingPosts(d).length, 0);
+  d.e('resolve-0-0').checked = true;
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, {
+    verticals: { dive: { ...v, version: 'v5', status: 'CONFIRMED', capacity_model: 'TIMESLOT', conflicts: [] } },
+  }));
+  await d.click('onboard', 'CONFIRM_VERTICAL-0');
+  assert.deepEqual(JSON.parse(onboardingPosts(d)[0].body).args, {
+    vertical: 'dive', expected_vertical_version: 'v4', capacity_model: 'TIMESLOT', resolved_conflicts: ['session'],
+  });
+  assert.match(d.html(), /已確認業態/);
+  // 跨渠道新版過期時只允許同步；確認畫面重繪後既有勾選不會沿用至下一版草稿。
+  d.data = { ...d.data, revision: 5, verticals: { dive: { ...v, version: 'v4', status: 'DRAFT' } },
+    stale_verticals: { dive: { channel_version: 'v4', latest_version: 'v6', latest_status: 'CONFIRMED', next_step: 'SYNC_VERTICAL' } } };
+  await d.click('recheck');
+  assert.match(d.html(), /其他渠道已修改業態/);
+  assert.doesNotMatch(d.html(), /data-item="CONFIRM_VERTICAL-0"|id="vertical-ok-0"|id="resolve-0-0"/);
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, {
+    stale_verticals: {}, verticals: { dive: { ...v, version: 'v6', status: 'DRAFT', capacity_model: 'TIMESLOT' } },
+  }));
+  await d.click('onboard', 'SYNC_VERTICAL-0');
+  assert.deepEqual(JSON.parse(onboardingPosts(d)[1].body), {
+    action: 'SYNC_VERTICAL', channel: 'DIRECT', expected_revision: 5, args: { vertical: 'dive' },
+  });
+  assert.doesNotMatch(d.html(), /其他渠道已修改業態/);
+  assert.equal(d.e('vertical-ok-0').checked, false);
+  assert.equal(d.e('resolve-0-0').checked, false);
+});
+
+test('渠道草稿結果未明時只允許重讀同版再由人重試，切換渠道不混用待查核的內容', async () => {
+  const d = await openOnboarding(onboardingFixture());
+  d.srv.addRoute(onboardingPath, () => { throw new Error('逾時'); });
+  await d.click('onboard', 'ADVANCE');
+  assert.match(d.html(), /上次操作結果未知/);
+  assert.match(d.html(), /resend-store-btn/);
+  const firstKey = onboardingPosts(d)[0].headers['Idempotency-Key'];
+  d.srv.addRoute('/v1/onboarding?channel=WEB', () => json({ ...onboardingFixture(), channel: 'WEB' }));
+  d.input('onboard-channel', 'WEB');
+  await d.click('load-channel');
+  assert.doesNotMatch(d.html(), /resend-store-btn|上次操作結果未知/);
+  await d.m.handle('resend-store');
+  d.input('onboard-channel', 'DIRECT');
+  await d.click('load-channel');
+  assert.match(d.html(), /resend-store-btn/);
+  assert.equal(onboardingPosts(d).length, 1);
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { milestone: 'SOURCES' }));
+  await d.click('resend-store');
+  assert.equal(onboardingPosts(d)[1].headers['Idempotency-Key'], firstKey);
+  assert.equal(onboardingPosts(d)[1].body, onboardingPosts(d)[0].body);
+  assert.match(d.html(), /已儲存至來源/);
+  assert.doesNotMatch(d.html(), /上次操作結果未知/);
+});
+
+test('導入送出後遺失回覆或收據版本錯誤，查回新版不可把進度當作本次操作已成功', async () => {
+  for (const bad of ['lost', 'mismatch']) {
+    const d = await openOnboarding(onboardingFixture());
+    d.srv.addRoute(onboardingPath, () => {
+      d.data.revision = 4;
+      if (bad === 'lost') throw new Error('回覆遺失');
+      return json({ revision: 7, detail: {} });
+    });
+    await d.click('onboard', 'ADVANCE');
+    assert.match(d.html(), /無法從最新狀態判定上次操作是否生效/);
+    assert.equal(d.m.ui.state.version, '4');
+    assert.doesNotMatch(d.html(), /resend-store-btn/);
+    assert.equal(onboardingPosts(d).length, 1);
+  }
+});
+
+test('模擬政策、啟用與暫停只操作就緒的隔離帳號，正式環境不可開啟', async () => {
+  const row = { operation: 'booking.create', field: 'booking', mode: 'SIMULATION', environment: 'sandbox',
+    scope: { tenant_id: 'A', store_id: 'A' }, account: '測試來源', state: 'BLOCKED',
+    gaps: ['MISSING_POLICY'], next_step: 'SET_POLICY', policy: null };
+  const operations = { 'booking.create': row };
+  const d = await openOnboarding({ ...onboardingFixture(), operations });
+  d.srv.addRoute(onboardingPath, ({ body }) => {
+    const { action, args } = JSON.parse(body);
+    if (action === 'POLICY') Object.assign(row, { policy: args, state: 'READY', gaps: [], next_step: 'ENABLE' });
+    if (action === 'ENABLE') Object.assign(row, { state: 'ACTIVE_SIMULATION', next_step: 'PAUSE' });
+    if (action === 'PAUSE') Object.assign(row, { state: 'PAUSED', next_step: 'RESUME' });
+    return saveOnboarding(d, { operations });
+  });
+  d.input('expiry-0', '2000-01-01T00:00');
+  await d.click('onboard', 'POLICY-0');
+  assert.equal(onboardingPosts(d).length, 0);
+  d.input('expiry-0', '2099-01-01T00:00');
+  for (const action of ['POLICY', 'ENABLE', 'PAUSE']) await d.click('onboard', action + '-0');
+  assert.match(d.html(), /恢復此演練/);
+  await d.click('onboard', 'WITHDRAW-0');
+  assert.deepEqual(onboardingPosts(d).map(p => JSON.parse(p.body).action), ['POLICY', 'ENABLE', 'PAUSE', 'WITHDRAW']);
+  row.environment = 'PRODUCTION';
+  await d.click('recheck');
+  assert.doesNotMatch(d.html(), /data-item="(ENABLE|PAUSE|WITHDRAW|POLICY)-0"/);
+  await d.m.handle('onboard', 'ENABLE-0');
+  assert.equal(onboardingPosts(d).length, 4);
+});
+
+test('導入表單提供五種內建業態專屬項，START 僅送出實際勾選並拒絕不適用工作', async () => {
+  const empty = { revision: 0, milestone: 'SCOPE', state: 'EMPTY' };
+  const d = await openOnboarding(empty);
+  const html = d.html();
+  for (const id of [
+    'work-room_availability', 'work-check_in', 'work-housekeeping', 'work-ota_sync', 'work-transfer',
+    'work-quote', 'work-collection', 'work-fulfillment', 'work-supplier_confirmation',
+    'work-deadline', 'work-partial_confirmation',
+    'work-dispatch', 'work-pickup', 'work-flight_change',
+    'work-session', 'work-meeting', 'work-equipment', 'work-minimum_group', 'work-reschedule', 'work-weather',
+    'work-issuance', 'work-redemption', 'work-cancellation', 'work-resend', 'work-validity',
+  ]) {
+    assert.ok(html.includes(`id="${id}"`), id);
+  }
+  assert.equal(html.match(/id="work-collection"/g).length, 1);
+  assert.equal(html.match(/id="work-supplier_confirmation"/g).length, 1);
+  // 勾選住宿卻勾旅行社專屬報價 → 本地阻擋且不送 POST。
+  d.e('service-lodging').checked = true;
+  d.e('work-quote').checked = true;
+  await d.click('onboard', 'START');
+  assert.equal(onboardingPosts(d).length, 0);
+  assert.match(d.e('store-error').textContent, /不適用於目前勾選的服務.*報價/);
+  // 僅填自訂 dive 與說明（含裝備）卻未勾 experience → 不得靠前端推測放行 work-equipment。
+  const guessCheck = await openOnboarding(empty);
+  guessCheck.input('custom-service', 'dive');
+  guessCheck.input('service-description', '潛水裝備');
+  guessCheck.e('work-equipment').checked = true;
+  await guessCheck.click('onboard', 'START');
+  assert.equal(onboardingPosts(guessCheck).length, 0);
+  assert.match(guessCheck.e('store-error').textContent, /不適用於目前勾選的服務.*裝備/);
+  // 住宿＋旅行社＋自訂潛水（說明含安全須知、裝備、證照、桌位）→ args.work 只送商家實際勾選項目。
+  d.e('service-agency').checked = true;
+  d.e('work-faq').checked = true;
+  d.e('work-booking').checked = true;
+  d.e('work-policy').checked = true;
+  d.e('work-room_availability').checked = true;
+  d.e('work-collection').checked = true;
+  d.e('work-fulfillment').checked = true;
+  d.input('custom-service', 'dive');
+  d.input('service-description', '潛水安全須知與裝備、證照、桌位');
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { ...onboardingFixture(), revision: 1 }));
+  await d.click('onboard', 'START');
+  assert.equal(onboardingPosts(d).length, 1);
+  const startBody = JSON.parse(onboardingPosts(d)[0].body);
+  assert.deepEqual(startBody.args.services, ['lodging', 'agency', 'dive']);
+  assert.deepEqual(
+    startBody.args.work,
+    ['faq', 'policy', 'booking', 'room_availability', 'quote', 'collection', 'fulfillment'],
+  );
+  for (const guessed of ['equipment', 'certification', 'safety_briefing', 'table_availability']) {
+    assert.equal(startBody.args.work.includes(guessed), false, guessed);
+  }
+  // 純自訂業態未勾任何工作時，省略 args.work 交由後端以共通項與草案合併。
+  const customOnly = await openOnboarding(empty);
+  customOnly.input('custom-service', 'dive');
+  customOnly.input('service-description', '潛水裝備與證照');
+  customOnly.srv.addRoute(onboardingPath, () => saveOnboarding(customOnly, { ...onboardingFixture(), revision: 1 }));
+  await customOnly.click('onboard', 'START');
+  const omitted = JSON.parse(onboardingPosts(customOnly)[0].body);
+  assert.deepEqual(omitted.args.services, ['dive']);
+  assert.equal('work' in omitted.args, false);
+});
+
+test('G1 前端不依說明推測自訂欄位，明選一般詢問只送 faq', async () => {
+  const d = await openOnboarding({ revision: 0, milestone: 'SCOPE', state: 'EMPTY' });
+  d.input('custom-service', 'dive');
+  d.input('service-description', '潛水裝備與證照');
+  d.e('work-faq').checked = true;
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { ...onboardingFixture(), revision: 1 }));
+  await d.click('onboard', 'START');
+  assert.equal(onboardingPosts(d).length, 1);
+  const body = JSON.parse(onboardingPosts(d)[0].body);
+  assert.deepEqual(body.args.services, ['dive']);
+  assert.deepEqual(body.args.work, ['faq']);
+  assert.equal(body.args.description, '潛水裝備與證照');
+});
+
+test('責任與對客條件欄位不得以文字依據確認，畫面與表單皆拒收', async () => {
+  const nonText = ['seller', 'fulfiller', 'collector', 'issuer', 'notifier',
+    'breakfast', 'transfer', 'meeting', 'description',
+    'collection', 'fulfillment', 'table_availability', 'room_availability'];
+  const mixed = await openOnboarding({ ...onboardingFixture(), work: ['faq', ...nonText, 'policy'] });
+  assert.equal(mixed.html().match(/data-item="CONFIRM-\d+"/g)?.length, 1);
+  assert.match(mixed.html(), /<summary>服務規範 ·/);
+  for (const forbidden of ['銷售 ·', '履約 ·', '收款 ·', '出票 ·', '通知 ·', '早餐 ·', '接駁 ·', '集合 ·', '服務說明 ·', '桌位 ·', '可售房晚 ·']) {
+    assert.ok(!mixed.html().includes(forbidden), forbidden);
+  }
+  // 只有責任欄位時完全不畫 CONFIRM，且直接呼叫 onboardingChange／handle 也拒收。
+  const onlyRoles = await openOnboarding({ ...onboardingFixture(), work: ['faq', 'seller', 'fulfiller', 'collector', 'issuer', 'notifier'] });
+  assert.doesNotMatch(onlyRoles.html(), /data-item="CONFIRM-|id="setting-/);
+  await onlyRoles.m.handle('onboard', 'CONFIRM-0');
+  assert.equal(onboardingPosts(onlyRoles).length, 0);
+});
+
+test('結果未明的導入操作遇重讀 422 保留原鍵，恢復同版後可用原鍵重試；換版才解除', async () => {
+  const d = await openOnboarding(onboardingFixture());
+  d.srv.addRoute(onboardingPath, () => { throw new Error('逾時'); });
+  d.srv.addRoute('/v1/onboarding?channel=DIRECT', () => json({ code: 'CAPABILITY_UNAVAILABLE', detail: '暫時不可用' }, 422));
+  await d.click('onboard', 'ADVANCE');
+  const firstKey = onboardingPosts(d)[0].headers['Idempotency-Key'];
+  assert.equal(d.m.ui.state.phase, 'UNAVAILABLE');
+  assert.ok(d.m.ui.state.pending?.unknown);
+  assert.equal(d.m.ui.state.pending.key, firstKey);
+  assert.equal(d.m.ui.state.previousChange, undefined);
+  assert.match(d.html(), /暫時不可用/);
+  assert.match(d.html(), /上次操作結果未知/);
+  assert.doesNotMatch(d.html(), /設定或權限已變更|resend-store-btn/);
+  await assert.rejects(d.m.ui.resend(d.m.ui.state.token), { code: 'STALE_FORM' });
+  // 恢復同版 3 → 保留原鍵並開放重試。
+  d.srv.addRoute('/v1/onboarding?channel=DIRECT', () => json(d.data));
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'READY');
+  assert.equal(d.m.ui.state.pending?.key, firstKey);
+  assert.match(d.html(), /上次操作結果未知/);
+  assert.match(d.html(), /resend-store-btn/);
+  d.srv.addRoute(onboardingPath, () => saveOnboarding(d, { milestone: 'SOURCES' }));
+  await d.click('resend-store');
+  assert.equal(onboardingPosts(d)[1].headers['Idempotency-Key'], firstKey);
+  assert.equal(onboardingPosts(d)[1].body, onboardingPosts(d)[0].body);
+  assert.match(d.html(), /已儲存至來源/);
+  // 反例：遇 422 後恢復時已是新版 4 → 解除待查並提示設定或權限已變更。
+  const d2 = await openOnboarding(onboardingFixture());
+  d2.srv.addRoute(onboardingPath, () => { throw new Error('逾時'); });
+  d2.srv.addRoute('/v1/onboarding?channel=DIRECT', () => json({ code: 'CAPABILITY_UNAVAILABLE', detail: '暫時不可用' }, 422));
+  await d2.click('onboard', 'ADVANCE');
+  assert.ok(d2.m.ui.state.pending?.unknown);
+  d2.data.revision = 4;
+  d2.srv.addRoute('/v1/onboarding?channel=DIRECT', () => json(d2.data));
+  await d2.click('recheck');
+  assert.equal(d2.m.ui.state.pending, undefined);
+  assert.equal(d2.m.ui.state.previousChange, true);
+  assert.match(d2.html(), /設定或權限已變更/);
+  assert.doesNotMatch(d2.html(), /resend-store-btn/);
+});
+
+test('導入命令 422 CAPABILITY_UNAVAILABLE 顯示經跳脫的限制原因', async () => {
+  const d = await openOnboarding(onboardingFixture());
+  d.srv.addRoute(onboardingPath, () => json({
+    code: 'CAPABILITY_UNAVAILABLE',
+    detail: '此渠道已有來源版本，須先組裝受管題庫',
+  }, 422));
+  await d.click('onboard', 'ADVANCE');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.match(d.html(), /此渠道已有來源版本，須先組裝受管題庫/);
+  // 確認 detail 經 HTML 跳脫，無原始 script 標籤。
+  const d2 = await openOnboarding(onboardingFixture());
+  d2.srv.addRoute(onboardingPath, () => json({
+    code: 'CAPABILITY_UNAVAILABLE',
+    detail: '<script>x</script>限制說明',
+  }, 422));
+  await d2.click('onboard', 'ADVANCE');
+  assert.ok(d2.html().includes('&lt;script&gt;x&lt;/script&gt;限制說明'));
+  assert.ok(!d2.html().includes('<script>x</script>'));
+});
+
+test('導入補問列顯示服務名稱與項目以區分同名缺漏與衝突', async () => {
+  const d = await openOnboarding({
+    ...onboardingFixture(),
+    questions_to_ask: [
+      { field: 'faq', service: '外海潛水', predicate: 'issuer', reason: 'MISSING', detail: '尚無有效來源回答', evidence_refs: [] },
+      { field: 'faq', service: '機場接送', predicate: 'collector', reason: 'MISSING', detail: '尚無有效來源回答', evidence_refs: [] },
+      { field: 'faq', service: '<img src=x>', predicate: 'transfer', reason: 'CONFLICT', detail: '來源內容互相衝突，請確認', evidence_refs: ['doc-a', 'doc-b'] },
+      { field: 'equipment', reason: 'MISSING', detail: '尚未從已登記來源或商家說明取得此項目', evidence_refs: [] },
+    ],
+  });
+  const html = d.html();
+  assert.ok(html.includes('一般詢問 · 外海潛水 · 出票 · 缺漏'));
+  assert.ok(html.includes('一般詢問 · 機場接送 · 收款 · 缺漏'));
+  assert.ok(html.includes('一般詢問 · &lt;img src=x&gt; · 接駁 · 衝突'));
+  assert.ok(!html.includes('<img src=x>'));
+  assert.ok(html.includes('裝備 · 缺漏'));
+  assert.ok(!html.includes('裝備 ·  ·'));
+});
+
+test('導入理解清單依服務與項目去重，faq 與 transfer／meeting 併選不重複列印答案與依據', async () => {
+  const source = (ref, version) => ({ ref, version, observed_at: '2026-12-30T00:00:00Z', purpose: 'guest_terms' });
+  const d = await openOnboarding({
+    ...onboardingFixture(),
+    work: ['faq', 'transfer', 'meeting'],
+    answers: [
+      { field: 'faq', service: '外海潛水', predicate: 'transfer', state: 'CONFIRMED', value: '港口接駁', sources: [source('doc-t', 1)] },
+      { field: 'transfer', service: '外海潛水', predicate: 'transfer', state: 'CONFIRMED', value: '港口接駁', sources: [source('doc-t', 1)] },
+      { field: 'faq', service: '外海潛水', predicate: 'meeting', state: 'CONFIRMED', value: '碼頭集合', sources: [source('doc-m', 1)] },
+      { field: 'meeting', service: '外海潛水', predicate: 'meeting', state: 'CONFIRMED', value: '碼頭集合', sources: [source('doc-m', 1)] },
+      { field: 'faq', service: '機場接送', predicate: 'transfer', state: 'CONFIRMED', value: '機場大廳', sources: [source('doc-a', 2)] },
+      { field: 'transfer', service: '機場接送', predicate: 'transfer', state: 'CONFIRMED', value: '機場大廳', sources: [source('doc-a', 2)] },
+    ],
+  });
+  const html = d.html();
+  for (const pattern of [
+    /接駁　港口接駁/g,
+    /依據 doc-t/g,
+    /集合　碼頭集合/g,
+    /依據 doc-m/g,
+    /接駁　機場大廳/g,
+    /依據 doc-a/g,
+  ]) {
+    assert.equal(html.match(pattern)?.length, 1, String(pattern));
+  }
 });

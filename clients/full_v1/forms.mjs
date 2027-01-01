@@ -6,7 +6,7 @@ export const travelerMessageAction = action => TRAVELER_MESSAGE_ACTIONS.includes
 // UI 編號只作追溯。多個區塊可共用同一個 controller 與返回堆疊。
 export const groups = {
   workspace: { verify: 'challenge_id code' }, // UI-01 connect / logout / traveler verify
-  onboarding: { onboard: 'action channel', importSource: 'source', retry: 'source' },
+  onboarding: { onboard: 'action channel' },
   home: { propose: 'case_id due_at merchant_text' },
   conversation: { text: 'message', 'take-over': 'case_id reason', 'return-to-ai': 'case_id', reply: 'message', note: 'message', link: 'identity evidence', unlink: 'reason', transfer: 'recipient' },
   voice: { call: '', 'take-over': 'case_id reason', 'return-to-ai': 'case_id', end: '', interrupt: 'correction', transfer: 'recipient', resume: 'reference', callback: 'contact', verify: 'operation', text: 'message' },
@@ -132,9 +132,28 @@ export function reviewable(value, tenant) {
     !/(?:^|_)(?:secret|token|nonce|password|credentials?|api_key)(?:_|$)/i.test(key) && reviewable(item, tenant));
 }
 
+export const ONBOARDING_ACTIONS = [
+  'START', 'ADVANCE', 'SOURCE', 'UNDERSTAND', 'SELECT', 'CONFIRM', 'REHEARSE',
+  'POLICY', 'WITHDRAW', 'ENABLE', 'PAUSE', 'CONFIRM_VERTICAL', 'SYNC_VERTICAL',
+];
+
+export const ONBOARDING_NON_TEXT_FIELDS = new Set([
+  'seller', 'fulfiller', 'collector', 'issuer', 'notifier',
+  'breakfast', 'transfer', 'meeting', 'description',
+  'faq', 'collection', 'fulfillment', 'notification',
+  'booking', 'payment', 'refund', 'quote', 'room_availability',
+  'issuance', 'redemption', 'dispatch', 'supplier_confirmation',
+  'price', 'availability', 'inventory', 'order_status', 'table_availability',
+]);
+
 export const storeChange = group => ['settings', 'connection', 'rules'].includes(group);
 
 export function storeChangeAllowed(group, data, action, body) {
+  if (group === 'onboarding') {
+    return action === 'onboard' && Number.isSafeInteger(data?.revision) &&
+      data.revision === body.expected_revision &&
+      (data.channel === undefined || data.channel === body.channel);
+  }
   if (group === 'rules') {
     const row = data.rules.find(r => r.rule === body.rule && r.version === body.expected_version);
     if (!row || !fresh(row.effective_expires_at ?? row.conditions.expires_at) ||
@@ -254,6 +273,11 @@ export function validate(group, action, body) {
   if (action === 'return-to-ai') check(object(body.ai_proposal), 'ai_proposal');
   if (action === 'onboard') {
     check(within(body.expected_revision, 0, Number.MAX_SAFE_INTEGER) && object(body.args ?? {}), 'expected_revision');
-    check('START ADVANCE SOURCE UNDERSTAND SELECT CONFIRM REHEARSE POLICY WITHDRAW ENABLE PAUSE'.split(' ').includes(body.action), 'action');
+    check(Object.keys(body).every(k => ['action', 'channel', 'expected_revision', 'args'].includes(k)), 'INVALID_REQUEST');
+    check(body.channel !== '*', 'channel');
+    check(ONBOARDING_ACTIONS.includes(body.action), 'action');
+    if (body.action === 'CONFIRM') {
+      check(text(body.args?.field) && !ONBOARDING_NON_TEXT_FIELDS.has(body.args.field), 'INVALID_REQUEST');
+    }
   }
 }

@@ -1220,6 +1220,11 @@ class Onboarding:
                         drafted_work.extend(draft.merged_work)
                 if work is None:
                     work = tuple(dict.fromkeys((*common_work, *drafted_work)))
+                elif work:
+                    work = tuple(dict.fromkeys((
+                        *work,
+                        *(field for vc in custom_configs for field in vc.clarification_fields),
+                    )))
                 detail = {
                     "vertical_drafts": {
                         vc.name: {

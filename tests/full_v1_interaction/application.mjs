@@ -679,6 +679,7 @@ async function exerciseMerchant({ role, writable, now }) {
   x.input('login-owner', 'staff');
   await x.click('login');
   assert.equal(html().includes('open-settings-btn'), role === 'MANAGER');
+  assert.equal(html().includes('open-onboarding-btn'), role === 'MANAGER');
   assert.equal(html().includes('open-connection-btn'), role !== 'VIEWER');
   if (role === 'VIEWER') return;
   if (role === 'MANAGER') {
@@ -978,9 +979,269 @@ async function exerciseStoreControls({ scenario, now, preference, scheduled }) {
   assert.equal(new Set(keys).size, posts.length);
 }
 
+async function exerciseOnboarding({ mode }) {
+  const x = environment();
+  const { ui } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  const check = id => {
+    const box = x.doc.getElementById(id);
+    assert.ok(box, id);
+    box.checked = true;
+  };
+  const load = async channel => {
+    x.input('onboard-channel', channel);
+    await x.click('load-channel');
+    assert.equal(sent.at(-1).path, '/v1/onboarding?channel=' + channel);
+  };
+  const change = async (item, channel, revision) => {
+    const prior = ui.state.version;
+    await x.click('onboard', item);
+    const request = sent.at(-2);
+    assert.equal(request.path, '/v1/onboarding/commands', JSON.stringify(ui.state));
+    assert.ok(request.headers['Idempotency-Key']);
+    assert.equal(JSON.parse(request.body).expected_revision, Number(prior));
+    assert.equal(sent.at(-1).path, '/v1/onboarding?channel=' + channel);
+    assert.equal(ui.state.version, String(revision), JSON.stringify(ui.state));
+  };
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  if (mode === 'denied') {
+    assert.doesNotMatch(html(), /open-onboarding-btn/);
+    return;
+  }
+  await x.click('open-store-view', 'onboarding');
+  assert.equal(ui.state.phase, 'EMPTY');
+  if (mode === 'readonly') {
+    assert.doesNotMatch(html(), /data-act="onboard"/);
+    return;
+  }
+  if (mode === 'sync') {
+    check('service-lodging');
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水安全與裝備、證照');
+    check('work-faq');
+    check('work-booking');
+    await change('START', 'DIRECT', 1);
+    assert.match(html(), /業態草稿/);
+    await load('LINE');
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水活動');
+    check('work-faq');
+    await change('START', 'LINE', 1);
+    x.input('capacity-0', 'TIMESLOT');
+    check('vertical-ok-0');
+    await change('CONFIRM_VERTICAL-0', 'LINE', 2);
+    assert.match(html(), /已確認業態/);
+    await load('DIRECT');
+    assert.match(html(), /其他渠道已修改業態/);
+    assert.doesNotMatch(html(), /data-item="CONFIRM_VERTICAL-0"/);
+    await change('SYNC_VERTICAL-0', 'DIRECT', 2);
+    assert.match(html(), /已確認業態/);
+    assert.match(html(), /活動場次/);
+    return;
+  }
+  if (mode === 'matrix') {
+    // G1: DIRECT starts dive (equipment), confirms v2; WEB starts dive with new keyword (certification).
+    assert.ok(html().includes('目前渠道　直營 · 第 0 版'));
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水裝備');
+    check('work-faq');
+    await change('START', 'DIRECT', 1);
+    assert.ok(html().includes('目前渠道　直營 · 第 1 版'));
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
+    for (const absent of ['policy', 'booking', 'payment', 'refund']) {
+      assert.equal(ui.state.data.work.includes(absent), false, absent);
+    }
+    // G2(a) DRAFT stage: LINE with no keywords inherits equipment into work & questions_to_ask.
+    await load('LINE');
+    assert.ok(html().includes('目前渠道　LINE · 第 0 版'));
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水活動');
+    check('work-faq');
+    await change('START', 'LINE', 1);
+    assert.ok(html().includes('目前渠道　LINE · 第 1 版'));
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
+    assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'equipment' && q.reason === 'MISSING'), true);
+    for (const absent of ['policy', 'booking', 'payment', 'refund']) {
+      assert.equal(ui.state.data.work.includes(absent), false, absent);
+    }
+    // Confirm dive v2 on DIRECT (clarification_fields = ['equipment']).
+    await load('DIRECT');
+    x.input('capacity-0', 'TIMESLOT');
+    check('vertical-ok-0');
+    await change('CONFIRM_VERTICAL-0', 'DIRECT', 2);
+    assert.match(html(), /已確認業態/);
+    // G1: WEB starts dive with new keyword certification -> succeeds, does not add certification.
+    await load('WEB');
+    assert.ok(html().includes('目前渠道　網站 · 第 0 版'));
+    assert.equal(html().includes('WEB · 第 0 版'), false);
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水裝備與證照');
+    check('work-faq');
+    await change('START', 'WEB', 1);
+    assert.ok(html().includes('目前渠道　網站 · 第 1 版'));
+    assert.equal(html().includes('WEB · 第 1 版'), false);
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.equal(ui.state.data.verticals.dive.version, 'v2');
+    assert.equal(ui.state.data.verticals.dive.status, 'CONFIRMED');
+    assert.deepEqual(ui.state.data.verticals.dive.clarification_fields, ['equipment']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
+    assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'equipment'), true);
+    assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'certification'), false);
+    // G2(a) CONFIRMED stage: EMAIL with no keywords inherits equipment into work & questions_to_ask.
+    await load('EMAIL');
+    assert.ok(html().includes('目前渠道　電子郵件 · 第 0 版'));
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水活動');
+    check('work-faq');
+    await change('START', 'EMAIL', 1);
+    assert.ok(html().includes('目前渠道　電子郵件 · 第 1 版'));
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment']);
+    assert.equal(ui.state.data.questions_to_ask.some(q => q.field === 'equipment' && q.reason === 'MISSING'), true);
+    for (const absent of ['policy', 'booking', 'payment', 'refund']) {
+      assert.equal(ui.state.data.work.includes(absent), false, absent);
+    }
+    return;
+  }
+  if (mode === 'source-registered') {
+    // G2(b): single-channel DIRECT with registered source supplying instructor and seller.
+    x.input('custom-service', 'dive');
+    x.input('service-description', '潛水裝備');
+    check('work-faq');
+    await change('START', 'DIRECT', 1);
+    assert.deepEqual(JSON.parse(sent.at(-2).body).args.work, ['faq']);
+    assert.deepEqual(ui.state.data.work, ['faq', 'equipment', 'instructor', 'seller']);
+    for (const absent of ['policy', 'booking', 'payment', 'refund']) {
+      assert.equal(ui.state.data.work.includes(absent), false, absent);
+    }
+    const qMap = new Map(ui.state.data.questions_to_ask.map(q => [q.field, q.reason]));
+    assert.equal(qMap.get('equipment'), 'MISSING');
+    assert.equal(html().includes('<summary>銷售 ·'), false);
+    return;
+  }
+  check('service-lodging');
+  check('service-agency');
+  x.input('custom-service', 'dive');
+  x.input('service-description', '潛水安全須知與裝備、證照、桌位');
+  check('work-faq');
+  check('work-booking');
+  check('work-policy');
+  check('work-room_availability');
+  check('work-quote');
+  check('work-collection');
+  check('work-fulfillment');
+  await change('START', 'DIRECT', 1);
+  assert.deepEqual(
+    JSON.parse(sent.at(-2).body).args.work,
+    ['faq', 'policy', 'booking', 'room_availability', 'quote', 'collection', 'fulfillment'],
+  );
+  for (const key of ['room_availability', 'quote', 'collection', 'fulfillment',
+    'equipment', 'certification', 'safety_briefing', 'table_availability']) {
+    assert.ok(ui.state.data.work.includes(key), `work missing ${key}`);
+  }
+  for (const unselected of ['payment', 'refund']) {
+    assert.equal(ui.state.data.work.includes(unselected), false, `unexpected unselected common: ${unselected}`);
+  }
+  const qByField = new Map(ui.state.data.questions_to_ask.map(q => [q.field, q.reason]));
+  assert.equal(qByField.get('room_availability'), 'MISSING_LIVE_SOURCE');
+  assert.equal(qByField.get('quote'), 'MISSING_LIVE_SOURCE');
+  assert.equal(qByField.get('equipment'), 'MISSING');
+  assert.equal(qByField.get('certification'), 'MISSING');
+  assert.equal(qByField.get('table_availability'), 'MISSING_LIVE_SOURCE');
+  assert.ok(html().includes('業態草稿') && html().includes('可售房晚') && html().includes('報價') &&
+    html().includes('裝備') && html().includes('證照') && html().includes('桌位'));
+  assert.match(html(), /尚未組裝受管來源與題庫/);
+  assert.match(html(), /<summary>服務規範 ·/);
+  for (const label of ['可售房晚 ·', '報價 ·', '收款 ·', '履約 ·', '桌位 ·', '訂位 ·']) {
+    assert.ok(!html().includes(`<summary>${label}`), `unexpected text setting: ${label}`);
+  }
+  x.input('capacity-0', 'TIMESLOT');
+  check('vertical-ok-0');
+  await change('CONFIRM_VERTICAL-0', 'DIRECT', 2);
+  assert.match(html(), /已確認業態/);
+  assert.match(html(), /活動場次/);
+  x.input('understand-service', '外海潛水');
+  x.input('understand-subject', 'seller');
+  await change('UNDERSTAND', 'DIRECT', 3);
+  assert.match(html(), /外海潛水/);
+  assert.match(html(), /銷售　待確認/);
+  x.input('setting-0', '店內規範第六版');
+  await change('CONFIRM-0', 'DIRECT', 4);
+  assert.match(html(), /店內規範第六版/);
+  await x.click('back');
+  await x.click('open-store-view', 'onboarding');
+  assert.equal(ui.state.version, '4');
+  for (let revision = 5; revision <= 8; revision++) await change('ADVANCE', 'DIRECT', revision);
+  x.input('scenario', '0');
+  x.input('scenario-ref', '演練缺少主系統');
+  await change('REHEARSE', 'DIRECT', 9);
+  assert.match(html(), /演練缺少主系統/);
+  assert.match(html(), /NO_SOURCE/);
+  assert.doesNotMatch(html(), /data-item="ENABLE-|data-item="POLICY-|data-item="ADVANCE"/);
+}
+
+async function exerciseOnboardingSwitchRevoke({ now }) {
+  Date.now = () => Date.parse(now);
+  const x = environment();
+  const { ui, render } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  const firstCtx = ui.state.context;
+  assert.ok(firstCtx.store_snapshot && firstCtx.available_views.includes('onboarding'));
+  await x.click('open-store-view', 'onboarding');
+  assert.equal(sent.at(-1).headers['X-Store-Snapshot'], firstCtx.store_snapshot);
+  assert.equal(ui.state.phase, 'EMPTY');
+  x.e('service-lodging').checked = true;
+  x.e('work-faq').checked = true;
+  // 首次送出遺失回應，切到 WEB 不混用 DIRECT 待查，切回 DIRECT 以原鍵重試。
+  await x.click('onboard', 'START');
+  assert.match(html(), /上次操作結果未知/);
+  assert.match(html(), /resend-store-btn/);
+  const firstKey = sent.find(r => r.path === '/v1/onboarding/commands').headers['Idempotency-Key'];
+  x.input('onboard-channel', 'WEB');
+  await x.click('load-channel');
+  assert.doesNotMatch(html(), /resend-store-btn/);
+  x.input('onboard-channel', 'DIRECT');
+  await x.click('load-channel');
+  assert.match(html(), /resend-store-btn/);
+  await x.click('resend-store');
+  const retryReq = sent.filter(r => r.path === '/v1/onboarding/commands').at(-1);
+  assert.equal(retryReq.headers['Idempotency-Key'], firstKey);
+  assert.equal(ui.state.version, '1');
+  await x.click('back');
+  // 切至 B 店無 onboarding 權限，直接開啟應零請求拒收。
+  const toB = ui.state.context.store_choices[0].selection_id;
+  x.input('store-choice', toB);
+  await x.click('switch-store');
+  const ctxB = ui.state.context;
+  assert.ok(!ctxB.available_views.includes('onboarding'));
+  const beforeCount = sent.length;
+  await ui.open({ group: 'onboarding' });
+  assert.equal(ui.state.error.code, 'CAPABILITY_UNAVAILABLE');
+  assert.equal(sent.length, beforeCount);
+  await ui.back();
+  render();
+  // 切回 A 店並遭遇撤權 (403) 清空畫面。
+  const toA = ui.state.context.store_choices[0].selection_id;
+  x.input('store-choice', toA);
+  await x.click('switch-store');
+  assert.notEqual(ui.state.context.store_snapshot, firstCtx.store_snapshot);
+  await x.click('open-store-view', 'onboarding');
+  assert.equal(sent.at(-1).headers['X-Store-Snapshot'], ui.state.context.store_snapshot);
+  await x.click('recheck');
+  assert.equal(ui.state.phase, 'DENIED');
+  assert.doesNotMatch(html(), /lodging|住宿|DIRECT/);
+}
+
 try {
   const initial = await receive();
   if (initial.scenario === 'store-switch') await exerciseStoreSwitch(initial);
+  else if (initial.scenario === 'onboarding') await exerciseOnboarding(initial);
+  else if (initial.scenario === 'onboarding-switch-revoke') await exerciseOnboardingSwitchRevoke(initial);
   else if (initial.scenario === 'search') await exerciseSearch(initial);
   else if (initial.scenario === 'attention') await exerciseAttention(initial);
   else if (initial.scenario === 'complaint-merchant') await exerciseComplaint(initial);
