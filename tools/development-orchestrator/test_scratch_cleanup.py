@@ -630,6 +630,51 @@ class SupervisorTests(ScratchCase):
         self.assertEqual(results, {name: name not in {"unused", "open-2"} for name in paths})
         self.assertEqual({e["name"] for e in sweep.entries}, {"unused", "open-2"})
 
+    def test_cli_resumes_after_timeout_and_revisits_kept_entries(self) -> None:
+        # 每次跑一個完整項目後才耗盡時間，跨程序驗證續掃及繞回。
+        first, second, last = (self.entry(name) for name in ("old", "middle", "last"))
+        for index, path in enumerate((first, second, last), 1):
+            os.utime(path, (index, index))
+        board = {"tasks": [{"id": "A", "status": "review", "next": str(first)}]}
+        (self.repo / "ai-status.json").write_text(json.dumps(board))
+        settings = scratch.scratch_cleanup_settings(self.config)
+        settings.update(idle_hours=0, protected_idle_hours=0)
+        code = """
+import runpy, sys
+from control_plane.infra import scratch_cleanup as sc
+consider = sc.Sweep.consider
+def one(self, path, name, idle_hours):
+    print(name)
+    consider(self, path, name, idle_hours)
+    self.deadline = 0
+sc.Sweep.consider = one
+sys.argv = [str(sc.LAUNCHER), *sys.argv[1:]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        def run(*flags):
+            result = subprocess.run(
+                [sys.executable, "-c", code, "--settings", json.dumps(settings),
+                 "--repo-root", str(self.repo), "--state-file", str(self.repo / ".orchestrator/state.json"),
+                 "--status-file", str(self.repo / "ai-status.json"),
+                 "--report-dir", str(self.repo / ".orchestrator/scratch-cleanup"), *flags],
+                cwd=scratch.LAUNCHER.parents[1], capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            name, report = result.stdout.splitlines()
+            self.assertEqual(json.loads(report)["errors"], [])
+            return name
+
+        self.assertEqual(run("--apply"), "old")
+        run()  # 預覽不能消耗進度。
+        self.assertEqual(run("--apply"), "middle")
+        self.assertFalse(second.exists())
+        self.assertEqual(run("--apply"), "last")
+        self.assertFalse(last.exists())
+        self.assertTrue(first.exists())
+        (self.repo / "ai-status.json").write_text("{}")
+        self.assertEqual(run("--apply"), "old")
+        self.assertFalse(first.exists())
+
     def test_unconfigured_supervisor_never_sweeps(self) -> None:
         state: dict = {}
         with mock.patch.object(scratch.subprocess, "Popen") as popen:
@@ -895,6 +940,70 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         self.assertEqual((report["removed"], report["archived"]), (1, 0), report)
         self.assertFalse(run_dir.exists())
         self.assertEqual(self.archived(), [])
+
+    def test_interrupted_and_shared_fixture_proofs_survive(self) -> None:
+        import shutil
+
+        suite = self.repo.parent / "suite/tests"
+        suite.mkdir(parents=True)
+        shutil.copy2(Path(__file__).resolve().parents[2] / "tests/conftest.py", suite / "conftest.py")
+        test_file = suite / "test_gen.py"
+        test_file.write_text("""
+import os, pytest, subprocess
+
+@pytest.fixture(scope="module")
+def shared(tmp_path_factory):
+    return tmp_path_factory.mktemp("hidden") / "nested"
+
+def test_create(tmp_path, shared, tmp_path_factory):
+    for path in (tmp_path / "repo", shared, tmp_path_factory.mktemp("candidate")):
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        (path / "data").write_text("fixture")
+        subprocess.run(["git", "-C", str(path), "add", "data"], check=True)
+
+def test_later(shared):
+    if os.environ["MODE"] == "interrupt":
+        os._exit(17)
+    if os.environ["MODE"] == "changed":
+        (shared / "data").write_text("only copy")
+""")
+        for mode in ("interrupt", "normal", "changed"):
+            with self.subTest(mode=mode):
+                run, state = self._ended_run(mode)
+                env = {**GIT_ENV, "TMPDIR": str(run), "MODE": mode}
+                env.pop("PYTEST_DEBUG_TEMPROOT", None)
+                result = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(test_file)],
+                    capture_output=True, text=True, env=env, timeout=60,
+                )
+                self.assertEqual(result.returncode, 17 if mode == "interrupt" else 0, result.stdout + result.stderr)
+                base = run / f"pytest-of-{getpass.getuser()}/pytest-0"
+                self.assertEqual((base / ".lock").exists(), mode == "interrupt")
+                manifest = base / scratch.PYTEST_PROVENANCE_FILENAME
+                self.assertTrue(manifest.is_file(), mode)
+                self.assertEqual(set(json.loads(manifest.read_text())["repos"]),
+                                 {"test_create0/repo", "hidden0/nested", "candidate0"})
+                report = self.sweep(hours=7, state=state, protected_idle_hours=720)
+                self.assertEqual(report["archived"], 0)
+                if mode == "changed":
+                    self.assertEqual((base / "hidden0/nested/data").read_text(), "only copy")
+                    self.assertEqual(report["kept"], {"unsaved_git": 1})
+                else:
+                    self.assertFalse(run.exists(), report)
+
+    def test_mixed_worker_reclaims_only_proven_pytest_run(self) -> None:
+        run, state = self._ended_run()
+        good = self._make_pytest_case_dir(run, "test_ok", pytest_num=1)
+        self._init_fixture_repo(good / "repo")
+        self.assertIsNotNone(scratch.write_pytest_fixture_git_provenance(good.parent))
+        other = self._make_pytest_case_dir(run, "test_other", pytest_num=2)
+        draft = self._init_fixture_repo(other / "manual", untracked=True) / "local.txt"
+        for apply in (False, True):
+            report = self.sweep(hours=7, state=state, protected_idle_hours=720, apply=apply)
+            self.assertEqual((report["removed"], report["archived"]), (1, 0), report)
+            self.assertEqual(good.parent.exists(), not apply)
+            self.assertEqual(draft.read_text(), "temp output")
+        self.assertTrue((other.parent.parent / "pytest-current").samefile(other.parent))
 
     def test_top_level_pytest_run_with_self_created_repo_is_removed_after_pytest_idle_hours(self) -> None:
         pytest_base = f"pytest-of-{getpass.getuser()}"
