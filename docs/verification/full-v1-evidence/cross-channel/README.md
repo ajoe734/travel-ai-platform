@@ -20,35 +20,52 @@
 
 ## 覆核
 
-從 repo 根目錄執行。第一個命令預期退出 1，缺口恰為上述三項。第二個核對兩份清單、情境案例與收據。
+從 repo 根目錄執行。第一個命令預期退出 1，缺口恰為上述三項。第二個合併兩份收據的逐案結果，核對 72 列、12 組情境與 31 個案例都只有一筆通過。兩個命令只讀 repo 內的檔案。
 
 ```bash
 D=docs/verification/full-v1-evidence/cross-channel
 python3 scripts/full_v1_evidence.py decfd85ac6f7eab7dda65fff8ff85c9ee9f3f367 $D/rows.json
 python3 - <<'PY'
-import json
+import hashlib, json
+from collections import defaultdict
 from pathlib import Path
 from scripts.full_v1_evidence import read_receipt
-root = Path("docs/verification/full-v1-evidence/cross-channel")
-sha = "decfd85ac6f7eab7dda65fff8ff85c9ee9f3f367"
-rows, scenarios = (json.loads((root / n).read_text()) for n in ("rows.json", "scenarios.json"))
-found = {}
+root = Path("docs/verification/full-v1-evidence")
+folder, sha = root / "cross-channel", "decfd85ac6f7eab7dda65fff8ff85c9ee9f3f367"
+rows = json.loads((folder / "rows.json").read_text())
+fixed = (root / "cross-channel/scenarios-decfd85a.json").read_bytes()
+assert hashlib.sha1(b"blob %d\0" % len(fixed) + fixed).hexdigest() == "b335e35123ab8b90b9377f3de0e7cb7c8fa96d57"
+scenarios = json.loads(fixed)
+found = defaultdict(list)
 for name in ("unit.json", "db.json"):
-    found.update(read_receipt(root / name, sha)[1])
-assert len(rows) == len({r["id"] for r in rows}) == len({r["case"] for r in rows}) == 72
+    for case, outcomes in read_receipt(folder / name, sha)[1].items():
+        found[case] += outcomes
+ids = [f"V1-AT-{n:03}" for n in range(1, 61)] + [f"UCV-AT-{n:03}" for n in range(1, 13)]
+assert sorted(r["id"] for r in rows) == sorted(ids) and len({r["case"] for r in rows}) == 72
 assert {r["candidate_sha"] for r in rows} == {sha}
 assert [s["scenario"] for s in scenarios] == list(range(1, 13))
 assert {a for s in scenarios for a in s["acceptance"]} == {f"UCV-AT-{n:03}" for n in range(1, 13)}
-assert all(found[c] == ["PASSED"] for s in scenarios for c in s["cases"])
-print("72 rows, 12 scenarios, one SHA")
+cases = [c for s in scenarios for c in s["cases"]]
+assert len(cases) == len(set(cases)) == 31
+bad = {c: found[c] for c in [*cases, *(r["case"] for r in rows)] if found[c] != ["PASSED"]}
+assert not bad, bad
+print("72 rows, 12 scenarios, 31 cases, one SHA")
 PY
 ```
 
 要直接核對原始 job，可沿用[原紀錄](../README.md)的下載腳本，將目錄、RUN 與 SHA 換成本次的值，列數改為 72。
 
+### 固定情境清單
+
+[scenarios-decfd85a.json](scenarios-decfd85a.json) 供 `decfd85a` 與 [`867d35bb`](../release-867d35bb/README.md) 的歷史覆核共用，不隨後續測試改名更新。
+
+- **來源：** 本目錄 `scenarios.json` 自 #463（`ddd3d928`）建立到 #671 修改前的原檔，取自 #671 的第一父版本 `4587597280ff570b1155e72c82ebbfbf09d840b7`，逐位元組相同。Git blob 為 `b335e35123ab8b90b9377f3de0e7cb7c8fa96d57`，覆核命令會核對。
+- **對照：** [`541bb21`](../release-541bb21/README.md) 自有的清單是同一個 blob，該頁繼續用自己的檔案。
+- **現行清單：** `scenarios.json` 供 `collect` 收集新版本，#671 起情境 3 分列 `[DELIVERED]` 與 `[FAILED]`，共 32 案。歷史收據只有未參數化的舊案例，不能代替這兩案。
+
 ## 兩份 12 項清單的對照
 
-兩份清單編號不同，不能依序號互抵。完整案例見 [scenarios.json](scenarios.json)，補充案例只作佐證，不另計分。
+兩份清單編號不同，不能依序號互抵。完整案例見[固定清單](scenarios-decfd85a.json)，補充案例只作佐證，不另計分。
 
 | UCV-11 情境 | 對應 UCV-AT | 差異與補充 |
 | --- | --- | --- |
@@ -90,3 +107,33 @@ PY
   - **語音確認，`VOICE-E2E-TRAVEL-01-DEV-54` 起：** `booking_confirmation` 要求決策與通話證詞的需求版本相同，改版後不能再替舊報價記下旅客同意，見[語音契約](../../../../specs/full_v1/voice/consent.md#決策版本核對voice-e2e-travel-01-dev-54)。
   - **仍有的限制：** 部署前建立且尚未送出的報價沒有版本，須重新報價。已同意但過期的組合維持 `RUNNING`，由商家處理，不會自動取消。
 - 047、060 待實機，059 待供應商帳號逐操作收據。沒有新增第三方元件。未部署、未操作真實供應商、未啟動常駐服務。
+
+## 歷史覆核修正（VOICE-E2E-TRAVEL-01-DEV-74）
+
+#671 更新現行清單後，本頁與 `867d35bb` 的覆核命令仍讀同一個檔案，因此對不上歷史收據。本次只改兩頁的連結與命令、新增固定清單與[回歸測試](../../../../tests/full_v1/acceptance/test_historical_scenario_receipts.py)。原始收據、逐列清單、現行清單、`collect` 與歷史預演紀錄都沒有修改。
+
+以 `370cf894` 的檔案離線核對已存收據，數字為恰有一筆 `PASSED` 的案例：
+
+| 受測版本與 run | 現行清單 | 固定清單 |
+| --- | --- | --- |
+| `decfd85a`，`51102676845` | 30／32 | 31／31 |
+| `867d35bb`，`51232252442` | 30／32 | 31／31 |
+| `541bb21`，`51698093722`，獨立對照 | 30／32 | 31／31 |
+
+三版缺的都是 `[DELIVERED]` 與 `[FAILED]`。
+
+| 驗收項 | 修改與依據 | 前版 → 本版 | 證據 |
+| --- | --- | --- | --- |
+| 固定清單與引用 | 兩頁的連結與命令改讀固定清單，並核對 blob | 讀可變清單，30／32 → 31／31 | 測試從兩頁取出命令執行，移除或改寫現行清單後結果不變 |
+| 拒絕異常結果 | 合併兩個 job 時保留每一筆結果 | `found.update` 讓後讀的資料庫結果蓋掉離線結果 → 跨 job 重複一律拒絕 | 錯版、缺案、重複、失敗、略過與參數錯配的負例 |
+| 現行 32 案 | 未修改 | 不變 | 兩版歷史結果送入正式 `collect`，`[DELIVERED]` 與 `[FAILED]` 都列為缺案 |
+
+```bash
+python3 -m pytest tests/full_v1/acceptance/test_historical_scenario_receipts.py tests/full_v1/acceptance/test_candidate_refresh_collect.py -v
+python3 scripts/validate_repository.py
+```
+
+- **離線結果：** 兩支測試 165 通過（新增 126、既有 39），沒有略過，`validate_repository.py` 通過。`test_candidate_refresh_collect.py` 需要 `db/requirements.txt`，沒有 `psycopg` 的環境會有 1 案收集失敗。
+- **舊版重現：** 在隔離副本換回 `370cf894` 的兩頁，本頁命令以 `[DELIVERED]` 的 `KeyError` 失敗。把新命令的合併改回覆蓋，四個跨 job 重複負例都失敗。
+- **未執行的遠端查核：** 本次沒有重新下載三個 run 的原始日誌。`867d35bb` 與 `541bb21` 頁內的原始雜湊核對要求照舊，測試只以合成日誌確認 `867d35bb` 的命令會拒絕雜湊不符。
+- **接回原卡：** 接回 `VOICE-E2E-TRAVEL-01` 的 `release_matrix` 歷史證據核對。這只修復歷史覆核，不改變任何外部驗收狀態。

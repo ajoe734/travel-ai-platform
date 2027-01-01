@@ -158,27 +158,59 @@
 | F10 | 33／34 | V1-AT-047。停寫與轉接反例另計 |
 | F11 | 22／25 | V1-AT-047、059、060 |
 | 住宿、交通、體驗、票券、旅遊服務與旅行社組合 | V1-AT-020 的同一旅程逐一查詢並完成 | 沒有真實供應商 |
-| UCV-11 的 12 項情境 | 31 個案例全部通過，對照見[情境清單](../cross-channel/scenarios.json) | 情境 2 只測到 LINE 改期後的提案與派送前確認，沒有涵蓋上表的舊報價反例 |
+| UCV-11 的 12 項情境 | 31 個案例全部通過，對照見[固定情境清單](../cross-channel/scenarios-decfd85a.json) | 情境 2 只測到 LINE 改期後的提案與派送前確認，沒有涵蓋上表的舊報價反例 |
 | 單案、單一提交、真人接手、租戶隔離 | UCV-AT-001、006、005／007、012 通過 | 沒有真實渠道 |
 
 ## 覆核
 
-需要 Actions 讀取權與 `db/requirements.txt`。第一個命令預期退出 1。第二個在記憶體內重新核對原始日誌，不寫檔。
+先離線核對已存收據。第一個命令預期退出 1，缺口恰為上述三項。第二個合併兩份收據的逐案結果，核對 72 列、12 組情境與 31 個案例都只有一筆通過。情境取自[固定清單](../cross-channel/README.md#固定情境清單)，不受現行清單異動影響。
 
 ```bash
 D=docs/verification/full-v1-evidence/release-867d35bb
 python3 scripts/full_v1_evidence.py 867d35bb051211f51088048266e9557c6a30ea83 $D/rows.json
 
 python3 - <<'PY'
+import hashlib, json
+from collections import defaultdict
+from pathlib import Path
+from scripts.full_v1_evidence import read_receipt
+root = Path("docs/verification/full-v1-evidence")
+folder, sha = root / "release-867d35bb", "867d35bb051211f51088048266e9557c6a30ea83"
+rows = json.loads((folder / "rows.json").read_text())
+fixed = (root / "cross-channel/scenarios-decfd85a.json").read_bytes()
+assert hashlib.sha1(b"blob %d\0" % len(fixed) + fixed).hexdigest() == "b335e35123ab8b90b9377f3de0e7cb7c8fa96d57"
+scenarios = json.loads(fixed)
+found = defaultdict(list)
+for name in ("unit.json", "db.json"):
+    for case, outcomes in read_receipt(folder / name, sha)[1].items():
+        found[case] += outcomes
+ids = [f"V1-AT-{n:03}" for n in range(1, 61)] + [f"UCV-AT-{n:03}" for n in range(1, 13)]
+assert sorted(r["id"] for r in rows) == sorted(ids) and len({r["case"] for r in rows}) == 72
+assert {r["candidate_sha"] for r in rows} == {sha}
+assert [s["scenario"] for s in scenarios] == list(range(1, 13))
+assert {a for s in scenarios for a in s["acceptance"]} == {f"UCV-AT-{n:03}" for n in range(1, 13)}
+cases = [c for s in scenarios for c in s["cases"]]
+assert len(cases) == len(set(cases)) == 31
+bad = {c: found[c] for c in [*cases, *(r["case"] for r in rows)] if found[c] != ["PASSED"]}
+assert not bad, bad
+print("72 rows, 12 scenarios, 31 cases, one SHA")
+PY
+```
+
+再核對原始日誌，需要 Actions 讀取權與 `db/requirements.txt`。第一個命令在記憶體內比對雜湊與逐行內容，不寫檔。
+
+```bash
+python3 - <<'PY'
 import hashlib, json, subprocess
+from collections import defaultdict
 from pathlib import Path
 from scripts.full_v1_evidence import parse_ci_log, parse_pytest_result
 
 root = Path("docs/verification/full-v1-evidence")
 sha = "867d35bb051211f51088048266e9557c6a30ea83"
 rows = json.loads((root / "release-867d35bb/rows.json").read_text())
-scenarios = json.loads((root / "cross-channel/scenarios.json").read_text())
-found = {}
+scenarios = json.loads((root / "cross-channel/scenarios-decfd85a.json").read_text())
+found = defaultdict(list)
 for name in ("unit.json", "db.json"):
     saved = json.loads((root / "release-867d35bb" / name).read_text())
     raw = subprocess.check_output(["gh", "api", "--allow-escape-sequences",
@@ -190,10 +222,14 @@ for name in ("unit.json", "db.json"):
     for row in (r for r in rows if r["receipt"] == name):
         assert [o for case, o in results if case == row["case"]] == ["PASSED"], row["id"]
         assert (row["run_id"], row["job"]) == (saved["run_id"], saved["job"])
-    found.update(results)
+    for case, outcome in results:
+        found[case].append(outcome)
 assert len({r["id"] for r in rows}) == len({r["case"] for r in rows}) == 72
-assert all(found[c] == "PASSED" for s in scenarios for c in s["cases"])
-print("72 rows, 12 scenarios, raw hashes match")
+cases = [c for s in scenarios for c in s["cases"]]
+assert len(scenarios) == 12 and len(cases) == len(set(cases)) == 31
+bad = {c: found[c] for c in [*cases, *(r["case"] for r in rows)] if found[c] != ["PASSED"]}
+assert not bad, bad
+print("72 rows, 12 scenarios, 31 cases, raw hashes match")
 PY
 
 python3 -m pytest tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py -v
