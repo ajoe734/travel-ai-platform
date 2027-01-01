@@ -1,9 +1,14 @@
 import {
   canHandleComplaint, canMarkNotification, canReopen, check, complaintAction, currentQuote,
-  groups, object, scheduleCommands, storeChange, storeChangeAllowed, text, travelerMessageAction, validate,
+  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, groups, object, scheduleCommands, storeChange, storeChangeAllowed, text,
+  travelerMessageAction, validate,
 } from './forms.mjs';
 
 const copy = structuredClone;
+const sourceAttempt = pending => pending?.action === 'onboard' && DOCUMENT_ACTIONS.includes(pending.body.action);
+function replayBody({ channel, expected_revision, args: { source_id, revision } }) {
+  return { action: 'REPLAY_SOURCE', channel, expected_revision, args: { source_id, revision } };
+}
 export const isWorkLease = action => ['take-over', 'return-to-ai'].includes(action);
 const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
@@ -243,6 +248,7 @@ export class Interaction {
         'follow-up': ['complaint_id', 'expected_revision'], resolve: ['complaint_id', 'expected_revision'],
         accept: ['quote'] };
       const retained = Object.fromEntries((fields[action] ?? []).filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
+      if (sourceAttempt({ action, body })) Object.assign(retained, replayBody(body), { action: body.action });
       // Work ID 已在 resource。租約也逐欄取值，不能保留 reason、ai_proposal 或額外的巢狀內容。
       if (isWorkLease(action) && object(body.expected_lease)) {
         const { thread_id, attempt_id, owner_epoch } = body.expected_lease;
@@ -489,6 +495,36 @@ export class Interaction {
     if (key && this.#pending.get(resource)?.key === key) this.#pending.delete(resource);
   }
 
+  // 文件操作不會推進導入版本。重讀後只允許查核同一來源事件，不重送撤回或索引請求。
+  async checkSource(token) {
+    const { route, version, data, pending, canCheckSource } = this.#state;
+    const resource = this.resourceKey();
+    check(token === this.#serial && canCheckSource && sourceAttempt(pending) && pending.unknown &&
+      this.#pending.get(resource) === pending && route.group === 'onboarding', 'STALE_FORM');
+    const { api, context } = this.#session;
+    const body = replayBody(pending.body);
+    check(storeChangeAllowed(route.group, data, 'onboard', body), 'STALE_FORM');
+    const current = ++this.#serial;
+    this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
+    try {
+      const receipt = await api.command(context, copy(route), { action: 'onboard', body, version, key: crypto.randomUUID() },
+        undefined, () => current === this.#serial && this.#pending.get(resource) === pending);
+      if (current !== this.#serial || this.#pending.get(resource) !== pending) return;
+      const { index_state: state, status } = receipt.source;
+      const withdrawn = ['WITHDRAW_PENDING', 'DELETED'].includes(state);
+      // 沒有可重播事件時可再對帳，但無法據此判定先前的撤回已生效。
+      if (withdrawn || (pending.body.action !== 'WITHDRAW_SOURCE' && (state === 'INDEXED' || status === 'NOT_ELIGIBLE'))) {
+        this.#pending.delete(resource);
+      }
+      ++this.#serial;
+      this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };
+      return this.#serial;
+    } catch (error) {
+      if (current !== this.#serial && !(context === this.#session?.context && sessionError(error))) return;
+      this.#fail(error);
+    }
+  }
+
   // 真人決定再送結果不明的轉接、個人註記或併入 Work。鍵與內容都取自原請求。只有成功才解除：
   // 被拒可能正是因為原請求已經成立，因此任何失敗都維持結果不明，由呼叫端以原鍵查核。
   async resend(token) {
@@ -503,7 +539,7 @@ export class Interaction {
     const takeover = route?.group === 'work' && pending?.action === 'take-over' &&
       text(pending.body.reason) && pending.body.expected_lease?.thread_id && data?.work_id === route.id &&
       this.#session.context.capabilities.includes('workbench:write');
-    check(token === this.#serial && data && pending?.unknown &&
+    check(token === this.#serial && data && pending?.unknown && !sourceAttempt(pending) &&
       this.#pending.get(this.resourceKey()) === pending &&
       (pending.action === 'transfer' || (canRetry && (takeover || notification || traveler || complaint ||
         ((storeChange(route.group, pending.action) || (route.group === 'onboarding' && pending.action === 'onboard')) &&
@@ -641,6 +677,19 @@ export class Interaction {
         }
         if (storeChange(route.group, pending.action) || (route.group === 'onboarding' && pending.action === 'onboard')) {
           if (route.group === 'onboarding') {
+            if (sourceAttempt(pending)) {
+              // 唯讀或暫時不可用時保留待查。能寫入時，依原導入版次與原文件修訂判定能否重播。
+              if (view.phase === 'UNAVAILABLE' || !view.actions.includes('onboard')) return;
+              if (!storeChangeAllowed(route.group, view.data, 'onboard', replayBody(pending.body))) {
+                this.#pending.delete(resource);
+                this.#state.previousChange = true;
+                return;
+              }
+              this.#state.canCheckSource = true;
+              this.#state.pending = pending;
+              this.#state.actions = [];
+              return;
+            }
             if (view.phase !== 'UNAVAILABLE' && Number.isSafeInteger(view.data?.revision) &&
                 !storeChangeAllowed(route.group, view.data, pending.action, pending.body)) {
               this.#pending.delete(resource);
@@ -799,6 +848,7 @@ export class Interaction {
     const command = { action, body, version, key };
     if (reusable) this.#lastAttempt.set(attemptKey, { key, resource });
     const pending = { action, key: command.key, body };
+    if (sourceAttempt(pending)) pending.body = { ...replayBody(body), action: body.action };
     if (route.group === 'traveler' && action === 'accept') pending.version = version;
     const edited = this.#drafts.get(draft);
     if (edited) edited.submitted = true;
@@ -806,15 +856,15 @@ export class Interaction {
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
     try {
-      const receipt = copy(await api.command(context, copy(route), command, this.#approval));
+      const receipt = copy(await api.command(context, copy(route), command, this.#approval,
+        () => current === this.#serial && this.#pending.get(resource) === pending));
       check(object(receipt), 'INVALID_RESPONSE');
       if (this.#pending.get(resource) !== pending) return;
       if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);
       else if (route.group === 'work' && data.work_id === route.id && ['schedule', 'stop'].includes(action)) {
         // 一律查回原工作。若緊接的讀取仍是舊版，不能再用它發起同一項異動。
         this.#pending.set(resource, { ...pending, unknown: true });
-      }
-      else this.#pending.delete(resource);
+      } else this.#pending.delete(resource);
       // 這次送出直接成功、完全沒有經過 CHECK_ORIGINAL——確定發生過，淘汰這把鍵（見 #lastAttempt
       // 宣告處的說明），下一次送出同樣內容是全新的意圖。
       this.#lastAttempt.delete(attemptKey);
@@ -857,10 +907,14 @@ export class Interaction {
       return this.#serial;
     } catch (error) {
       if (current !== this.#serial && this.#pending.get(resource) !== pending) {
+        if (error[DOCUMENT_NOT_SUBMITTED] && this.#pending.get(resource)?.key === key) {
+          this.#pending.delete(resource);
+        }
         if (context === this.#session?.context && sessionError(error)) this.#fail(error);
         return;
       }
-      const unknown = !error.status || error.status >= 500 || error.status === 408;
+      const unknown = !error[DOCUMENT_NOT_SUBMITTED] &&
+        (!error.status || error.status >= 500 || error.status === 408);
       if (edited && !unknown) edited.submitted = false;
       if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);
       else if (unknown) this.#pending.set(resource, { ...pending, unknown: true });

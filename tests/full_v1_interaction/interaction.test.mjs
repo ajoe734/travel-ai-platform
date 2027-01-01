@@ -4,7 +4,7 @@ import { application } from '../../clients/full_v1/application.mjs';
 import { validate, groups } from '../../clients/full_v1/forms.mjs';
 import { Interaction } from '../../clients/full_v1/interaction.mjs';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { environment, onboardingFixture } from './workbench_dom.mjs';
+import { documentFixture, documentRef, sourceReceipt, environment, onboardingFixture } from './workbench_dom.mjs';
 
 const merchant = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
@@ -1560,6 +1560,17 @@ test('導入入口拒絕假注入，已移除的舊動作、萬用渠道與無�
   ]) {
     assert.throws(() => validate('onboarding', 'onboard', bad));
   }
+  for (const command of ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE']) {
+    const args = command === 'WITHDRAW_SOURCE' ? { ...documentRef, reason: '過期' } : documentRef;
+    const body = { action: command, channel: 'LINE', expected_revision: 3, args };
+    validate('onboarding', 'onboard', body);
+    for (const patch of [{ revision: 0 }, { revision: '7' }, { revision: true }, { revision: 1.5 },
+      { revision: Number.MAX_SAFE_INTEGER + 1 }, { source_id: '顯示編號' }, { run_id: '決定題庫' },
+      { tenant_id: 'A' }, { ingestion_connector: true }, { reason: '  ' }]) {
+      assert.throws(() => validate('onboarding', 'onboard', { ...body, args: { ...args, ...patch } }));
+    }
+    if (command === 'WITHDRAW_SOURCE') assert.throws(() => validate('onboarding', 'onboard', { ...body, args: documentRef }));
+  }
   let injectedCalled = false;
   let fetched = false;
   const client = application(async path => {
@@ -1612,9 +1623,194 @@ test('導入權限門檻：無 available_views、無 actor_id、非主管角色�
   assert.deepEqual(ui.state.actions, []);
 });
 
-test('導入收據版本不符、跨租戶欄位與敏感鍵回應遭拒收', async () => {
+async function documentContract() {
+  const route = { group: 'onboarding', query: { channel: 'LINE' } };
+  const command = { action: 'onboard', version: '3', key: 'source-key',
+    body: { action: 'RECONCILE_SOURCE', channel: 'LINE', expected_revision: 3, args: documentRef } };
+  const receipt = sourceReceipt();
+  const source = { ...receipt.source, status: 'SUCCEEDED', retryable: false };
+  let view = documentFixture(), result = { revision: 3, source };
+  const requests = [];
+  const client = application(async (path, options) => {
+    requests.push([path, options.method]);
+    return response(options.method === 'GET' ? view : result);
+  }, { onboarding: { command: () => assert.fail('不可由注入的領域代送') } });
+  const send = () => client.command(onboardingManager, route, command);
+  assert.deepEqual(await send(), result);
+  assert.deepEqual(requests, [['/v1/onboarding?channel=LINE', 'GET'], ['/v1/onboarding/commands', 'POST']]);
+  const skipped = { ...documentRef, index_state: 'WITHDRAW_PENDING', status: 'SKIPPED_WITHDRAWN', retryable: false };
+  result = { revision: 3, source: skipped };
+  assert.deepEqual(await send(), result);
+  for (const patch of [{ revision: 8 }, { retryable: true }, { index_change: source.index_change }]) {
+    result = { revision: 3, source: { ...skipped, ...patch } };
+    await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  }
+  for (const patch of [{ revision: 4 }, { detail: {} }, { source: null }, { channel: 'WEB' }]) {
+    result = { revision: 3, source, ...patch };
+    await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  }
+  const event = source.index_change;
+  for (const patch of [
+    { source_id: crypto.randomUUID() }, { revision: 8 }, { revision: '7' }, { index_state: 'DELETED' },
+    { status: 'UNKNOWN' }, { index_change: null }, { retryable: 'false' }, { index_change_error: 'fail' },
+    { tenant_id: 'B' }, { channel: 'WEB' }, { index_change: { ...event, status: 'INCOMPLETE' } },
+    { index_change: { ...event, measurement: { ...event.measurement, run_id: event.measurement.run_id + 'x' } } },
+    { index_change: { ...event, measurement: { ...event.measurement, token: '不可顯示' } } },
+    { index_change: { ...event, measurement: { ...event.measurement, errors: ['TimeoutError'] } } },
+    { index_change: { ...event, measurement: { ...event.measurement, incomplete: event.measurement.measured } } },
+  ]) {
+    result = { revision: 3, source: { ...source, ...patch } };
+    await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  }
+  requests.length = 0;
+  for (const update of [
+    data => data.revision++, data => data.answers = [], data => data.answers[0].sources[0].version++,
+    data => data.sources[0].state = 'MISSING_AUTHORIZATION', data => data.answers[0].sources[0].kind = 'WEB',
+    data => data.answers[0].sources[0].channel = 'WEB', data => data.answers[0].channel = 'WEB',
+    data => data.answers[0].sources.push({ ...data.answers[0].sources[0], version: 8 }),
+  ]) {
+    view = documentFixture();
+    update(view);
+    await assert.rejects(send(), { code: 'STALE_FORM' });
+  }
+  view = documentFixture();
+  view.scope.tenant_id = 'B';
+  await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  view = documentFixture();
+  view.channel = 'WEB';
+  await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  assert.equal(requests.some(([, method]) => method === 'POST'), false);
+}
+
+async function checkLostIndexResponse() {
+  const route = { group: 'onboarding', query: { channel: 'LINE' } };
+  const replay = { action: 'REPLAY_SOURCE', channel: 'LINE', expected_revision: 3, args: documentRef };
+  for (const action of ['RECONCILE_SOURCE', 'REPLAY_SOURCE']) {
+    for (const index_state of ['PENDING', 'LAGGING', 'FAILED']) {
+      const ui = new Interaction(), posts = [];
+      const client = application(async (path, { method, body }) => {
+        if (path === '/v1/context') return response(onboardingManager);
+        if (method === 'GET') return response(documentFixture());
+        posts.push(JSON.parse(body));
+        if (posts.length === 1) {
+          if (action === 'RECONCILE_SOURCE') throw new Error('對帳回應遺失');
+          return response({}, 503);
+        }
+        return response({ revision: 3, source: { ...documentRef, index_state,
+          status: 'NOT_ELIGIBLE', retryable: false, index_change: null } });
+      });
+      await ui.connect(client, 'merchant');
+      await ui.open(route);
+      const original = { ...replay, action };
+      await ui.submit(ui.state.token, 'onboard', original);
+      assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+      await ui.refresh();
+      assert.ok(ui.state.canCheckSource);
+      assert.deepEqual(ui.state.actions, []);
+      await assert.rejects(ui.resend(ui.state.token), { code: 'STALE_FORM' });
+      await ui.checkSource(ui.state.token);
+      assert.equal(ui.state.receipt.source.status, 'NOT_ELIGIBLE');
+      await ui.refresh();
+      assert.deepEqual(posts, [original, replay]);
+      assert.equal(ui.state.pending, undefined, `${action} / ${index_state}`);
+      assert.deepEqual(ui.state.actions, ['onboard']);
+    }
+  }
+}
+
+async function documentSelection({ relogin = false } = {}) {
+  const ui = new Interaction();
+  const route = { group: 'onboarding', query: { channel: 'LINE' } };
+  const withdrawal = { action: 'WITHDRAW_SOURCE', channel: 'LINE', expected_revision: 3,
+    args: { ...documentRef, reason: '停止使用' } };
+  const choices = { A: 'a'.repeat(32), B: 'b'.repeat(32) };
+  const posts = [], wait = deferred();
+  let tenant = 'A', selection = 1, allowed = true, withheld = false, pause = false;
+  let login = 'e'.repeat(32);
+  const client = application(async (path, { method, body, headers }) => {
+    if (path === '/v1/context') {
+      if (method === 'POST') {
+        tenant = JSON.parse(body).selection_id === choices.A ? 'A' : 'B';
+        selection++;
+      }
+      const other = tenant === 'A' ? 'B' : 'A';
+      return response({ ...onboardingManager, tenant_id: tenant, login_ref: login,
+        ...(allowed ? {} : { capabilities: ['workbench:read'] }),
+        store_label: tenant, store_snapshot: String(selection).repeat(64),
+        store_choices: [{ tenant_id: other, label: other, selection_id: choices[other] }] });
+    }
+    assert.equal(headers['X-Store-Snapshot'], String(selection).repeat(64));
+    if (path === '/v1/workbench/home') return response({ items: [] });
+    if (method === 'GET') {
+      if (pause) await wait.promise;
+      const view = documentFixture();
+      if (withheld || tenant !== 'A') Object.assign(view, { sources: [], answers: [] });
+      view.scope = { tenant_id: tenant, merchant_id: tenant };
+      return response(view);
+    }
+    posts.push(JSON.parse(body));
+    if (!withheld) {
+      withheld = true;
+      throw new Error('撤回回應遺失');
+    }
+    return response(sourceReceipt('DELETED', 'UNCHANGED'));
+  });
+  await ui.connect(client, 'merchant');
+  await ui.open(route);
+  pause = true;
+  const beforePost = ui.submit(ui.state.token, 'onboard', withdrawal);
+  ui.logout();
+  wait.resolve();
+  await beforePost;
+  assert.deepEqual(posts, []);
+  pause = false;
+  await ui.connect(client, 'merchant');
+  await ui.open(route);
+  await ui.submit(ui.state.token, 'onboard', withdrawal);
+  await ui.refresh();
+  assert.ok(ui.state.canCheckSource);
+  if (relogin) {
+    ui.logout();
+    login = 'f'.repeat(32);
+    selection++;
+    await ui.connect(client, 'merchant');
+    await ui.open(route);
+    assert.deepEqual(ui.state.data.documentTargets, []);
+    assert.equal(ui.state.previousChange, true);
+    assert.deepEqual(ui.state.actions, ['onboard']);
+    assert.equal(ui.state.pending, undefined);
+    assert.doesNotMatch(JSON.stringify(ui.state), new RegExp(documentRef.source_id));
+    await assert.rejects(ui.checkSource(ui.state.token), { code: 'STALE_FORM' });
+    await assert.rejects(ui.submit(ui.state.token, 'onboard', withdrawal), { code: 'STALE_FORM' });
+    assert.deepEqual(posts, [withdrawal]);
+    return;
+  }
+  await ui.switchStore(client, choices.B);
+  await ui.open(route);
+  assert.deepEqual(ui.state.data.documentTargets, []);
+  assert.equal(ui.state.pending, undefined);
+  await ui.switchStore(client, choices.A);
+  allowed = false;
+  await ui.recheckContext();
+  await ui.open(route);
+  assert.doesNotMatch(JSON.stringify(ui.state), new RegExp(documentRef.source_id));
+  await assert.rejects(ui.checkSource(ui.state.token), { code: 'STALE_FORM' });
+  allowed = true;
+  await ui.recheckContext();
+  await ui.open(route);
+  await ui.checkSource(ui.state.token);
+  assert.equal(ui.state.receipt.source.index_state, 'DELETED');
+  assert.deepEqual(posts, [withdrawal, { ...withdrawal, action: 'REPLAY_SOURCE', args: documentRef }]);
+}
+
+test('導入收據驗遞增版與 detail，文件收據驗原版、來源、渠道及分項量測，拒絕跨店和敏感欄位', async () => {
+  await documentContract();
+  await documentSelection();
+  await documentSelection({ relogin: true });
+  await checkLostIndexResponse();
   for (const badReceipt of [
-    { revision: 9, detail: {} },
+    { revision: 9, detail: {} }, { revision: 4 }, { revision: 4, detail: {}, source: {} },
+    { revision: 4, detail: {}, question_bank_refresh: [sourceReceipt().source, {}] },
     { revision: 4, detail: { tenant_id: 'B' } },
     { revision: 4, detail: { api_key: 'leak' } },
   ]) {

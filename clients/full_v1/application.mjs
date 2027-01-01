@@ -1,8 +1,9 @@
 import { memberSettings, channelConnections, rulesView, overlappingRules } from './merchant.mjs';
-import { onboardingView } from './onboarding.mjs';
+import { onboardingReceipt, onboardingView } from './onboarding.mjs';
 import {
   ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
-  currentQuote, fields, identifier, instant, object, reviewable, scheduleCommands, storeChange, text,
+  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, currentQuote, fields, identifier, instant, object, scheduleCommands,
+  storeChange, storeChangeAllowed, text,
   travelerMessageAction, validate,
 } from './forms.mjs';
 
@@ -421,6 +422,28 @@ export function application(fetchSession, domains = {}) {
   const scoped = context => (path, body, headers = {}, options = {}) => send(path, body,
     context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers, options);
 
+  // 撤回後 READ 會失效。選店快照會輪替，原事件歸屬依登入、操作人、店家、渠道及導入版本核對。
+  // 每次請求仍帶當次快照。只保留送出的來源識別與修訂，絕不保存理由。
+  const withdrawals = new Map();
+  let activeLogin;
+  function events(context, channel, revision, create = false) {
+    const login = context.login_ref ?? context;
+    if (login !== activeLogin) {
+      withdrawals.clear();
+      activeLogin = login;
+    }
+    const scope = JSON.stringify([context.tenant_id, context.actor_id, channel, revision]);
+    if (create && !withdrawals.has(scope)) withdrawals.set(scope, new Map());
+    return withdrawals.get(scope);
+  }
+
+  async function readOnboarding(context, channel) {
+    const writable = context.capabilities.includes('workbench:write');
+    const data = await scoped(context)('onboarding?channel=' + segment(channel));
+    return onboardingView(context, data, channel, writable,
+      writable ? events(context, channel, data.revision)?.values() : []);
+  }
+
   return {
     async context(current, selection_id) {
       if (current === undefined) return verifiedStore(await send('context'));
@@ -664,14 +687,13 @@ export function application(fetchSession, domains = {}) {
           check(text(channel) && channel !== '*', 'UNSUPPORTED_FILTER');
           check(availableView(context, group), 'CAPABILITY_UNAVAILABLE');
           try {
-            data = await request('onboarding?channel=' + segment(channel));
+            return await readOnboarding(context, channel);
           } catch (error) {
             if (error.status !== 422) throw error;
             return { view_state: 'UNAVAILABLE', actions: [], data: {
               code: error.code ?? 'CAPABILITY_UNAVAILABLE', detail: error.detail ?? '目前無法使用導入服務。',
             } };
           }
-          return onboardingView(context, data, channel, canWrite);
         }
         default: throw { code: 'CAPABILITY_UNAVAILABLE' };
       }
@@ -679,9 +701,9 @@ export function application(fetchSession, domains = {}) {
       if (list) check(Array.isArray(data.items), 'INVALID_RESPONSE');
       return { data, actions, view_state: data.view_state ?? (list && !data.items.length ? 'EMPTY' : 'READY') };
     },
-    async command(context, route, command, approval) {
+    async command(context, route, command, approval, isCurrent = () => true) {
       const request = scoped(context);
-      const { action, body, key } = command;
+      const { action, body, key } = route.group === 'onboarding' ? structuredClone(command) : command;
       const domain = domainFor(route.group);
       const travelerRoute = ['traveler', 'travelerWork'].includes(route.group) ||
         (route.group === 'workspace' && action === 'verify');
@@ -855,11 +877,28 @@ export function application(fetchSession, domains = {}) {
         check(availableView(context, route.group), 'CAPABILITY_UNAVAILABLE');
         validate(route.group, action, body);
         check(text(key) && command.version === String(body.expected_revision) &&
+          route.id === undefined && Object.keys(route.query ?? {}).every(k => k === 'channel') &&
           (route.query?.channel ?? 'DIRECT') === body.channel, 'STALE_FORM');
-        const result = await request('onboarding/commands', body, headers);
-        check(result.revision === body.expected_revision + 1 && object(result.detail) &&
-          reviewable(result.detail, context.tenant_id), 'INVALID_RESPONSE');
-        return result;
+        if (DOCUMENT_ACTIONS.includes(body.action)) {
+          // 文件換版、撤權不一定改動導入版次。寫入前再讀一次，直接呼叫 command 也要核對。
+          try {
+            const current = await readOnboarding(context, body.channel);
+            check(isCurrent() && storeChangeAllowed('onboarding', current.data, action, body), 'STALE_FORM');
+          } catch (error) {
+            // GET 沒有發出變更，不應產生「寫入結果未知」或允許重送。
+            throw Object.assign(error, { [DOCUMENT_NOT_SUBMITTED]: true });
+          }
+        }
+        const withdrawal = body.action === 'WITHDRAW_SOURCE';
+        const history = withdrawal && events(context, body.channel, body.expected_revision, true);
+        if (withdrawal) history.set(body.args.source_id, fields(body.args, ['source_id', 'revision']));
+        try {
+          const result = await request('onboarding/commands', body, headers);
+          return onboardingReceipt(result, body, context.tenant_id);
+        } catch (error) {
+          if (withdrawal && error.status < 500 && error.status !== 408) history.delete(body.args.source_id);
+          throw error;
+        }
       }
       if (action === 'propose') {
         validate(route.group, action, body);
