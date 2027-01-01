@@ -44,7 +44,7 @@ def indexed(session, selected, x, visibility):
         ingestion_connector=RagflowIngestionConnector(boundary, transport=_FakeSyncTransport(
             [_sync_ok([{"id": doc}]), _sync_ok({"id": doc}), _sync_ok({})])))
     remote = _remote_doc(x["store"], doc, ds, sid, rev, payload, instance_id=inst, **fields)
-    sync.reconcile_document_index(session, selected, source_id=sid, revision=rev,
+    sync.reconcile_document_index(session, selected, require_index_change=False, source_id=sid, revision=rev,
         ingestion_connector=RagflowIngestionConnector(boundary, transport=_FakeSyncTransport(
             [_sync_ok({"docs": [remote]})])))
     chunk = dict(id="c-1", content=content.decode(), document_id=doc, document_keyword=remote["name"],

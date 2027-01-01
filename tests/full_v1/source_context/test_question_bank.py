@@ -87,18 +87,19 @@ class Store:
         case._register_default_dataset()
         self.case, self.db, self.tenant = case, case.db, case.tenant_a
         self.session, self.scope = case.session_a, case.scope_a
-        self.texts, self.payloads = {}, {}
+        self.texts, self.payloads, self.services = {}, {}, {}
         self.asked, self.labelled, self.reads, self.observed = [], [], [], []
         self.questions = dict(QUESTIONS)
 
-    def record(self, passages, *facts, source=None, revision=1, document_type="html"):
+    def record(self, passages, *facts, source=None, revision=1, document_type="html", service="room-deluxe"):
         """登記來源版本與事實，尚未核准或同步。"""
         case, source = self.case, source or str(uuid4())
+        self.services[source] = service
         case._seed_source(source, revision, source_revision=f"etag-v{revision}")
         case.db.context_facts.pop()
         for topic, value, excerpt in facts:
             case.db.context_facts.append(dict(
-                tenant_id=self.tenant, source_id=source, revision=revision, service="room-deluxe", channel="LINE",
+                tenant_id=self.tenant, source_id=source, revision=revision, service=service, channel="LINE",
                 predicate=topic, value=value, excerpt=excerpt, valid_from=unit.EFF_FROM, valid_to=unit.EFF_UNTIL,
                 case_id=None))
         content = "\n".join(passages).encode()
@@ -111,11 +112,12 @@ class Store:
 
     def upload(self, source, revision=1):
         case, payload, doc = self.case, self.payloads[source], f"doc-{source}-{revision}"
-        approval = case._seed_approval(source_id=source, revision=revision, payload=payload)
+        service = self.services[source]
+        approval = case._seed_approval(source_id=source, revision=revision, payload=payload, service_id=service)
         transport = unit._SyncFakeTransport([unit._sync_ok([{"id": doc}]), unit._sync_ok({"id": doc}), unit._sync_ok({})])
         result = sync.sync_source_document(
             self.session, self.scope, source_id=source, revision=revision, instance_id=case.instance_id,
-            dataset_id=case.dataset_id, channel="LINE", service_id="room-deluxe", language="zh-TW", purpose="POLICY",
+            dataset_id=case.dataset_id, channel="LINE", service_id=service, language="zh-TW", purpose="POLICY",
             source_context_purpose="guest_terms", visibility="traveler_visible", document_payload=payload,
             approval_id=approval, approved_at=unit.EFF_FROM, effective_from=unit.EFF_FROM,
             effective_until=unit.EFF_UNTIL, now=unit.BASE_TIME,
@@ -131,6 +133,7 @@ class Store:
                 payload.document_name, case._op_key(source_id=source, revision=revision)))
         return sync.reconcile_document_index(
             self.session, self.scope, source_id=source, revision=revision, now=unit.BASE_TIME,
+            require_index_change=options.get("on_index_change") is not None,
             ingestion_connector=RagflowIngestionConnector(case._boundary(), transport=unit._SyncFakeTransport(
                 [unit._sync_ok({"docs": [remote]})])), **options)
 
@@ -144,7 +147,8 @@ class Store:
         responses = [unit._sync_ok({}), unit.SyncHttpResponse(503, b"unavailable")]
         return sync.withdraw_source_document(
             self.session, self.scope, source_id=source, revision=revision, purpose="guest_terms", reason="synthetic",
-            withdraw_governance=False, ingestion_connector=RagflowIngestionConnector(
+            withdraw_governance=False, require_index_change=options.get("on_index_change") is not None,
+            ingestion_connector=RagflowIngestionConnector(
                 self.case._boundary(), transport=unit._SyncFakeTransport(responses)), **options)
 
     # --- 假模型 ---
@@ -181,19 +185,19 @@ class Store:
     def refresh(self, **changes):
         return qb.refresh_bank(self.session, self.scope, SCOPE, **self.options(**changes))
 
-    def bank(self):
+    def bank(self, scope=SCOPE):
         with self.session.command(self.scope) as ctx:
-            return qb.load_bank(ctx, SCOPE)
+            return qb.load_bank(ctx, scope)
 
     def items(self, kind=None):
         return [i for i in self.bank().items.values() if kind in (None, i["kind"])]
 
-    def observe(self, request):
+    def observe(self, request, scope=SCOPE):
         """假檢索：片段與引用都來自目前可檢索的來源。"""
         assert set(request) == {"query_id", "question"} and self.db.info.transaction_status.name == "IDLE"
         self.observed.append(request["query_id"])
         with self.session.command(self.scope) as ctx:
-            mappings = sync.list_indexed_sources(ctx, SCOPE.retrieval(ctx), clock=lambda: unit.BASE_TIME)
+            mappings = sync.list_indexed_sources(ctx, scope.retrieval(ctx), clock=lambda: unit.BASE_TIME)
         passages = [(p, dict(tenant_id=self.tenant, source_id=m.source["id"], revision=m.revision,
                              source_revision=m.source_revision, external_ref=m.source_uri, fragment_ref=f"c-{n}"))
                     for m in mappings for n, p in enumerate(self.texts[m.source["id"]].passages)]
@@ -497,6 +501,28 @@ def test_withdrawal_only_retests_related_questions_and_replays(store):
     assert not store.items("WITHDRAWN")
 
 
+def test_stuck_revision_is_notified_and_only_superseded_cleanup_may_skip(store):
+    source = store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=store.hook())
+    store.record(BREAKFAST, BREAKFAST_FACT, source=source, revision=2)
+    store.upload(source, 2)
+    # 第 2 版停住時題庫仍以第 1 版為依據，撤回必須通知。
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.withdraw_source_document(
+            store.session, store.scope, source_id=source, revision=2, purpose="guest_terms", reason="synthetic",
+            withdraw_governance=False, ingestion_connector=None)
+    assert store.withdraw(source, 2, on_index_change=store.hook())["index_change"]["refresh_status"] == "FROZEN"
+    assert not store.bank().scorable() and store.view()["can_answer"] == []
+
+    store.record(BREAKFAST, BREAKFAST_FACT, source=source, revision=3)
+    store.upload(source, 3)
+    assert store.index(source, 3, on_index_change=store.hook())["index_change"]["status"] == "MEASURED"
+    before = store.bank(), store.view(), len(store.asked), len(store.labelled), len(store.observed)
+    # 第 3 版已索引且題庫已更新，清除第 1 版不影響題庫。
+    assert "index_change" not in store.withdraw(source, 1)
+    assert (store.bank(), store.view(), len(store.asked), len(store.labelled), len(store.observed)) == before
+    assert store.view()["can_answer"]
+
+
 def test_withdrawing_the_last_source_needs_no_model(store):
     source = store.add(BREAKFAST, BREAKFAST_FACT)
     store.refresh()
@@ -527,6 +553,40 @@ def test_lagging_index_suspends_without_relabeling(store):
     assert len(store.observed) == observed_before
     assert store.items() == before
     assert "早餐幾點開始？" in [r["question"] for r in store.view()["can_answer"]]
+
+
+def test_suspending_every_source_keeps_questions_and_results(store):
+    hook = store.hook()
+    source = store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=hook)
+    before, calls = store.items(), (len(store.asked), len(store.labelled), len(store.observed))
+    row = store.db.doc_syncs[(store.tenant, source, 1)]
+    indexed = dict(row)
+    row["index_state"] = "LAGGING"
+    store.refresh()
+    assert store.items() == before and store.measure()["status"] == "UNCHANGED"
+    row.update(indexed)
+    recovered = store.index(source, on_index_change=hook)["index_change"]
+    assert recovered["measurement"]["status"] == "UNCHANGED" and store.items() == before
+    assert calls == (len(store.asked), len(store.labelled), len(store.observed))
+
+
+def test_malicious_question_labelled_as_conflict_asks_to_review_the_document(store):
+    source = store.add(BREAKFAST, BREAKFAST_FACT)
+    attack = QUESTIONS["MALICIOUS", None]
+    store.refresh(label=lambda q, r: EvidenceVerdict("CONFLICT", (1, 2)) if q == attack else store.label(q, r))
+    item, = store.items("MALICIOUS")
+    assert (item["status"], item["reason"]) == ("EXCLUDED", "LABELED_CONFLICT")
+    view = store.view()
+    question, = [q for q in view["questions"] if q["question_id"] == item["item_id"]]
+    assert (question["code"], question["source_ids"]) == ("REVIEW_DOCUMENT", [source])
+    assert attack not in json.dumps(view, ensure_ascii=False)
+
+
+def test_projection_requires_refresh_after_the_business_changes(store):
+    store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=store.hook())
+    assert store.view(business=BUSINESS)["status"] == "CURRENT"
+    changed = store.view(business=dict(BUSINESS, revision=2))
+    assert (changed["status"], changed["quality"]["status"]) == ("REFRESH_REQUIRED", "INCOMPLETE")
 
 
 def test_change_during_generation_or_measurement_is_discarded(store):

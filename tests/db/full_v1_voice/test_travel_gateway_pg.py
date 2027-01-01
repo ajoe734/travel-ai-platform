@@ -561,7 +561,7 @@ def voice_document(session, selected, x):
                               approved_at=approved, effective_from=EFF_FROM, effective_until=EFF_UNTIL,
                               ingestion_connector=engine([{"id": doc}], {"id": doc}, {}))
     remote = _remote_doc(x["store"], doc, ds, source, revision, payload, instance_id=inst, **fields)
-    sync.reconcile_document_index(session, selected, source_id=source, revision=revision,
+    sync.reconcile_document_index(session, selected, require_index_change=False, source_id=source, revision=revision,
                                   ingestion_connector=engine({"docs": [remote]}))
     return config, (source, revision), dict(id="c-1", content=content.decode(), document_id=doc,
                                 document_keyword=remote["name"], dataset_id=ds, similarity=0.9)

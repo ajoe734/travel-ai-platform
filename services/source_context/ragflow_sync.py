@@ -3559,13 +3559,14 @@ def reconcile_document_index(
     ingestion_connector: RagflowIngestionConnector,
     now: datetime | str | None = None,
     on_index_change: Callable[[dict[str, Any]], Any] | None = None,
-    require_index_change: bool = False,
+    require_index_change: bool = True,
 ) -> dict[str, Any]:
     """三段式對帳遠端 RAGFlow 啟用狀態與來源版本證據；缺失、停用或漂移時禁止引用。
 
     ``on_index_change`` 只在本次對帳確認 ``INDEXED`` 並提交、連線已恢復 ``IDLE`` 後呼叫，
-    例如 ``question_bank.index_change_hook`` 執行增量更新與量測。``require_index_change=True``
-    時必須顯式提供 ``on_index_change``，禁止未配置時靜默略過。重複對帳會重複通知，接收端須可重播。
+    例如 ``question_bank.index_change_hook`` 執行增量更新與量測。未提供時在交易與外部
+    I/O 前拒絕，只有隔離量測與低階同步測試可明示 ``require_index_change=False`` 排除。
+    重複對帳會重複通知，接收端須可重播。
     """
     _require_session_command(session)
     _validate_index_change_hook(on_index_change, required=require_index_change)
@@ -4148,13 +4149,13 @@ def withdraw_source_document(
     ingestion_connector: RagflowIngestionConnector,
     withdraw_governance: bool = True,
     on_index_change: Callable[[dict[str, Any]], Any] | None = None,
-    require_index_change: bool = False,
+    require_index_change: bool = True,
 ) -> dict[str, Any]:
     """三段式撤回：TX1 立即提交阻擋檢索 → 交易外嚴格對帳與刪除 → TX2 複核身分回寫回執。
 
     ``on_index_change`` 在撤回提交且連線恢復 ``IDLE`` 後呼叫，例如
-    ``question_bank.index_change_hook`` 執行增量更新與量測；``require_index_change=True`` 時
-    必須顯式提供 ``on_index_change``，禁止未配置時靜默略過。不論遠端刪除是否已完成，檢索都已被阻擋。
+    ``question_bank.index_change_hook`` 執行增量更新與量測。未提供時在交易與外部 I/O 前拒絕，
+    排除方式與 ``reconcile_document_index`` 相同。不論遠端刪除是否已完成，檢索都已被阻擋。
     """
     _require_session_command(session)
     _validate_index_change_hook(on_index_change, required=require_index_change)
@@ -4269,7 +4270,7 @@ class SourceIngestionDispatcher:
         return reconcile_document_index(
             session, scope, source_id=source_id, revision=revision,
             ingestion_connector=ingestion_connector, now=now,
-            on_index_change=self._hook(session, scope), require_index_change=True,
+            on_index_change=self._hook(session, scope),
         )
 
     def withdraw_source_document(self, session, scope, *, source_id, revision, purpose, reason,
@@ -4277,7 +4278,7 @@ class SourceIngestionDispatcher:
         return withdraw_source_document(
             session, scope, source_id=source_id, revision=revision, purpose=purpose, reason=reason,
             ingestion_connector=ingestion_connector,
-            on_index_change=self._hook(session, scope), require_index_change=True,
+            on_index_change=self._hook(session, scope),
         )
 
     def replay_document_index_change(self, session, scope, *, source_id, revision, vertical_key=None, run_id=None):
