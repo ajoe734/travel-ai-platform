@@ -1,6 +1,7 @@
 import {
   canHandleComplaint, canMarkNotification, canReopen, check, complaintAction, currentQuote,
-  DOCUMENT_ACTIONS, groups, object, scheduleCommands, storeChange, storeChangeAllowed, text, travelerMessageAction, validate,
+  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, groups, object, scheduleCommands, storeChange, storeChangeAllowed, text,
+  travelerMessageAction, validate,
 } from './forms.mjs';
 
 const copy = structuredClone;
@@ -909,13 +910,13 @@ export class Interaction {
       return this.#serial;
     } catch (error) {
       if (current !== this.#serial && this.#pending.get(resource) !== pending) {
-        if (sourceAttempt(pending) && error.notSubmitted && this.#pending.get(resource)?.key === key) {
+        if (error[DOCUMENT_NOT_SUBMITTED] && this.#pending.get(resource)?.key === key) {
           this.#pending.delete(resource);
         }
         if (context === this.#session?.context && sessionError(error)) this.#fail(error);
         return;
       }
-      const unknown = !(sourceAttempt(pending) && error.notSubmitted) &&
+      const unknown = !error[DOCUMENT_NOT_SUBMITTED] &&
         (!error.status || error.status >= 500 || error.status === 408);
       if (edited && !unknown) edited.submitted = false;
       if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);

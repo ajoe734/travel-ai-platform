@@ -2,7 +2,8 @@ import { memberSettings, channelConnections, rulesView, overlappingRules } from 
 import { onboardingReceipt, onboardingView } from './onboarding.mjs';
 import {
   ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
-  DOCUMENT_ACTIONS, currentQuote, fields, identifier, instant, object, scheduleCommands, storeChange, storeChangeAllowed, text,
+  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, currentQuote, fields, identifier, instant, object, scheduleCommands,
+  storeChange, storeChangeAllowed, text,
   travelerMessageAction, validate,
 } from './forms.mjs';
 
@@ -425,14 +426,14 @@ export function application(fetchSession, domains = {}) {
   // 每次請求仍帶當次快照。只保留送出的來源識別與修訂，絕不保存理由。
   const withdrawals = new Map();
   let activeLogin;
-  function events(context, channel, revision) {
+  function events(context, channel, revision, create = false) {
     const login = context.login_ref ?? context;
     if (login !== activeLogin) {
       withdrawals.clear();
       activeLogin = login;
     }
     const scope = JSON.stringify([context.tenant_id, context.actor_id, channel, revision]);
-    if (!withdrawals.has(scope)) withdrawals.set(scope, new Map());
+    if (create && !withdrawals.has(scope)) withdrawals.set(scope, new Map());
     return withdrawals.get(scope);
   }
 
@@ -440,7 +441,7 @@ export function application(fetchSession, domains = {}) {
     const writable = context.capabilities.includes('workbench:write');
     const data = await scoped(context)('onboarding?channel=' + segment(channel));
     return onboardingView(context, data, channel, writable,
-      writable ? events(context, channel, data.revision).values() : []);
+      writable ? events(context, channel, data.revision)?.values() : []);
   }
 
   return {
@@ -885,11 +886,11 @@ export function application(fetchSession, domains = {}) {
             check(isCurrent() && storeChangeAllowed('onboarding', current.data, action, body), 'STALE_FORM');
           } catch (error) {
             // GET 沒有發出變更，不應產生「寫入結果未知」或允許重送。
-            throw Object.assign(error, { notSubmitted: true });
+            throw Object.assign(error, { [DOCUMENT_NOT_SUBMITTED]: true });
           }
         }
         const withdrawal = body.action === 'WITHDRAW_SOURCE';
-        const history = withdrawal && events(context, body.channel, body.expected_revision);
+        const history = withdrawal && events(context, body.channel, body.expected_revision, true);
         if (withdrawal) history.set(body.args.source_id, fields(body.args, ['source_id', 'revision']));
         try {
           const result = await request('onboarding/commands', body, headers);

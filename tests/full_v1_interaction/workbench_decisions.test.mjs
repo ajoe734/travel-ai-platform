@@ -4152,6 +4152,7 @@ async function openDocuments(context) {
 async function documentControls() {
   for (const capabilities of [['workbench:read'], [...TENANT_A.capabilities, 'journeys:offline']]) {
     const limited = await openDocuments({ capabilities });
+    if (capabilities.includes('journeys:offline')) assert.match(limited.html(), /離線旅程帳號無法操作受管文件/);
     assert.doesNotMatch(limited.html(), /data-item="(?:WITHDRAW|REPLAY|RECONCILE)_SOURCE/);
     await limited.m.handle('onboard', 'RECONCILE_SOURCE-0');
     assert.equal(onboardingPosts(limited).length, 0);
@@ -4209,6 +4210,11 @@ async function documentControls() {
   await missing.click('recheck');
   assert.match(missing.html(), /來源識別（source_id）與整數修訂號（revision）/);
   assert.doesNotMatch(missing.html(), /onboard-RECONCILE_SOURCE|onboard-WITHDRAW_SOURCE|onboard-REPLAY_SOURCE/);
+  missing.data = documentFixture();
+  missing.data.answers[0].sources[0].version = '7';
+  await missing.click('recheck');
+  assert.match(missing.html(), /整數修訂號（revision）/);
+  assert.doesNotMatch(missing.html(), /七點|onboard-RECONCILE_SOURCE/);
   const conflict = await openDocuments();
   const answer = conflict.data.answers[0];
   const other = { ...answer.sources[0], ref: crypto.randomUUID(), version: 8 };
@@ -4561,6 +4567,18 @@ test('結果未明的導入操作遇重讀 422 保留原鍵，恢復同版後可
 });
 
 test('導入命令 422 CAPABILITY_UNAVAILABLE 顯示經跳脫的限制原因', async () => {
+  const lost = await openDocuments();
+  lost.srv.addRoute('/v1/onboarding?channel=LINE', () => json({ code: 'UNAVAILABLE' }, 503));
+  await lost.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.equal(onboardingPosts(lost).length, 0);
+  lost.srv.addRoute('/v1/onboarding?channel=LINE', () => json(lost.data));
+  await lost.click('recheck');
+  assert.equal(lost.m.ui.state.pending, undefined);
+  lost.srv.addRoute(onboardingPath, () => json({ code: 'UNAVAILABLE', notSubmitted: true }, 503));
+  await lost.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.equal(onboardingPosts(lost).length, 1);
+  assert.match(lost.html(), /check-source-btn/);
+  assert.doesNotMatch(lost.html(), /resend-store-btn/);
   const unavailable = await openDocuments();
   unavailable.srv.addRoute(onboardingPath, () => json({ code: 'CAPABILITY_UNAVAILABLE', detail: '未配置此來源的受管連接器' }, 422));
   await unavailable.click('onboard', 'RECONCILE_SOURCE-0');

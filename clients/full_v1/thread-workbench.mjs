@@ -1442,6 +1442,10 @@ function renderError(state) {
     state.route?.group === 'travelerWork' ? '對話已更新，請重新查核接手進度。' :
     '報價或訂單已更新，請返回原行程重新核對。' : '目前無法讀取這筆行程，請核對工作編號與可用權限。') :
     store ? (state.error?.code === 'VERSION_CONFLICT' ? '據點資料已變更，請重新查核目前設定。' :
+      state.route?.group === 'onboarding' && state.error?.code === 'INVALID_ANSWER' ?
+        '無法核對導入答案與引用。請檢查來源識別（source_id）、整數修訂號（revision）和引用內容。' :
+      state.route?.group === 'onboarding' && state.error?.code === 'STALE_FORM' ?
+        '導入版本、文件修訂或授權已變更，請重新查核。' :
       state.route?.group === 'onboarding' &&
         ['INVALID_REQUEST', 'CAPABILITY_UNAVAILABLE'].includes(state.error?.code) && state.error?.detail ?
         esc(state.error.detail) : '目前無法使用此據點功能，請返回工作台或重新查核。') :

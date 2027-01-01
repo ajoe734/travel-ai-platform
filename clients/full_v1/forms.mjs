@@ -134,6 +134,8 @@ export function reviewable(value, tenant) {
 
 export const DOCUMENT_CHANNELS = ['LINE', 'WEB', 'EMAIL', 'VOICE'];
 export const DOCUMENT_ACTIONS = ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE'];
+// 只有本機送出前檢查能設定這個記號。伺服器錯誤的 JSON 欄位不能排除寫入結果未知。
+export const DOCUMENT_NOT_SUBMITTED = Symbol('documentNotSubmitted');
 export const documentTarget = row => identifier(row?.source_id) && Number.isSafeInteger(row.revision) && row.revision > 0;
 export const sameDocument = (row, target) => row.source_id === target?.source_id && row.revision === target.revision;
 

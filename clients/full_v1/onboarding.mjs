@@ -114,7 +114,8 @@ export function onboardingView(context, data, channel, writable, withdrawals = [
   const managed = !context.capabilities.includes('journeys:offline');
   const targets = !empty && managed && DOCUMENT_CHANNELS.includes(channel)
     ? documentTargets(data, withdrawals) : [];
-  return { data: { ...data, documentTargets: targets }, version: String(revision), view_state: empty ? 'EMPTY' : 'READY',
+  return { data: { ...data, documentTargets: targets, managedDocuments: managed },
+    version: String(revision), view_state: empty ? 'EMPTY' : 'READY',
     actions: writable ? ['onboard'] : [] };
 }
 
@@ -273,6 +274,7 @@ function receiptNote(receipt, data, esc) {
 
 function documentControls(data, edit, esc) {
   if (!DOCUMENT_CHANNELS.includes(data.channel)) return '<p>此渠道不支援受管文件操作。</p>';
+  if (!data.managedDocuments) return '<p>離線旅程帳號無法操作受管文件。</p>';
   if (!data.documentTargets.length) {
     return '<p>此渠道沒有可核對的文件來源識別（source_id）與整數修訂號（revision），無法操作文件。</p>';
   }
