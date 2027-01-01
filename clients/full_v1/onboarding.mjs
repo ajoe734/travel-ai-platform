@@ -1,5 +1,8 @@
 // 原工作台的導入內容。畫面依目前據點、渠道和版本組裝命令，資料與批准仍由服務端核對。
-import { ONBOARDING_NON_TEXT_FIELDS, check, instant, object, reviewable, text } from './forms.mjs';
+import {
+  DOCUMENT_ACTIONS, ONBOARDING_NON_TEXT_FIELDS, check, documentTarget, identifier, instant, object,
+  reviewable, sameDocument, text,
+} from './forms.mjs';
 
 const CHANNEL = { DIRECT: '直營', LINE: 'LINE', WEB: '網站', EMAIL: '電子郵件', VOICE: '語音', OTA: '訂房平台' };
 const STEP = { SCOPE: '工作範圍', SOURCES: '來源', DIFFERENCES: '理解差異', POLICY: '授權', REHEARSAL: '演練' };
@@ -50,7 +53,31 @@ for (const [svc, keys] of rows(BUILTIN_WORK)) {
   for (const key of keys) (VERTICAL_WORK_SERVICES[key] ??= []).push(svc);
 }
 
-export function onboardingView(context, data, channel, writable) {
+// resume 的 sources[].version 是顯示文字。只有 _answers 即時查回的 Citation 才帶有整數 revision。
+// 同一來源的引用互相矛盾時，不挑其中一版。撤回後引用會消失，只能查核原先綁定的事件。
+function documentTargets(data, withdrawals) {
+  const citations = new Map();
+  for (const answer of data.answers) {
+    for (const row of answer.sources) {
+      const previous = citations.get(row.ref);
+      const registered = data.sources.find(s => s.ref === row.ref);
+      const target = { source_id: row.ref, revision: row.version };
+      const eligible = documentTarget(target) && row.kind === 'DOCUMENT' && answer.state !== 'MISSING' &&
+        (!registered || (registered.state === 'READ' && Date.parse(registered.observed_at) === Date.parse(row.observed_at))) &&
+        (previous === undefined || (previous && sameDocument(previous, target)));
+      citations.set(row.ref, eligible ? target : null);
+    }
+  }
+  for (const target of withdrawals) {
+    const current = citations.get(target.source_id);
+    if (current === undefined || (current && sameDocument(current, target))) {
+      citations.set(target.source_id, { ...target, replayOnly: true });
+    }
+  }
+  return [...citations.values()].filter(Boolean);
+}
+
+export function onboardingView(context, data, channel, writable, withdrawals = []) {
   const { revision, scope } = data;
   const empty = data.state === 'EMPTY';
   check(Number.isSafeInteger(revision) && revision >= 0 && (revision === 0) === empty &&
@@ -82,7 +109,10 @@ export function onboardingView(context, data, channel, writable) {
       s.scope.merchant_id === context.tenant_id && text(s.version) && instant(s.observed_at) &&
       Object.hasOwn(READ, s.state) && distinct(s.fields) && distinct(s.operations)), 'INVALID_SOURCE');
   }
-  return { data, version: String(revision), view_state: empty ? 'EMPTY' : 'READY',
+  const managed = !context.capabilities.includes('journeys:offline');
+  const targets = !empty && managed && ['LINE', 'WEB', 'EMAIL', 'VOICE'].includes(channel)
+    ? documentTargets(data, withdrawals) : [];
+  return { data: { ...data, documentTargets: targets }, version: String(revision), view_state: empty ? 'EMPTY' : 'READY',
     actions: writable ? ['onboard'] : [] };
 }
 
