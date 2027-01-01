@@ -444,8 +444,7 @@ jobs:
                   const key = `${test.projectName} ${id}`;
                   const results = test.results ?? [];
                   const runs = results.map(r => r.status);
-                  const messages = results.flatMap(r => [r.error?.message, ...(r.errors ?? []).map(e => e?.message)].filter(Boolean));
-                  seen.push({ key, status: test.status, runs, messages });
+                  seen.push({ key, status: test.status, runs, results });
                 }
                 for (const child of suite.suites ?? []) walk(child);
               };
@@ -459,6 +458,8 @@ jobs:
               }
               const targetKey = `${project} ${failId}`;
               const injectedMarker = `負測注入前段失敗：${failId}`;
+              const fmtErr = e => (typeof e?.message === "string" ? e.message : (e?.value !== undefined ? String(e.value) : JSON.stringify(e)));
+              const hasInjected = e => typeof e?.message === "string" && e.message.includes(injectedMarker);
               for (const item of seen) {
                 if (!expectedSet.has(item.key)) {
                   errs.push(`出現非預期項目：${item.key}`);
@@ -468,11 +469,35 @@ jobs:
                   if (item.status !== "unexpected" || item.runs.length !== 1 || item.runs[0] !== "failed") {
                     errs.push(`${item.key} 應為單次 unexpected（failed），實際 ${item.status}（${item.runs.join("、") || "未執行"}）`);
                   }
-                  if (!item.messages.some(m => m.includes(injectedMarker))) {
-                    errs.push(`${item.key} 缺少注入失敗原因「${injectedMarker}」`);
+                  if (item.results.length >= 1) {
+                    const r = item.results[0];
+                    if (!r.error || typeof r.error !== "object") {
+                      errs.push(`${item.key} 缺少首錯 results[0].error`);
+                    } else if (!hasInjected(r.error)) {
+                      errs.push(`${item.key} 首錯 results[0].error 非注入失敗原因：${fmtErr(r.error)}`);
+                    }
+                    if (!Array.isArray(r.errors)) {
+                      errs.push(`${item.key} results[0].errors 非陣列（${typeof r.errors}）`);
+                    } else if (r.errors.length !== 1) {
+                      errs.push(`${item.key} results[0].errors 應恰有 1 筆注入錯誤，實際 ${r.errors.length} 筆：${r.errors.map(fmtErr).join(" | ")}`);
+                    } else if (!hasInjected(r.errors[0])) {
+                      errs.push(`${item.key} results[0].errors[0] 非注入失敗原因：${fmtErr(r.errors[0])}`);
+                    } else if (hasInjected(r.error) && r.error.message !== r.errors[0].message) {
+                      errs.push(`${item.key} results[0].error 與 results[0].errors[0] 訊息不一致`);
+                    }
                   }
-                } else if (item.status !== "expected" || item.runs.length !== 1 || item.runs[0] !== "passed") {
-                  errs.push(`${item.key} 應為單次 expected（passed），實際 ${item.status}（${item.runs.join("、") || "未執行"}）`);
+                } else {
+                  if (item.status !== "expected" || item.runs.length !== 1 || item.runs[0] !== "passed") {
+                    errs.push(`${item.key} 應為單次 expected（passed），實際 ${item.status}（${item.runs.join("、") || "未執行"}）`);
+                  }
+                  for (const r of item.results) {
+                    if (r.error != null) {
+                      errs.push(`${item.key} 通過案例不應含 error：${fmtErr(r.error)}`);
+                    }
+                    if (r.errors != null && (!Array.isArray(r.errors) || r.errors.length !== 0)) {
+                      errs.push(`${item.key} 通過案例不應含 errors（${Array.isArray(r.errors) ? r.errors.map(fmtErr).join(" | ") : typeof r.errors}）`);
+                    }
+                  }
                 }
               }
               const gateErrors = gateLog.split(/\r?\n/).filter(line => line.startsWith("錯誤："));
@@ -497,6 +522,7 @@ jobs:
               const collect = s => { for (const sp of s.specs ?? []) if ((sp.tests ?? []).length) specs.push(sp); for (const c of s.suites ?? []) collect(c); };
               for (const s of report.suites ?? []) collect(s);
               if (!specs.length) throw new Error("isolation report has no specs with tests");
+              const findTarget = () => (specs.find(sp => (sp.tests ?? []).some(t => t.status === "unexpected")) ?? specs[0]).tests[0];
               if (mode === "drop_last") {
                 specs.at(-1).tests = [];
               } else if (mode === "duplicate_all") {
@@ -510,8 +536,20 @@ jobs:
               } else if (mode === "report_errors") {
                 report.errors = [...(report.errors ?? []), { message: "synthetic runner error" }];
               } else if (mode === "non_injected_fail") {
-                const target = specs[0].tests[0];
+                const target = findTarget();
                 target.results = [{ ...(target.results?.[0] ?? {}), status: "failed", error: { message: "unexpected non-injected assertion failure" }, errors: [{ message: "unexpected non-injected assertion failure" }] }];
+              } else if (mode === "extra_target_error") {
+                const target = findTarget();
+                const firstResult = target.results?.[0] ?? {};
+                const existingErrors = Array.isArray(firstResult.errors)
+                  ? [...firstResult.errors]
+                  : (firstResult.error ? [firstResult.error] : []);
+                existingErrors.push({ message: "Error: fixture teardown failed" });
+                target.results = [{ ...firstResult, errors: existingErrors }];
+              } else if (mode === "mismatch_first_error") {
+                const target = findTarget();
+                const firstResult = target.results?.[0] ?? {};
+                target.results = [{ ...firstResult, error: { message: "Error: fixture teardown failed" } }];
               } else {
                 throw new Error(`unknown mode: ${mode}`);
               }
@@ -532,7 +570,7 @@ jobs:
             --grep 'FLOW-01 |FLOW-DECISION |FLOW-OPS-DESKTOP |FLOW-OPS-NARROW |FLOW-SAME-CASE |FLOW-TRAVELER |FLOW-MERCHANT-CONTROLS |FLOW-MERCHANT-DOCS '
           cp "$results" "$RUNNER_TEMP/standalone/isolation-desktop-results.json"
           check_isolation "$RUNNER_TEMP/standalone/isolation-desktop-results.json" chromium FLOW-01 "$DESKTOP_FLOW_GROUP" desktop
-          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail; do
+          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail extra_target_error mismatch_first_error; do
             mutate_isolation "$RUNNER_TEMP/standalone/isolation-desktop-results.json" "$RUNNER_TEMP/isolation-desktop-$mode.json" "$mode"
             must_fail '隔離錯誤：' check_isolation "$RUNNER_TEMP/isolation-desktop-$mode.json" chromium FLOW-01 "$DESKTOP_FLOW_GROUP" desktop
           done
@@ -543,7 +581,7 @@ jobs:
             --grep 'TOUCH-FLOW |TOUCH-DECISION-FLOW |TOUCH-OPS |TOUCH-DECISION-RENEW |TOUCH-TRAVELER |TOUCH-MERCHANT-CONTROLS |TOUCH-MERCHANT-DOCS '
           cp "$results" "$RUNNER_TEMP/standalone/isolation-touch-results.json"
           check_isolation "$RUNNER_TEMP/standalone/isolation-touch-results.json" chromium-touch TOUCH-FLOW "$TOUCH_FLOW_GROUP" touch
-          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail; do
+          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail extra_target_error mismatch_first_error; do
             mutate_isolation "$RUNNER_TEMP/standalone/isolation-touch-results.json" "$RUNNER_TEMP/isolation-touch-$mode.json" "$mode"
             must_fail '隔離錯誤：' check_isolation "$RUNNER_TEMP/isolation-touch-$mode.json" chromium-touch TOUCH-FLOW "$TOUCH_FLOW_GROUP" touch
           done
@@ -610,40 +648,61 @@ jobs:
             ' "$src" "$dst" "$mode" "$target_project"
           }
           standalone_status=0
+          : > "$RUNNER_TEMP/standalone-empty.json"
+          must_fail 'SyntaxError' \
+            bash -eo pipefail -c '{ echo "check"; env REQUIRED_CASES=FLOW-01 REQUIRED_TOUCH_CASES= node "$1" "$2" 2>&1; } | tee "$3"' \
+            _ "$gate" "$RUNNER_TEMP/standalone-empty.json" "$RUNNER_TEMP/standalone-neg-summary.log" || standalone_status=1
+          printf '{"suites":[' > "$RUNNER_TEMP/standalone-truncated.json"
+          must_fail 'SyntaxError' \
+            bash -eo pipefail -c '{ echo "check"; env REQUIRED_CASES=FLOW-01 REQUIRED_TOUCH_CASES= node "$1" "$2" 2>&1; } | tee "$3"' \
+            _ "$gate" "$RUNNER_TEMP/standalone-truncated.json" "$RUNNER_TEMP/standalone-neg-summary.log" || standalone_status=1
           run_standalone() {
             local slug=$1 title=$2 grep_pattern=$3 req_cases=$4 req_touch=$5 sibling_reasons=$6 sibling_cases=$7 sibling_touch=$8 target_project=$9
             local out_dir="$RUNNER_TEMP/standalone/$slug"
-            rm -rf api-test-results "$out_dir"
+            local run_rc=0 copy_rc=0 gate_rc=0 parse_rc=0 neg_rc=0
+            rm -rf api-test-results "$out_dir" "$RUNNER_TEMP/standalone-$slug-drop.json" "$RUNNER_TEMP/standalone-$slug-skip.json" "$RUNNER_TEMP/standalone-$slug-parse.err"
             mkdir -p "$out_dir"
-            local run_rc=0
             run --grep "$grep_pattern" || run_rc=$?
-            [ -f "$results" ] && cp "$results" "$out_dir/results.json"
-            [ -d api-test-results/artifacts ] && cp -r api-test-results/artifacts "$out_dir/artifacts"
-            local gate_rc=0
+            if [ -f "$results" ]; then
+              cp "$results" "$out_dir/results.json" || copy_rc=$?
+            fi
+            if [ -d api-test-results/artifacts ]; then
+              cp -r api-test-results/artifacts "$out_dir/artifacts" || copy_rc=$?
+            fi
             {
               echo "### 單跑收證：$title（對照整組耗時、初始化與登入分段）"
               if [ -f "$out_dir/results.json" ]; then
-                env REQUIRED_CASES="$req_cases" REQUIRED_TOUCH_CASES="$req_touch" node "$gate" "$out_dir/results.json"
+                env REQUIRED_CASES="$req_cases" REQUIRED_TOUCH_CASES="$req_touch" node "$gate" "$out_dir/results.json" 2>&1
               else
                 echo "錯誤：$title 單跑未產生 $results（run exit=$run_rc）"
                 false
               fi
             } | tee -a "$GITHUB_STEP_SUMMARY" || gate_rc=$?
-            local neg_rc=0
             if [ -f "$out_dir/results.json" ]; then
-              must_fail_all "$sibling_reasons" \
-                env REQUIRED_CASES="$sibling_cases" REQUIRED_TOUCH_CASES="$sibling_touch" node "$gate" "$out_dir/results.json" || neg_rc=$?
-              mutate_standalone "$out_dir/results.json" "$RUNNER_TEMP/standalone-$slug-drop.json" drop "$target_project"
-              must_fail "$target_project $title 有 0 筆結果" \
-                bash -eo pipefail -c '{ echo "check"; env REQUIRED_CASES="$1" REQUIRED_TOUCH_CASES="$2" node "$3" "$4"; } | tee "$5"' \
-                _ "$req_cases" "$req_touch" "$gate" "$RUNNER_TEMP/standalone-$slug-drop.json" "$RUNNER_TEMP/standalone-neg-summary.log" || neg_rc=$?
-              mutate_standalone "$out_dir/results.json" "$RUNNER_TEMP/standalone-$slug-skip.json" skip "$target_project"
-              must_fail "$target_project $title 狀態為 skipped（skipped）" \
-                bash -eo pipefail -c '{ echo "check"; env REQUIRED_CASES="$1" REQUIRED_TOUCH_CASES="$2" node "$3" "$4"; } | tee "$5"' \
-                _ "$req_cases" "$req_touch" "$gate" "$RUNNER_TEMP/standalone-$slug-skip.json" "$RUNNER_TEMP/standalone-neg-summary.log" || neg_rc=$?
+              if node -e 'const fs = require("fs"); const r = JSON.parse(fs.readFileSync(process.argv[1], "utf8")); if (!r || typeof r !== "object" || !Array.isArray(r.suites)) throw new Error("missing suites array");' "$out_dir/results.json" 2>"$RUNNER_TEMP/standalone-$slug-parse.err"; then
+                must_fail_all "$sibling_reasons" \
+                  env REQUIRED_CASES="$sibling_cases" REQUIRED_TOUCH_CASES="$sibling_touch" node "$gate" "$out_dir/results.json" || neg_rc=$?
+                if mutate_standalone "$out_dir/results.json" "$RUNNER_TEMP/standalone-$slug-drop.json" drop "$target_project"; then
+                  must_fail "$target_project $title 有 0 筆結果" \
+                    bash -eo pipefail -c '{ echo "check"; env REQUIRED_CASES="$1" REQUIRED_TOUCH_CASES="$2" node "$3" "$4"; } | tee "$5"' \
+                    _ "$req_cases" "$req_touch" "$gate" "$RUNNER_TEMP/standalone-$slug-drop.json" "$RUNNER_TEMP/standalone-neg-summary.log" || neg_rc=$?
+                else
+                  neg_rc=$?
+                fi
+                if mutate_standalone "$out_dir/results.json" "$RUNNER_TEMP/standalone-$slug-skip.json" skip "$target_project"; then
+                  must_fail "$target_project $title 狀態為 skipped（skipped）" \
+                    bash -eo pipefail -c '{ echo "check"; env REQUIRED_CASES="$1" REQUIRED_TOUCH_CASES="$2" node "$3" "$4"; } | tee "$5"' \
+                    _ "$req_cases" "$req_touch" "$gate" "$RUNNER_TEMP/standalone-$slug-skip.json" "$RUNNER_TEMP/standalone-neg-summary.log" || neg_rc=$?
+                else
+                  neg_rc=$?
+                fi
+              else
+                parse_rc=$?
+                echo "錯誤：$title 單跑報告無法解析（已保留原始檔於 $out_dir/results.json）：$(tr '\n' ' ' < "$RUNNER_TEMP/standalone-$slug-parse.err")" | tee -a "$GITHUB_STEP_SUMMARY" || true
+              fi
             fi
-            if [ "$run_rc" -ne 0 ] || [ "$gate_rc" -ne 0 ] || [ "$neg_rc" -ne 0 ]; then
-              echo "::error::單跑 $title 失敗（run_rc=$run_rc, gate_rc=$gate_rc, neg_rc=$neg_rc）"
+            if [ "$run_rc" -ne 0 ] || [ "$copy_rc" -ne 0 ] || [ "$gate_rc" -ne 0 ] || [ "$parse_rc" -ne 0 ] || [ "$neg_rc" -ne 0 ]; then
+              echo "::error::單跑 $title 失敗（run_rc=$run_rc, copy_rc=$copy_rc, gate_rc=$gate_rc, parse_rc=$parse_rc, neg_rc=$neg_rc）"
               standalone_status=1
             fi
           }

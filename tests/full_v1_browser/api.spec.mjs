@@ -90,67 +90,145 @@ function sanitizeTimingError(error) {
     .slice(0, 160);
 }
 
+const stepTimers = new WeakMap();
+
+function finalizeStepTimer(testInfo) {
+  stepTimers.get(testInfo)?.finalize();
+}
+
 function createStepTimer(testInfo) {
+  const testStarted = performance.now();
   const completed = [];
   let current = null;
   let firstFailed = null;
-  const annotation = { type: 'timing', description: 'status=started' };
-  testInfo.annotations.push(annotation);
-  const format = (done = false) => {
+  let frozenInFlight = null;
+  let frozen = false;
+  let frozenDescription = null;
+  const isBoundaryStatus = () => testInfo.status === 'timedOut' || testInfo.status === 'interrupted';
+  const boundaryNow = () => {
+    const now = performance.now();
+    if (testInfo.status === 'timedOut' && typeof testInfo.timeout === 'number' && testInfo.timeout > 0) {
+      return Math.min(now, testStarted + testInfo.timeout);
+    }
+    return now;
+  };
+  const extractBoundaryError = errorsBefore => {
+    const added = Array.isArray(testInfo.errors) ? testInfo.errors.slice(errorsBefore) : [];
+    const candidate = added.find(e => e?.message || e?.value)
+      ?? testInfo.error
+      ?? (Array.isArray(testInfo.errors) ? testInfo.errors.at(-1) : null);
+    if (candidate) return sanitizeTimingError(candidate.message ?? candidate.value ?? candidate);
+    if (testInfo.status === 'timedOut') return 'timedOut';
+    if (testInfo.status === 'interrupted') return 'interrupted';
+    return 'unfinished';
+  };
+  const format = () => {
     const parts = completed.map(([name, ms]) => `${name}_ms=${ms}`);
     parts.push(`steps_total_ms=${completed.reduce((sum, [, ms]) => sum + ms, 0)}`);
     if (firstFailed) {
       parts.push(`first_failed_action=${firstFailed.name}`);
-      parts.push(`first_failed_ms=${firstFailed.ms}`);
+      if (firstFailed.inFlightMs != null) parts.push(`in_flight_ms=${firstFailed.inFlightMs}`);
+      else parts.push(`first_failed_ms=${firstFailed.ms}`);
       parts.push(`first_failed_error=${firstFailed.error}`);
-    } else if (current && !done) {
+      if (frozenInFlight) {
+        parts.push(`in_flight_action=${frozenInFlight.name}`);
+        parts.push(`in_flight_ms=${frozenInFlight.ms}`);
+      } else if (current) {
+        parts.push(`in_flight_action=${current.name}`);
+        parts.push(`in_flight_ms=${Math.max(0, Math.round(performance.now() - current.started))}`);
+      }
+    } else if (current) {
       parts.push(`first_failed_action=${current.name}`);
-      parts.push(`in_flight_ms=${Math.round(performance.now() - current.started)}`);
+      parts.push(`in_flight_ms=${Math.max(0, Math.round(performance.now() - current.started))}`);
     } else {
       parts.push('first_failed_action=none');
     }
     return parts.join(', ');
   };
-  return {
+  const finalize = () => {
+    if (frozen) return;
+    if (current) {
+      const ms = Math.max(0, Math.round(boundaryNow() - current.started));
+      const error = extractBoundaryError(current.errorsBefore);
+      if (!firstFailed) {
+        firstFailed = { name: current.name, inFlightMs: ms, error };
+      } else {
+        frozenInFlight = { name: current.name, ms };
+      }
+      current = null;
+    } else if (!firstFailed && isBoundaryStatus()) {
+      firstFailed = { name: 'after_last_step', ms: 0, error: extractBoundaryError(0) };
+    }
+    frozen = true;
+    frozenDescription = format();
+    Object.defineProperty(annotation, 'description', {
+      value: frozenDescription,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  };
+  const annotation = {
+    type: 'timing',
+    get description() {
+      if (!frozen && isBoundaryStatus()) finalize();
+      return frozenDescription ?? format();
+    },
+  };
+  testInfo.annotations.push(annotation);
+  const timer = {
     async run(name, fn) {
+      if (frozen) return fn();
+      if (isBoundaryStatus()) {
+        finalize();
+        return fn();
+      }
       const started = performance.now();
       const errorsBefore = testInfo.errors?.length ?? 0;
-      current = { name, started };
-      annotation.description = format(false);
+      current = { name, started, errorsBefore };
       try {
         const result = await fn();
-        const ms = Math.round(performance.now() - started);
+        if (frozen) return result;
+        if (isBoundaryStatus()) {
+          finalize();
+          return result;
+        }
+        const ms = Math.max(0, Math.round(performance.now() - started));
         completed.push([name, ms]);
         if ((testInfo.errors?.length ?? 0) > errorsBefore && !firstFailed) {
           firstFailed = {
             name,
             ms,
-            completed: true,
             error: sanitizeTimingError(testInfo.errors[errorsBefore]?.message ?? 'soft assertion failed'),
           };
         }
         current = null;
-        annotation.description = format(false);
         return result;
       } catch (error) {
-        const ms = Math.round(performance.now() - started);
+        if (frozen) throw error;
+        if (isBoundaryStatus()) {
+          finalize();
+          throw error;
+        }
+        const ms = Math.max(0, Math.round(performance.now() - started));
         if (!firstFailed) {
+          const hasSoft = (testInfo.errors?.length ?? 0) > errorsBefore;
           firstFailed = {
             name,
             ms,
-            completed: false,
-            error: sanitizeTimingError(error?.message ?? error),
+            error: sanitizeTimingError(hasSoft ? (testInfo.errors[errorsBefore]?.message ?? error?.message ?? error) : (error?.message ?? error)),
           };
         }
         current = null;
-        annotation.description = format(true);
+        finalize();
         throw error;
       }
     },
-    finish() {
-      annotation.description = format(true);
-    },
+    finalize,
+    finish: finalize,
   };
+  stepTimers.set(testInfo, timer);
+  return timer;
 }
 
 const test = base.extend({
@@ -165,6 +243,7 @@ const test = base.extend({
       hosts.push(host);
       return host;
     });
+    finalizeStepTimer(testInfo);
     for (const host of hosts) {
       // 每個案例結束時的資料庫紀錄留在結果檔，摘要由工作流程列出。
       const { fingerprint, ...facts } = await host.facts();
@@ -205,7 +284,7 @@ const test = base.extend({
   },
   // 每次登入各用一個瀏覽器 context。sent 記錄瀏覽器送出的 /v1 請求與收到的回應標頭。
   // 依賴 open，讓主機在核對完 trace 之後才結束。
-  signIn: async ({ browser, open }, use) => {
+  signIn: async ({ browser, open }, use, testInfo) => {
     const contexts = [], problems = [], pairs = [];
     await use(async (host, token) => {
       const context = await browser.newContext(token ? { extraHTTPHeaders: { Authorization: `Bearer ${token}` } } : {});
@@ -233,6 +312,7 @@ const test = base.extend({
       const user = { context, page, sent, posts: action => sent.filter(c => c.method === 'POST' && (!action || c.action === action)) };
       return user;
     });
+    finalizeStepTimer(testInfo);
     // 瀏覽器收到的每個 /v1 回應都對得上 Application 產生的 trace，沒有其他來源。
     for (const host of new Set(pairs.map(pair => pair.host))) {
       const traces = new Set((await host.send('calls')).map(call => call.trace));
@@ -246,6 +326,12 @@ const test = base.extend({
     expect(problems).toEqual([]);
   },
 });
+
+if (typeof test.afterEach === 'function') {
+  test.afterEach(({}, testInfo) => {
+    finalizeStepTimer(testInfo);
+  });
+}
 
 const app = page => page.locator('#threadApp');
 
