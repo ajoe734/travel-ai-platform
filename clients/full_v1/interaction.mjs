@@ -6,14 +6,18 @@ import {
 
 const copy = structuredClone;
 const sourceAttempt = pending => pending?.action === 'onboard' && DOCUMENT_ACTIONS.includes(pending.body.action);
-function replayBody({ channel, expected_revision, args: { source_id, revision } }) {
-  return { action: 'REPLAY_SOURCE', channel, expected_revision, args: { source_id, revision } };
+function replayBody({ channel, expected_revision, args: { source_id, revision } }, data) {
+  const doc = Array.isArray(data?.documents)
+    ? data.documents.find(d => d.source_id === source_id && d.revision === revision)
+    : undefined;
+  const args = doc ? { source_id, revision, expected_version: doc.version } : { source_id, revision };
+  return { action: 'REPLAY_SOURCE', channel, expected_revision, args };
 }
 export const isWorkLease = action => ['take-over', 'return-to-ai'].includes(action);
 const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
 const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
-  'work', 'decision', 'plan', 'outcomes', 'knowledge', 'source', 'relationships',
+  'work', 'decision', 'plan', 'outcomes',
   'notifications', 'link', 'travelerWork', 'thread', 'threadAudio', 'threadCitations', 'threadReceipts']);
 const list = values => Array.isArray(values) && values.length && values.every(text);
 function decisionInfo(value) {
@@ -502,7 +506,7 @@ export class Interaction {
     check(token === this.#serial && canCheckSource && sourceAttempt(pending) && pending.unknown &&
       this.#pending.get(resource) === pending && route.group === 'onboarding', 'STALE_FORM');
     const { api, context } = this.#session;
-    const body = replayBody(pending.body);
+    const body = replayBody(pending.body, data);
     check(storeChangeAllowed(route.group, data, 'onboard', body), 'STALE_FORM');
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
@@ -680,7 +684,7 @@ export class Interaction {
             if (sourceAttempt(pending)) {
               // 唯讀或暫時不可用時保留待查。能寫入時，依原導入版次與原文件修訂判定能否重播。
               if (view.phase === 'UNAVAILABLE' || !view.actions.includes('onboard')) return;
-              if (!storeChangeAllowed(route.group, view.data, 'onboard', replayBody(pending.body))) {
+              if (!storeChangeAllowed(route.group, view.data, 'onboard', replayBody(pending.body, view.data))) {
                 this.#pending.delete(resource);
                 this.#state.previousChange = true;
                 return;

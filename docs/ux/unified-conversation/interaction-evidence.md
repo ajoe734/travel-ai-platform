@@ -1,5 +1,38 @@
 # Full V1 互動元件與證據對照
 
+## FV1-UI-MERCHANT 商家導入、來源知識、關聯、連線、設定與持續授權整合
+
+基線：`origin/dev@90afaddbade2bc496dc4ae90cceb745f16328fa0`（含 `#639` DEV-5、`#640` DEV-6、`#643` DEV-7、`#650` `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 及 `#666` DEV-8）。
+原作者歸屬：自本機 `codex/fv1-ui-merchant-622-integration-draft` 之 `adffb96590c5d9734879137ea44a2f04cf2b215a`、`99eaa3f2866125b5847c86596a2451d9739a9b25` 接回尚缺的受管來源知識投影、限期補充與導入選店綁定（未覆寫主線已領先之 `settings.py`、`connection.py`、`rules.py`、`merchant.mjs`），保留原作者 `Codex <codex@localhost>` 與 `ajoe734 <169176954+ajoe734@users.noreply.github.com>` 歸屬；未更動 `services/onboarding/` 或 `services/source_context/`。
+
+### 六組正式讀寫對照（UI-02、16～21；J-01、02、05、11、14、16）
+
+| 群組／畫面 | 正式 HTTP 路徑（均經預設 `application(fetchSession)` 與 `X-Store-Snapshot`） | 已接線能力與不變條件 | 桌面鍵盤／320px 窄屏觸控 |
+| --- | --- | --- | --- |
+| 導入與業態（`onboarding`；UI-02、16～18、J-01、02） | `GET /v1/onboarding?channel=<CH>`、`POST /v1/onboarding/commands` | 內建／自訂／多業態建立、確認、同步；`source_candidates` 登記加入；`store_revision` 綁定（A→B→A 切回必重讀）；未配置時明確回 422 `CAPABILITY_UNAVAILABLE` | `#open-onboarding-btn`、`#onboard-START`、`#load-channel-btn`、`#onboard-CONFIRM_VERTICAL-0`、`#onboard-SYNC_VERTICAL-0`、`#onboard-SOURCE-0`、`#onboard-ADVANCE`（`FLOW-01`／`TOUCH-FLOW`） |
+| 受管來源知識與自動題庫（`onboarding`；UI-16～18、J-05、14） | 同上（`RECONCILE_SOURCE`、`REFRESH_QUESTIONS`、`REPLAY_SOURCE`、`WITHDRAW_SOURCE`、`SOURCE_WITHDRAW`、`SOURCE_REPLAY`） | 由 `SourceKnowledge`（`services/application/knowledge.py`）於交易外解析連接器、交易內重建畫面範圍與 `expected_version`（缺失/型別錯回 400，過期回 409）；`documents`／`question_banks` 呈現 `#650` 商家補問、`VERTICAL_CONFLICT` 與模型缺口重試（`REFRESH_REQUIRED`，保留 `FACT_NOT_IN_TEXT` 為 `CURRENT`）；遺失回應沿 DEV-8 `#check-source-btn` 以新版 `expected_version` 查核重播，零重複刪除；已撤回文件不要求原上傳帳號 | `#onboard-RECONCILE_SOURCE-0`、`#onboard-REFRESH_QUESTIONS-0`、`#withdraw-reason-0`、`#onboard-WITHDRAW_SOURCE-0`、`#check-source-btn`（`merchantDocuments` 桌面與 320px） |
+| 服務關聯與限期補充（`onboarding`；UI-17～18、J-05、14） | 同上（`UNDERSTAND`、`SELECT`、`CONFIRM`、`PREVIEW_TERM`、`SAVE_TERM`、`CHECK_TERM`、`WITHDRAW_TERM`） | 銷售／履約／收款／出票／通知關聯與文字替代、`ONBOARDING_NON_TEXT_FIELDS` 禁文字確認；`MerchantTerms`（`services/application/terms.py`）帶 `Idempotency-Key` 驗正式 `SYSTEM` 條件重疊拒絕（409）、保留生效前已排定區段（`until_change`）、原訂單條件不受覆蓋、依原同意撤回 | `#term-at-0`、`#term-value-0`、`#term-from-0`、`#term-to-0`、`#term-withdraw-0`、`#onboard-{CHECK,PREVIEW,SAVE,WITHDRAW}_TERM-0` |
+| 渠道連線（`connection`；UI-19～20、J-11） | `GET /v1/connection`、`POST /v1/connection/{pause,renew}` | 逐操作區分支援、授權、同意、營運可用性；保留 `#639` `provider_binding_digest`／改綁先查核再啟用 | `#open-connection-btn` 與既有 DEV-6 流程 |
+| 設定、成員、交接、通知、匯出、計費與稽核（`settings`；UI-20～21、J-15～16） | `GET /v1/settings`、`POST /v1/settings/{permissions,recover,export,notifications}` | 保留 `#556` `recover_expired`、`#639` 等鎖期間到期/撤權拒絕重播及 A→B→A 重讀 | `#open-settings-btn`、`#member-role-*`、`#notice-*`、`#notifications-*` |
+| 持續授權規則（`rules`；UI-21、J-16） | `GET /v1/rules`、`POST /v1/rules/{preview,save,pause,resume,withdraw}` | 保留 `#571`、`#575`、`#639` `overlapping_rules`、`#640` `CONFLICT` 暫停、不含內部 `root_business_key` | `#open-rules-btn`、`#rule-confirmed`、`#rule-overlapping` |
+
+### 刪改清單
+
+- **新增後端**：`services/application/knowledge.py`（`SourceKnowledge`、`_bank` 依 `qb.load_bank` 辨識可重試缺口）、`services/application/terms.py`（`MerchantTermGrant`、`MerchantTerms`、`TERM_ACTIONS`）。
+- **修改後端**：`services/application/store.py`（`DOCUMENT_ACTIONS`、`_UNTRUSTED_ONBOARDING_ARGS`、`_source_receipt` 保留 `#650` `merchant` 安全欄位、`onboarding_terms`、`expected_version` 與 `TERM_ACTIONS` 路由）、`services/application/http.py`（`("v1", "onboarding")` 納入 `store_revision` 綁定；僅 `TERM_ACTIONS` 傳遞 `key=` 以維持舊 mock 相容）、`services/application/threads.py`（`onboarding_terms` 參數驗證與轉交）、`specs/full_v1/application/README.md`。
+- **刪除淘汰舊分支**：自 `clients/full_v1/forms.mjs`（`groups`）與 `clients/full_v1/interaction.mjs`（`scoped`）徹底刪除被取代且永遠回 `CAPABILITY_UNAVAILABLE` 的假領域群組 `knowledge`、`source`、`relationships`；遷移 `tests/full_v1_interaction/interaction.test.mjs` 三處舊呼叫者（J-14、其餘群組測試、並行失效測試）並新增負向拒收測試。
+- **修改前端**：`clients/full_v1/{forms,onboarding,application,interaction,thread-workbench}.mjs`（接入 `SOURCE_CHANGES`、`TERM_ACTIONS`、`source_candidates`、`documents`、`question_banks`、`supplements`、`VERTICAL_CONFLICT`、`#650` `merchant` 補問、嚴格收據 `detail` 核對與表單重設）。
+- **新增／更新測試**：`tests/full_v1/application/test_merchant_{knowledge,terms}.py`、`tests/full_v1/application/test_store_selection.py`（補 3 項 `merchant_622` 案例）、`tests/full_v1/application/test_onboarding_question_bank_wiring.py`（保留全部 11 項 `#650` 測試，更新為經 `GET /v1/onboarding` 取 `expected_version`）、`tests/full_v1/application/test_single_entry_assembly.py`（`_fake_store_session` 補 `require_store_session` mock）、`tests/db/full_v1_application/test_merchant_{knowledge,terms}.py`（PG16 整合測試）、`tests/full_v1_interaction/{interaction.test.mjs,workbench_decisions.test.mjs,node_tap.py}`、`tests/full_v1_browser/api.spec.mjs`（維持頂層 `test(` **32** 筆）。
+
+### §0.7 缺陷重現與驗收對照
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `af662799` 重現 → 修正版結果 | 命令、退出碼與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 缺受管來源知識與限期補充後端模組（驗收 1～2） | `services/application/{knowledge,terms,store,http,threads}.py` | `af662799` 探針：`knowledge.py`／`terms.py` 不存在，`http.py` 未將 `("v1", "onboarding")` 綁入 `store_revision`，亦未傳遞 `TERM_ACTIONS` 之 `Idempotency-Key` → 修正後：`13a6ed98` 接通完整投影、`expected_version` 檢查、重試缺口辨識與 `MerchantTerms` | `/tmp/venv/bin/python -m pytest -q tests/full_v1/application/ tests/full_v1/onboarding/ tests/full_v1/source_context/ tests/full_v1_interaction/`：**2683 passed, 85 warnings**, exit 0（95.39s；含 Node TAP 434/434） | PG16 `tests/db/full_v1_application/test_merchant_{knowledge,terms}.py` 本機未跑（VM 限制），待核准後 `ci-full` |
+| 模型出題／標註逾時後未顯示 `REFRESH_QUESTIONS`（驗收 2） | `services/application/knowledge.py:_bank` | 初版 `_bank` 僅讀 `merchant_projection.status`（缺口時仍為 `CURRENT`），導致 `test_retry_missing_questions_without_remeasuring_completed_items` 3 項失敗 → 修正後以 `qb.load_bank` 辨識 `reason != "FACT_NOT_IN_TEXT"` 之缺口並轉為 `REFRESH_REQUIRED` | 同上 `test_merchant_knowledge.py` 16/16 通過（exit 0）；`FACT_NOT_IN_TEXT` 仍維持 `CURRENT` 不誤推重送 | — |
+| 淘汰舊假領域群組 `knowledge`/`source`/`relationships`（驗收 5～6） | `clients/full_v1/{forms,interaction}.mjs`、`tests/full_v1_interaction/interaction.test.mjs` | `af662799` 探針：`forms.mjs:28-30` 與 `interaction.mjs:11` 仍保留三個不可用假群組 → 修正後已完全移除，`git grep` 無任何假群組路由殘留 | `node tests/full_v1_interaction/interaction.test.mjs` **91/91**、`workbench_decisions.test.mjs` **223/223**、`thread_timeline` **31/31**、`thread_workbench_dom` **89/89**（合計 **434/434**）；`grep -c '^test(' tests/full_v1_browser/api.spec.mjs` = **32** | 三瀏覽器 Playwright（`FLOW-01`/`TOUCH-FLOW` 含 `merchantDocuments`）本機未跑（VM 限制），待核准後 `ci-full` |
+| 設計稿、實機與外部邊界 | `docs/ux/google-design-specification.md`、`prototypes/merchant-assistant/ux-v2.1/` | 沿用既有工作台互動與 UX 2.1 流程；外部引擎／模型／金流使用 mock | 本機靜態與離線／WSGI／DOM 驗證；未部署、不付費、不執行真實交易 | 視覺設計具名審查、實體手機實機驗收、真實供應商連線與生產環境上線皆**未執行** |
+
 ## FV1-UI-MERCHANT-DEV-8 受管文件索引、撤回與題庫事件查核
 
 本卡接續 `#643` 的 `7c0929b002fc034172938b8910e6212697fc9400`。交審前以 `db2079f4` 合併 `origin/dev@db73f599` 的 pytest 與 CI 選測更新，沒有衝突。以下為本卡的實測，後面 DEV-7 的「尚未組裝」是當時的畫面紀錄。母卡 `FV1-UI-MERCHANT` 合併後從 `thread-workbench.mjs` 的商家導入入口接回 `#650`，再驗六組流程、舊訂單責任與外部條件。本卡沿用 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 的服務，只交付工作台和測試接線。

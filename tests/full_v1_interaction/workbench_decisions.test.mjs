@@ -4718,3 +4718,92 @@ test('導入理解清單依服務與項目去重，faq 與 transfer／meeting �
     assert.equal(html.match(pattern)?.length, 1, String(pattern));
   }
 });
+
+test('受管來源文件、題庫補問與限期補充經工作台表單送出 expected_version 並完成預覽保存撤回', async () => {
+  const docId = '22222222-2222-4222-8222-222222222222';
+  const termId = '33333333-3333-4333-8333-333333333333';
+  const obs = '2026-12-30T00:00:00Z';
+  const end = '2099-12-31T00:00:00Z';
+  const data = {
+    ...documentFixture(),
+    channel: 'LINE',
+    can_change: true,
+    source_candidates: [{
+      ref: docId, version: 'rev-1', observed_at: obs, state: 'READ',
+      fields: ['breakfast'], operations: [], vertical: 'lodging',
+    }],
+    documents: [{
+      source_id: docId, revision: 1, service_id: 'room-deluxe', language: 'zh-TW', purpose: 'POLICY',
+      visibility: 'traveler_visible', use: 'guest_terms', vertical: 'lodging', source_revision: 'rev-1',
+      observed_at: obs, valid_until: end, state: 'AVAILABLE', index_state: 'INDEXED', revoked_at: null,
+      affected: [{ work_id: 'work-a', next_action: 'REASSESS', task_id: null }],
+      actions: ['REFRESH_QUESTIONS', 'WITHDRAW_SOURCE'], version: 'doc-v1',
+    }],
+    question_banks: [{
+      service_id: 'room-deluxe', language: 'zh-TW', status: 'REFRESH_REQUIRED',
+      measured: 1, total: 2, can_answer: [{ question: '早餐幾點？' }], unreliable: [],
+      not_measured: [], missing: [{ topic: '接駁' }], conflicts: [],
+      questions: [{ question_id: 'q-1', code: 'CONFIRM_CONTENT', text: '請確認接駁時間' }],
+    }],
+    supplements: [{
+      term: termId, version: 'term-v0', revision: 0, service: '含接送', predicate: 'transfer',
+      current: { state: 'CONFIRMED', value: '原條件', citations: [{
+        source_id: docId, revision: 1, kind: 'WEB', observed_at: obs, value: '原條件',
+        excerpt: '原條件仍見網站', valid_from: obs, valid_to: end,
+      }] },
+      memory: null, history: [], actions: ['PREVIEW_TERM', 'CHECK_TERM'],
+      allowed_until: end, retain_until: end, retention_basis: 'BUSINESS', affected: [],
+    }],
+  };
+  let previewRef = '';
+  const d = await openOnboarding(onboardingFixture());
+  d.srv.addRoute('/v1/onboarding?channel=LINE', () => json(data));
+  d.input('onboard-channel', 'LINE');
+  await d.click('load-channel');
+  d.srv.addRoute('/v1/onboarding/commands', req => {
+    const body = JSON.parse(req.body);
+    if (body.action === 'REFRESH_QUESTIONS') {
+      assert.equal(body.args.expected_version, 'doc-v1');
+      return json({
+        revision: data.revision,
+        source: { source_id: docId, revision: 1, index_state: 'INDEXED',
+          index_change: { bank_id: crypto.randomUUID(), status: 'VERTICAL_CONFLICT', retryable: false,
+            refresh_status: null, measurement: null } },
+        detail: { action: 'REFRESH_QUESTIONS', source_id: docId, revision: 1, index_state: 'INDEXED' },
+      });
+    }
+    if (body.action === 'PREVIEW_TERM') {
+      previewRef = req.headers['Idempotency-Key'];
+      return json({
+        revision: data.revision,
+        detail: { action: 'PREVIEW_TERM', term: termId, review_ref: previewRef,
+          channel: 'LINE', version: 'term-v0', value: body.args.value,
+          valid_from: body.args.valid_from, valid_to: body.args.valid_to,
+          expires_at: body.args.valid_from, before: data.supplements[0].current, affected: [],
+          until_change: [{ value: '舊排定', valid_from: '2099-05-01T00:00:00.000Z', valid_to: body.args.valid_from }] },
+      });
+    }
+    if (body.action === 'SAVE_TERM') {
+      assert.equal(body.args.review_ref, previewRef);
+      assert.equal(body.args.expected_version, 'term-v0');
+      return json({ revision: data.revision, detail: { action: 'SAVE_TERM', term: termId, revision: 1 } });
+    }
+    return json({ revision: data.revision, detail: {} });
+  });
+  const html = d.html();
+  assert.match(html, /請確認接駁時間/);
+  assert.match(html, /work-a（需重估）/);
+  assert.match(html, /onboard-SOURCE-0/);
+  assert.match(html, /onboard-REFRESH_QUESTIONS-0/);
+  assert.match(html, /原訂單不受覆蓋/);
+  await d.click('onboard', 'REFRESH_QUESTIONS-0');
+  assert.match(d.html(), /同範圍來源業態衝突/);
+  d.x.e('term-value-0').value = '暫停接送';
+  d.x.e('term-from-0').value = '2099-06-01T00:00';
+  d.x.e('term-to-0').value = '2099-06-10T00:00';
+  await d.click('onboard', 'PREVIEW_TERM-0');
+  assert.match(d.html(), /舊排定/);
+  assert.match(d.html(), /onboard-SAVE_TERM-0/);
+  await d.click('onboard', 'SAVE_TERM-0');
+  assert.match(d.html(), /原訂單維持成交時條件/);
+});

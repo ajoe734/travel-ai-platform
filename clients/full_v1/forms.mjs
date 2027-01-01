@@ -25,9 +25,6 @@ export const groups = {
   metrics: { explain: 'metric', improve: 'metric goal' },
   plan: { compare: 'option', adjust: 'goal', delegate: 'option', defer: 'reason', explain: 'question' },
   outcomes: { recalculate: 'period', followUp: 'goal' },
-  knowledge: { correct: 'value applies_to', supplement: 'message', withdraw: 'reason' },
-  source: { reread: '', withdraw: 'reason', replace: 'reference' },
-  relationships: { compare: 'item', report: 'reason', correct: 'item evidence' },
   connection: { renew: 'account_id operation expected_version', pause: 'account_id operation expected_version' },
   rules: { preview: 'rule expected_version', save: 'rule expected_version', pause: 'rule expected_version',
     resume: 'rule expected_version', withdraw: 'rule expected_version' },
@@ -133,7 +130,9 @@ export function reviewable(value, tenant) {
 }
 
 export const DOCUMENT_CHANNELS = ['LINE', 'WEB', 'EMAIL', 'VOICE'];
-export const DOCUMENT_ACTIONS = ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE'];
+export const SOURCE_CHANGES = ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE', 'REFRESH_QUESTIONS'];
+export const DOCUMENT_ACTIONS = ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE', 'REFRESH_QUESTIONS'];
+export const TERM_ACTIONS = ['PREVIEW_TERM', 'SAVE_TERM', 'WITHDRAW_TERM', 'CHECK_TERM'];
 // 只有本機送出前檢查能設定這個記號。伺服器錯誤的 JSON 欄位不能排除寫入結果未知。
 export const DOCUMENT_NOT_SUBMITTED = Symbol('documentNotSubmitted');
 export const documentTarget = row => identifier(row?.source_id) && Number.isSafeInteger(row.revision) && row.revision > 0;
@@ -142,7 +141,7 @@ export const sameDocument = (row, target) => row.source_id === target?.source_id
 export const ONBOARDING_ACTIONS = [
   'START', 'ADVANCE', 'SOURCE', 'UNDERSTAND', 'SELECT', 'CONFIRM', 'REHEARSE',
   'POLICY', 'WITHDRAW', 'ENABLE', 'PAUSE', 'CONFIRM_VERTICAL', 'SYNC_VERTICAL',
-  ...DOCUMENT_ACTIONS,
+  ...DOCUMENT_ACTIONS, ...TERM_ACTIONS,
 ];
 
 export const ONBOARDING_NON_TEXT_FIELDS = new Set([
@@ -158,11 +157,28 @@ export const storeChange = group => ['settings', 'connection', 'rules'].includes
 
 export function storeChangeAllowed(group, data, action, body) {
   if (group === 'onboarding') {
-    return action === 'onboard' && Number.isSafeInteger(data?.revision) &&
-      data.revision === body.expected_revision &&
-      (data.channel === undefined || data.channel === body.channel) &&
-      (!DOCUMENT_ACTIONS.includes(body.action) || data.documentTargets?.some(row =>
-        sameDocument(row, body.args) && (!row.replayOnly || body.action === 'REPLAY_SOURCE')));
+    if (!(action === 'onboard' && Number.isSafeInteger(data?.revision) &&
+        data.revision === body.expected_revision &&
+        (data.channel === undefined || data.channel === body.channel))) return false;
+    if (DOCUMENT_ACTIONS.includes(body.action)) {
+      if (Array.isArray(data.documents)) {
+        return data.documents.some(row => sameDocument(row, body.args) &&
+          row.version === body.args.expected_version &&
+          (row.actions.includes(body.action) ||
+            (['REPLAY_SOURCE', 'REFRESH_QUESTIONS'].includes(body.action) &&
+              (Boolean(row.revoked_at) || row.index_state === 'INDEXED'))));
+      }
+      return !('expected_version' in (body.args ?? {})) &&
+        Boolean(data.documentTargets?.some(row =>
+          sameDocument(row, body.args) && (!row.replayOnly || body.action === 'REPLAY_SOURCE')));
+    }
+    if (TERM_ACTIONS.includes(body.action)) {
+      const required = body.action === 'SAVE_TERM' ? 'PREVIEW_TERM' : body.action;
+      return Boolean(data.supplements?.some(row =>
+        row.term === body.args.term && row.version === body.args.expected_version &&
+        row.actions.includes(required)));
+    }
+    return true;
   }
   if (group === 'rules') {
     const row = data.rules.find(r => r.rule === body.rule && r.version === body.expected_version);
@@ -288,9 +304,22 @@ export function validate(group, action, body) {
     check(ONBOARDING_ACTIONS.includes(body.action), 'action');
     if (DOCUMENT_ACTIONS.includes(body.action)) {
       const withdraw = body.action === 'WITHDRAW_SOURCE';
+      const versioned = body.action === 'REFRESH_QUESTIONS' || Object.hasOwn(body.args, 'expected_version');
       check(body.expected_revision > 0 && DOCUMENT_CHANNELS.includes(body.channel) &&
-        documentTarget(body.args) && Object.keys(body.args).length === (withdraw ? 3 : 2) &&
-        (!withdraw || bounded(body.args.reason, 1, 4000)), 'INVALID_REQUEST');
+        documentTarget(body.args) &&
+        Object.keys(body.args).length === (withdraw ? 3 : 2) + (versioned ? 1 : 0) &&
+        (!versioned || text(body.args.expected_version)) &&
+        (!withdraw || bounded(body.args.reason, 1, versioned ? 500 : 4000)), 'INVALID_REQUEST');
+    }
+    if (TERM_ACTIONS.includes(body.action)) {
+      const { term, expected_version, at, reason, value, valid_from, valid_to, review_ref } = body.args ?? {};
+      const size = Object.keys(body.args ?? {}).length;
+      check(body.expected_revision > 0 && identifier(term) && text(expected_version), 'INVALID_TERM');
+      if (body.action === 'CHECK_TERM') check(size === 3 && instant(at), 'INVALID_TERM');
+      else if (body.action === 'WITHDRAW_TERM') check(size === 3 && bounded(reason, 1, 500), 'INVALID_TERM');
+      else check(bounded(value, 1, 500) && instant(valid_from) && instant(valid_to) &&
+        Date.parse(valid_from) < Date.parse(valid_to) &&
+        (body.action === 'PREVIEW_TERM' ? size === 5 : size === 6 && text(review_ref)), 'INVALID_TERM');
     }
     if (body.action === 'CONFIRM') {
       check(text(body.args?.field) && !ONBOARDING_NON_TEXT_FIELDS.has(body.args.field), 'INVALID_REQUEST');

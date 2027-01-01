@@ -51,8 +51,6 @@ const journeys = [
     { cost: 30, period: '本月' }, { cost: null, missing: '佣金' }, 'explain'],
   ['J-13', 'plan', 'delegate', { option: '補齊接送說明' }, { pickup: { web: true, OTA: false } },
     { updated: ['web', 'OTA'], causal: false }, { updated: ['web'], blocked: 'OTA' }, 'adjust'],
-  ['J-14', 'source', 'withdraw', { reason: '已換版' }, { current: 'v2', order: 'v1' },
-    { newUse: false, history: '成交證據' }, { newUse: false, pending: '舊操作待查' }, 'reread'],
   ['J-15', 'work', 'take-over', { case_id: 'case', reason: '人工核對' }, { owner: 'AI' },
     { owner: '我', aiReply: false }, { owner: '其他人', aiReply: false }, 'verify'],
 ];
@@ -267,8 +265,7 @@ test('同行程提交晚到不覆蓋切店後資料，返回期間不可重送',
 
 test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文字添加操作', async () => {
   for (const [group, action, body] of [
-    ['outcomes', 'recalculate', { period: '本月' }], ['knowledge', 'correct', { value: '含早餐', applies_to: '官網' }],
-    ['relationships', 'report', { reason: '供應方不同' }],
+    ['outcomes', 'recalculate', { period: '本月' }],
     ['support', 'open', { purpose: '通知失敗', expires_at: '2099-12-24T00:00:00Z' }],
   ]) {
     const ui = new Interaction();
@@ -297,11 +294,95 @@ test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文�
   }
 });
 
+test('已淘汰的假領域群組不再存在於表單與路由中', () => {
+  for (const legacy of ['knowledge', 'source', 'relationships']) {
+    assert.equal(Object.hasOwn(groups, legacy), false);
+    assert.throws(() => validate(legacy, 'correct', { value: 'x' }), { code: 'INVALID_REQUEST' });
+  }
+});
+
+test('受管來源投影、限期補充與題庫衝突經預設入口驗證並阻擋過期版本', async () => {
+  const docId = '22222222-2222-4222-8222-222222222222';
+  const termId = '33333333-3333-4333-8333-333333333333';
+  const start = '2099-06-01T00:00:00Z';
+  const end = '2099-06-10T00:00:00Z';
+  const obs = '2026-01-01T00:00:00Z';
+  const baseView = {
+    ...documentFixture(),
+    can_change: true,
+    source_candidates: [],
+    documents: [{
+      source_id: docId, revision: 1, service_id: 'room-deluxe', language: 'zh-TW', purpose: 'POLICY',
+      visibility: 'traveler_visible', use: 'guest_terms', vertical: 'lodging', source_revision: 'rev-1',
+      observed_at: obs, valid_until: end, state: 'AVAILABLE', index_state: 'INDEXED', revoked_at: null,
+      affected: [{ work_id: 'w-1', next_action: 'REASSESS', task_id: null }],
+      actions: ['REFRESH_QUESTIONS', 'WITHDRAW_SOURCE'], version: 'doc-v1',
+    }],
+    question_banks: [{
+      service_id: 'room-deluxe', language: 'zh-TW', status: 'REFRESH_REQUIRED',
+      measured: 1, total: 2, can_answer: [], unreliable: [], not_measured: [], missing: [], conflicts: [],
+      questions: [{ question_id: 'q-1', code: 'CONFIRM_CONTENT', text: '請確認早餐時間' }],
+    }],
+    supplements: [{
+      term: termId, version: 'term-v0', revision: 0, service: '含接送', predicate: 'transfer',
+      current: { state: 'CONFIRMED', value: '原條件', citations: [{
+        source_id: docId, revision: 1, kind: 'WEB', observed_at: obs, value: '原條件',
+        excerpt: '原條件仍見網站', valid_from: obs, valid_to: end,
+      }] },
+      memory: null, history: [], actions: ['PREVIEW_TERM', 'CHECK_TERM'],
+      allowed_until: end, retain_until: '2099-12-31T00:00:00Z', retention_basis: 'BUSINESS', affected: [],
+    }],
+  };
+  const client = application(async (path, options) => {
+    if (options.method === 'GET') return response(baseView);
+    const body = JSON.parse(options.body);
+    if (body.action === 'REFRESH_QUESTIONS') {
+      return response({
+        revision: 3,
+        source: { source_id: docId, revision: 1, index_state: 'INDEXED',
+          index_change: { bank_id: crypto.randomUUID(), status: 'VERTICAL_CONFLICT', retryable: false,
+            refresh_status: null, measurement: null } },
+        detail: { action: 'REFRESH_QUESTIONS', source_id: docId, revision: 1, index_state: 'INDEXED' },
+      });
+    }
+    if (body.action === 'PREVIEW_TERM') {
+      return response({
+        revision: 3,
+        detail: { action: 'PREVIEW_TERM', term: termId, review_ref: options.headers['Idempotency-Key'],
+          channel: 'LINE', version: 'term-v0', value: '暫停接送', valid_from: start, valid_to: end,
+          expires_at: start, before: baseView.supplements[0].current, affected: [], until_change: [] },
+      });
+    }
+    return response({ revision: 3, detail: { action: body.action, term: termId, revision: 1 } });
+  });
+  const route = { group: 'onboarding', query: { channel: 'LINE' } };
+  const loaded = await client.read(onboardingManager, route);
+  assert.equal(loaded.view_state, 'READY');
+  assert.equal(loaded.data.question_banks[0].status, 'REFRESH_REQUIRED');
+  const refreshed = await client.command(onboardingManager, route, {
+    action: 'onboard', version: '3', key: 'doc-refresh-1',
+    body: { action: 'REFRESH_QUESTIONS', channel: 'LINE', expected_revision: 3,
+      args: { source_id: docId, revision: 1, expected_version: 'doc-v1' } },
+  });
+  assert.equal(refreshed.source.index_change.status, 'VERTICAL_CONFLICT');
+  const preview = await client.command(onboardingManager, route, {
+    action: 'onboard', version: '3', key: 'term-prev-1',
+    body: { action: 'PREVIEW_TERM', channel: 'LINE', expected_revision: 3,
+      args: { term: termId, expected_version: 'term-v0', value: '暫停接送', valid_from: start, valid_to: end } },
+  });
+  assert.equal(preview.detail.review_ref, 'term-prev-1');
+  await assert.rejects(client.command(onboardingManager, route, {
+    action: 'onboard', version: '3', key: 'term-stale-1',
+    body: { action: 'SAVE_TERM', channel: 'LINE', expected_revision: 3,
+      args: { term: termId, expected_version: 'term-OLD', value: '暫停接送', valid_from: start, valid_to: end, review_ref: 'term-prev-1' } },
+  }), { code: 'STALE_FORM' });
+});
+
 test('同登入的並行請求回報失效，已開啟的新內容也須清除', async () => {
   const ui = new Interaction();
   const result = deferred();
-  await ui.connect(api({ conversation, source: { read: () => result.promise } }), 'staff');
-  const old = ui.open({ group: 'source', id: 's' });
+  await ui.connect(api({ conversation, outcomes: { read: () => result.promise } }), 'staff');
+  const old = ui.open({ group: 'outcomes', id: 's' });
   await ui.open(route);
   result.reject({ status: 401 });
   await old;
