@@ -1242,8 +1242,8 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).toContainText('LINE · 第 1 版');
   const lineStarted = await latestJson(sent, 'GET', '/v1/onboarding');
   expect(lineStarted.channel).toBe('LINE');
-  await expect(app(page)).toContainText('此渠道沒有可核對的文件來源識別');
-  await expect(page.locator('#onboard-RECONCILE_SOURCE-0, #onboard-WITHDRAW_SOURCE-0')).toHaveCount(0);
+  await expect(app(page)).toContainText('此據點尚未組裝受管文件與題庫操作');
+  await expect(page.locator('#onboard-RECONCILE_SOURCE-0, #onboard-REFRESH_QUESTIONS-0, #onboard-WITHDRAW_SOURCE-0, #onboard-REPLAY_SOURCE-0')).toHaveCount(0);
   const unbound = await apiCall(page, 'POST', '/v1/onboarding/commands', snap1, {
     action: 'REPLAY_SOURCE', channel: 'LINE', expected_revision: 1, args: { source_id: host.source, revision: 1 },
   }, randomUUID());
@@ -1425,7 +1425,9 @@ async function merchantDocuments({ open, signIn, touch, input, press, check, lat
   const [citation] = view.answers.find(a => a.predicate === 'breakfast').sources;
   expect(citation).toMatchObject({ version: 1, kind: 'DOCUMENT', purpose: 'guest_terms' });
   expect(view.sources).toContainEqual(expect.objectContaining({ ref: citation.ref, version: 'rev-1' }));
-  const target = { source_id: citation.ref, revision: citation.version };
+  const [initialDoc] = view.documents;
+  expect(initialDoc).toMatchObject({ source_id: citation.ref, revision: citation.version });
+  const target = { source_id: citation.ref, revision: citation.version, expected_version: initialDoc.version };
   const body = { action: 'RECONCILE_SOURCE', channel: 'LINE', expected_revision: 1, args: target };
   const reader = await enter('reader');
   await expect(app(reader.page)).toContainText(citation.ref);
@@ -1436,6 +1438,7 @@ async function merchantDocuments({ open, signIn, touch, input, press, check, lat
   for (const [patch, status] of [
     [{ channel: 'WEB' }, 403], [{ expected_revision: 0 }, 400],
     [{ args: { ...target, revision: '1' } }, 400], [{ args: { ...target, revision: 2 } }, 403],
+    [{ args: { source_id: citation.ref, revision: citation.version } }, 400],
     [{ action: 'WITHDRAW_SOURCE' }, 400],
   ]) {
     expect((await apiCall(page, 'POST', path, snap, { ...body, ...patch }, randomUUID())).status).toBe(status);
@@ -1448,11 +1451,13 @@ async function merchantDocuments({ open, signIn, touch, input, press, check, lat
   await expect(app(page)).toContainText('待補測 1 題');
   expect(posts('commands').at(-1).body).toEqual(body);
   const indexed = await latestJson(sent, 'POST', path);
-  expect(indexed).toMatchObject({ revision: 1, source: { ...target, index_state: 'INDEXED',
-    index_change: { status: 'INCOMPLETE', retryable: true } } });
+  expect(indexed).toMatchObject({ revision: 1, source: { source_id: citation.ref, revision: citation.version,
+    index_state: 'INDEXED', index_change: { status: 'INCOMPLETE', retryable: true } } });
   const missing = indexed.source.index_change.measurement.incomplete;
   expect(missing).toHaveLength(1);
-  await press(user, 'onboard-REPLAY_SOURCE-0');
+  const afterIndexView = await latestJson(sent, 'GET', '/v1/onboarding');
+  const [indexedDoc] = afterIndexView.documents;
+  await press(user, 'onboard-REFRESH_QUESTIONS-0');
   await expect(app(page)).toContainText('本次量測 1 題，待補測 0 題');
   const replay = await latestJson(sent, 'POST', path);
   expect(replay.source.index_change.measurement.measured).toEqual(missing);
@@ -1460,16 +1465,17 @@ async function merchantDocuments({ open, signIn, touch, input, press, check, lat
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   if (!touch) {
     await page.setViewportSize({ width: 320, height: 568 });
-    await page.locator('#onboard-REPLAY_SOURCE-0').press('Tab');
-    await expect(page.locator('#withdraw-reason-0')).toBeFocused();
+    await page.locator('#withdraw-reason-0').focus();
     await page.keyboard.press('Tab');
     await expect(page.locator('#onboard-WITHDRAW_SOURCE-0')).toBeFocused();
   }
   await press(user, 'onboard-WITHDRAW_SOURCE-0');
   await expect(page.locator('#store-error')).toBeFocused();
-  await expect(page.locator('#store-error')).toHaveText('請填寫撤回理由。');
+  await expect(page.locator('#store-error')).toHaveText('請填寫 1 至 500 字的撤回理由。');
   const reason = '早餐公告停止適用';
   await input(page, 'withdraw-reason-0', reason);
+  const preWithdrawView = await latestJson(sent, 'GET', '/v1/onboarding');
+  const [withdrawDoc] = preWithdrawView.documents;
   await host.send('cut', { action: 'commands' });
   await press(user, 'onboard-WITHDRAW_SOURCE-0');
   await expect(page.locator('#check-source-btn')).toBeVisible();
@@ -1484,15 +1490,25 @@ async function merchantDocuments({ open, signIn, touch, input, press, check, lat
   const calls = sent.slice(offset).filter(c => c.path.startsWith('/v1/onboarding'));
   expect(calls.map(c => c.method)).toEqual(Array(4).fill(['GET', 'POST', 'GET']).flat());
   expect(calls.every(c => c.request.headers()['x-store-snapshot'] === snap)).toBe(true);
-  const replayBody = { ...body, action: 'REPLAY_SOURCE' };
-  expect(calls.filter(c => c.method === 'POST').map(c => c.body)).toEqual([
-    body, replayBody, { ...body, action: 'WITHDRAW_SOURCE', args: { ...target, reason } }, replayBody,
-  ]);
+  const refreshBody = { ...body, action: 'REFRESH_QUESTIONS', args: {
+    source_id: citation.ref, revision: citation.version, expected_version: indexedDoc.version,
+  } };
+  const withdrawBody = { ...body, action: 'WITHDRAW_SOURCE', args: {
+    source_id: citation.ref, revision: citation.version, expected_version: withdrawDoc.version, reason,
+  } };
   const final = await latestJson(sent, 'GET', '/v1/onboarding');
   expect(final.revision).toBe(1);
   expect(final.answers).toEqual([]);
+  const [withdrawnDoc] = final.documents;
+  const replayBody = { ...body, action: 'REPLAY_SOURCE', args: {
+    source_id: citation.ref, revision: citation.version, expected_version: withdrawnDoc.version,
+  } };
+  expect(calls.filter(c => c.method === 'POST').map(c => c.body)).toEqual([
+    body, refreshBody, withdrawBody, replayBody,
+  ]);
   expect((await latestJson(sent, 'POST', path)).source).toMatchObject({
-    ...target, index_state: 'DELETED', index_change: { status: 'UNCHANGED', retryable: false },
+    source_id: citation.ref, revision: citation.version,
+    index_state: 'DELETED', index_change: { status: 'UNCHANGED', retryable: false },
   });
   await test.info().attach('source-event-320.png', {
     body: await page.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png',

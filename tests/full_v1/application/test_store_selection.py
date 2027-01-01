@@ -1,5 +1,6 @@
 """UI-01。正式 WSGI 及 StoreSession，登入目錄和 PostgreSQL 皆為記憶體替身。"""
 from dataclasses import replace
+from datetime import timedelta
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -9,6 +10,7 @@ from services.application.http import InvalidApplicationRequest, _HttpError
 from services.application.threads import create_application
 from services.organization.context import StoreSession
 from tests.full_v1.application.test_http_entrypoint import ACTOR, NOW, TENANT, app, call, managed_store
+from tests.full_v1.application.test_merchant_settings import MEMBER, login, merchant as merchant
 from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
 
 __all__ = ("managed_store",)
@@ -181,7 +183,7 @@ def test_selection_rebinds_the_same_login_and_refreshes_authority(stores):
     assert set(option) == {"tenant_id", "label", "selection_id"}
     assert option["tenant_id"] == OTHER and option["label"] == "山海旅宿"
     assert len(option["selection_id"]) == 32 and option["selection_id"] != OTHER
-    assert "onboarding" in before["available_views"]
+    assert {"onboarding", "settings"} <= set(before["available_views"])
     assert HIDDEN not in str(before) and "他組織門市" not in str(before)
     assert stores.users["Bearer merchant"].session_id not in str(before)
     original = stores.directory.scope
@@ -346,3 +348,69 @@ def test_concurrent_selection_consumes_one_option_once(stores):
         results = [pool.submit(submit) for _ in range(2)]
     assert sorted(result.result() for result in results) == [200, 403]
     assert len(stores.selected) == 1 and context(stores.target)["tenant_id"] == OTHER
+
+
+def test_return_to_same_store_requires_fresh_roster_even_with_latest_header(merchant, stores):
+    cfg, db, _ = merchant
+    app = create_application(**cfg, member_login=login)
+    first = context(app)
+    status, roster, _ = call(app, "GET", "/v1/settings", headers=snapshot(first))
+    assert status == 200
+    change = dict(expected_version=roster["version"], member=MEMBER, change="VIEWER")
+    status, second = choose(app, first)
+    assert status == 200
+    status, again = choose(app, second)
+    assert status == 200 and again["store_snapshot"] != first["store_snapshot"]
+    headers = dict(snapshot(again), HTTP_IDEMPOTENCY_KEY="staff-roster")
+    assert call(app, "POST", "/v1/settings/permissions", headers=headers, body=change)[0] == 409
+    assert not db.events and not db.keys
+    status, current, _ = call(app, "GET", "/v1/settings", headers=snapshot(again))
+    assert status == 200 and current["version"] != roster["version"]
+    change["expected_version"] = current["version"]
+    assert call(app, "POST", "/v1/settings/permissions", headers=headers, body=change)[0] == 200
+    assert len(db.events) == 1
+
+
+def test_expiry_while_waiting_for_idempotency_lock_prevents_receipt_replay(merchant, monkeypatch):
+    cfg, db, users = merchant
+    deadline = db.today + timedelta(seconds=5)
+    users["Bearer merchant"] = replace(users["Bearer merchant"], expires_at=deadline.isoformat())
+    app = create_application(**cfg, member_login=login)
+    before = call(app, "GET", "/v1/settings")[1]
+    body = dict(expected_version=before["version"], member=MEMBER, change="VIEWER")
+    headers = {"HTTP_IDEMPOTENCY_KEY": "role-change"}
+    path = "/v1/settings/permissions"
+    assert call(app, "POST", path, headers=headers, body=body)[0] == 200
+    execute = db.execute
+
+    def wait(sql, params=()):
+        result = execute(sql, params)
+        if "pg_advisory_xact_lock" in sql and str(params[0]).startswith("journey:"):
+            db.today = deadline
+        return result
+
+    monkeypatch.setattr(db, "execute", wait)
+    assert call(app, "POST", path, headers=headers, body=body)[0] == 403
+    assert db.today == deadline and len(db.events) == len(db.keys) == 1
+
+
+def test_document_recheck_keeps_original_store_selection(merchant, stores, monkeypatch):
+    from tests.full_v1.application.test_merchant_knowledge import READ, START, WRITE, _command, knowledge
+
+    config, h = knowledge(merchant, monkeypatch)
+    target = create_application(**config)
+    first = context(target)
+    assert call(target, "POST", WRITE, headers=snapshot(first), body=START)[0] == 200
+    original, = call(target, "GET", READ, headers=snapshot(first))[1]["documents"]
+    status, second = choose(target, first)
+    assert status == 200
+    status, latest = choose(target, second)
+    assert status == 200
+    old = _command(original, "RECONCILE_SOURCE")
+    assert call(target, "POST", WRITE, headers=snapshot(latest), body=old)[0] == 409
+    assert not h.observed
+    current, = call(target, "GET", READ, headers=snapshot(latest))[1]["documents"]
+    assert current["version"] != original["version"]
+    fresh = _command(current, "RECONCILE_SOURCE")
+    assert call(target, "POST", WRITE, headers=snapshot(latest), body=fresh)[0] == 200
+    assert h.observed

@@ -700,7 +700,7 @@ def _production_account(connector):
 
 def create_application(*, sessions, repository, connector, threads, source_reader=None, ai_owner=None,
                        organization_id=None, onboarding=None, onboarding_dispatcher=None,
-                       member_login=None, operation_policies=None,
+                       onboarding_terms=None, member_login=None, operation_policies=None,
                        environment="PRODUCTION",
                        traveler_binding=None, traveler_brands=None, mock_traveler_authorization=None,
                        booking_source=None, refund_source=None, reporting=None,
@@ -792,10 +792,12 @@ def create_application(*, sessions, repository, connector, threads, source_reade
     store = None
     if member_login is not None and not callable(member_login):
         raise ValueError("據點成員須使用受管登入目錄")
+    if onboarding_terms is not None and not callable(onboarding_terms):
+        raise ValueError("商家補充須使用受管授權來源")
     if operation_policies is not None and not isinstance(operation_policies, Mapping):
         raise ValueError("操作政策須依據點、帳號、環境及操作設定")
-    if any(item is not None for item in (onboarding, onboarding_dispatcher, organization_id, reporting,
-                                         member_login, operation_policies)):
+    if any(item is not None for item in (onboarding, onboarding_dispatcher, onboarding_terms,
+                                         organization_id, reporting, member_login, operation_policies)):
         if not organization_id:
             raise ValueError("導入需要組織與導入服務")
         store = StoreServices(repository, organization_id, onboarding, reporting,
@@ -804,7 +806,8 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                               threads=threads, member_login=member_login,
                               operation_policies=operation_policies,
                               booking=booking if booking_source is not None else None,
-                              refunds=refunds if refund_source is not None else None)
+                              refunds=refunds if refund_source is not None else None,
+                              onboarding_terms=onboarding_terms)
 
     class BoundSessions:
         def __init__(self):

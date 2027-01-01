@@ -30,24 +30,49 @@ from services.onboarding.service import Onboarding
 from services.ops.recovery import inspect_connection
 from services.organization.context import StoreSession
 from services.organization.effective_scope import Principal, ResourceKind, Scope
+from services.source_context import ragflow_sync as sync
 from services.workbench.errors import VersionConflictError
 from .connection import connection_command, connections
 from .http import InvalidApplicationRequest, _HttpError, require_store_session, store_session_time
 from .improvement import ImprovementPlan, STORE_REFS, delegate, planning, validate_plans
 from .recovery import Recovery, identifier
 from .journey import _request, _save
+from .knowledge import SourceKnowledge
 from .rules import Rules
 from .settings import export_source, member_command, notification_command, settings
+from .terms import MerchantTerms, TERM_ACTIONS
 from .threads import _production_account
 
 # 需要題庫派送協作器才能執行的來源索引與撤回命令。
-_SOURCE_DISPATCH_ACTIONS = frozenset({
-    "SOURCE", "SOURCE_REPLAY", "SOURCE_WITHDRAW", "REPLAY_SOURCE", "WITHDRAW_SOURCE",
-})
+_REPLAY_ACTIONS = frozenset({"SOURCE_REPLAY", "REPLAY_SOURCE", "REFRESH_QUESTIONS"})
+_WITHDRAW_ACTIONS = frozenset({"SOURCE_WITHDRAW", "WITHDRAW_SOURCE"})
+DOCUMENT_ACTIONS = _REPLAY_ACTIONS | _WITHDRAW_ACTIONS | {"RECONCILE_SOURCE"}
 _UNTRUSTED_ONBOARDING_ARGS = frozenset({
     "organization_id", "actor_id", "run_id", "vertical_key", "question_bank",
-    "source_dispatcher", "ingestion_connector", "source_resolver", "authority",
+    "require_index_change", "on_index_change", "withdraw_governance",
+    "source_dispatcher", "ingestion_connector", "source_resolver", "authority", "document_guard",
 })
+
+
+def _source_receipt(result):
+    """只投影商家可見的來源狀態與題庫收據，排除供應商識別及原文。"""
+    visible = {k: result[k] for k in ("source_id", "revision", "index_state", "status", "retryable",
+                                      "index_change_error") if k in result}
+    if "index_change" in result:
+        change = result["index_change"]
+        if isinstance(change, Mapping):
+            sanitized = {k: change[k] for k in ("bank_id", "status", "retryable", "refresh_status",
+                                                "measurement") if k in change}
+            if "merchant" in change and isinstance(change["merchant"], Mapping):
+                merchant = change["merchant"]
+                sanitized["merchant"] = {k: merchant[k] for k in (
+                    "schema_version", "tenant_id", "status", "can_answer", "unreliable",
+                    "not_measured", "missing", "conflicts", "questions", "coverage", "quality",
+                ) if k in merchant}
+            visible["index_change"] = sanitized
+        else:
+            visible["index_change"] = change
+    return visible
 
 
 def build_onboarding_runtime(onboarding, *, environment: str, source_dispatcher=None):
@@ -203,17 +228,20 @@ class StoreServices:
     def __init__(self, repository, organization_id, onboarding, reporting, *,
                  environment: str = "PRODUCTION", source_dispatcher=None,
                  selected_store=None, threads=None, member_login=None, operation_policies=None,
-                 booking=None, refunds=None):
+                 booking=None, refunds=None, onboarding_terms=None):
         self.repository = repository
         self.environment = environment
         if selected_store is not None and not callable(selected_store):
             raise ValueError("須由登入服務提供選店範圍")
         if member_login is not None and not callable(member_login):
             raise ValueError("據點成員須使用受管登入目錄")
+        if onboarding_terms is not None and not callable(onboarding_terms):
+            raise ValueError("商家補充須使用受管授權來源")
         if operation_policies is not None and not isinstance(operation_policies, Mapping):
             raise ValueError("操作政策須依據點、帳號、環境及操作設定")
         self.selected_store = selected_store
         self.member_login = member_login
+        self.onboarding_terms = onboarding_terms
         self.operation_policies = operation_policies if operation_policies is not None else {}
         self.threads = threads
         self.booking, self.refunds = booking, refunds
@@ -221,6 +249,7 @@ class StoreServices:
         self.onboarding, self.dispatcher = build_onboarding_runtime(
             onboarding, environment=environment, source_dispatcher=source_dispatcher,
         )
+        self.knowledge = SourceKnowledge(self)
         if reporting is None:
             reporting = {}
         if not isinstance(reporting, Mapping) or any(
@@ -476,7 +505,7 @@ class StoreServices:
                 recheck_session()
             return _save(command.conn, binding, digest, result)
 
-    def onboard(self, context, payload):
+    def onboard(self, context, payload, *, key=""):
         service, dispatcher = self.onboarding, self.dispatcher
         if not isinstance(payload, dict):
             raise InvalidApplicationRequest("導入命令必須是物件")
@@ -493,7 +522,7 @@ class StoreServices:
         if (getattr(service, "source_dispatcher", None) is not dispatcher
                 or getattr(dispatcher, "index_change_coordinator", None) is not getattr(service, "question_bank", None)):
             raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "受管來源與題庫綁定已變更")
-        if dispatcher is None and (action in _SOURCE_DISPATCH_ACTIONS
+        if dispatcher is None and (action in DOCUMENT_ACTIONS or action == "SOURCE"
                                    or (action == "START" and args.get("sources"))):
             raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未組裝受管來源與題庫")
         if (dispatcher is not None and action != "RESUME"
@@ -503,12 +532,79 @@ class StoreServices:
 
         with self.session(context) as (session, scope):
             try:
+                if action in TERM_ACTIONS:
+                    with session.command(scope) as command:
+                        if not revision or service.resume(command, channel)["revision"] != revision:
+                            raise VersionConflictError("導入版本已變更，請重新查核")
+                        terms = MerchantTerms(self, command, context, channel, writing=True)
+                        return terms.apply(action, revision, args, key)
                 if action != "RESUME" and dispatcher is not None:
+                    with session.command(scope) as command:
+                        require_store_session(command.conn, context, self.repository, self.environment, manager=True)
+                    if action in DOCUMENT_ACTIONS:
+                        withdraw = action in _WITHDRAW_ACTIONS
+                        replay_action = action in _REPLAY_ACTIONS
+                        if (action in ("RECONCILE_SOURCE", "WITHDRAW_SOURCE", "SOURCE_WITHDRAW")
+                                and service.ingestion_connector_for is None):
+                            raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "尚未配置受管文件連接器")
+                        required = {"source_id", "revision", "expected_version"}
+                        if withdraw:
+                            required.add("reason")
+                        if set(args) != required:
+                            raise InvalidApplicationRequest("來源操作欄位不符")
+                        version = args.get("expected_version")
+                        if (not revision or type(args.get("revision")) is not int or args["revision"] < 1
+                                or not isinstance(version, str) or not version.strip()):
+                            raise InvalidApplicationRequest("文件命令須帶入目前導入版本與文件版本")
+                        source_id = sync._require_uuid(args["source_id"], "source_id")
+                        if withdraw and (not isinstance(args["reason"], str)
+                                         or not 1 <= len(args["reason"].strip()) <= 500):
+                            raise InvalidApplicationRequest("撤回理由無效或過長")
+                        resolved = self.knowledge.resolve(session, scope, context, channel, payload)
+                        normalized = ("WITHDRAW_SOURCE" if withdraw else
+                                      "REFRESH_QUESTIONS" if replay_action else "RECONCILE_SOURCE")
+                        with session.command(scope) as command:
+                            purpose, connector, revoked_at = self.knowledge.check_document(
+                                command, context, channel, revision, normalized, args, resolved)
+                        sync._assert_session_connection_idle(session)
+                        target = dict(source_id=source_id, revision=args["revision"])
+                        if replay_action or (withdraw and revoked_at is not None):
+                            outcome = dispatcher.replay_document_index_change(session, scope, **target)
+                        else:
+                            if connector is None:
+                                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未配置此來源的受管連接器")
+                            if withdraw:
+                                outcome = dispatcher.withdraw_source_document(
+                                    session, scope, **target, purpose=purpose, reason=args["reason"].strip(),
+                                    ingestion_connector=connector)
+                            else:
+                                outcome = dispatcher.reconcile_document_index(
+                                    session, scope, **target, ingestion_connector=connector)
+                        source = _source_receipt(outcome)
+                        return dict(revision=revision, source=source,
+                                    detail=dict(action=normalized, **{k: source[k] for k in (
+                                        "source_id", "revision", "index_state") if k in source}))
                     # 受管導入服務會在自己的交易提交後透過同一派送器更新題庫。
-                    return service.change_with_question_bank(session, scope, channel, revision, action, **args)
+                    result = service.change_with_question_bank(session, scope, channel, revision, action, **args)
+                    visible = {k: result[k] for k in ("revision", "detail", "dispatched") if k in result}
+                    if "source" in result:
+                        source = _source_receipt(result["source"])
+                        visible["source"] = source
+                        visible["detail"] = dict(action=action, **{k: source[k] for k in (
+                            "source_id", "revision", "index_state") if k in source})
+                    if "question_bank_refresh" in result:
+                        visible["question_bank_refresh"] = [_source_receipt(v) for v in result["question_bank_refresh"]]
+                    return visible
+                resolved = (self.knowledge.resolve(session, scope, context, channel)
+                            if action == "RESUME" and dispatcher is not None else {})
                 with session.command(scope) as command:
                     if action == "RESUME":
-                        return service.resume(command, channel)
+                        data = service.resume(command, channel)
+                        if dispatcher is not None:
+                            data.update(self.knowledge.read(command, context, channel, data, resolved))
+                        if self.onboarding_terms and data["revision"]:
+                            data["supplements"] = MerchantTerms(self, command, context, channel).view(data["revision"])
+                        return data
                     return service.change(command, channel, revision, action, **args)
             except (KeyError, TypeError, ValueError) as exc:
                 raise InvalidApplicationRequest(str(exc)) from exc

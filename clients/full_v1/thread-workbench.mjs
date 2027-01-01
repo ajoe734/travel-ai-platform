@@ -1442,6 +1442,8 @@ function renderError(state) {
     state.route?.group === 'travelerWork' ? '對話已更新，請重新查核接手進度。' :
     '報價或訂單已更新，請返回原行程重新核對。' : '目前無法讀取這筆行程，請核對工作編號與可用權限。') :
     store ? (state.error?.code === 'VERSION_CONFLICT' ? '據點資料已變更，請重新查核目前設定。' :
+      state.route?.group === 'onboarding' && state.error?.code === 'INVALID_TERM' ?
+        '限期補充的範圍、期間或正式系統條件不符，請重新核對。' :
       state.route?.group === 'onboarding' && state.error?.code === 'INVALID_ANSWER' ?
         '無法核對導入答案與引用。請檢查來源識別（source_id）、整數修訂號（revision）和引用內容。' :
       state.route?.group === 'onboarding' && state.error?.code === 'STALE_FORM' ?
@@ -1703,9 +1705,15 @@ export function mount(doc, fetchSession) {
       root.innerHTML = renderStore(state, storeReceipt);
       if (field('onboard-channel')) field('onboard-channel').value = state.route.query?.channel ?? 'DIRECT';
       if (state.route.group === 'onboarding') {
-        state.data?.documentTargets?.forEach((_, i) => {
+        const docCount = state.data?.documents?.length ?? 0;
+        for (let i = 0; i < docCount; i++) {
           const reason = field('withdraw-reason-' + i);
           if (reason) reason.value = '';
+        }
+        state.data?.supplements?.forEach((_, i) => {
+          for (const prefix of ['term-value-', 'term-from-', 'term-to-', 'term-withdraw-', 'term-at-']) {
+            if (field(prefix + i)) field(prefix + i).value = '';
+          }
         });
         Object.values(state.data?.verticals ?? {}).forEach((v, i) => {
           if (field('vertical-ok-' + i)) field('vertical-ok-' + i).checked = false;
@@ -2393,7 +2401,7 @@ export function mount(doc, fetchSession) {
     if (!retry) {
       if (route.group === 'onboarding') {
         if (action !== 'onboard') return;
-        const change = onboardingChange(ui.state, item, field);
+        const change = onboardingChange(ui.state, item, field, storeReceipt);
         if (change.error) {
           field('store-error').textContent = change.error;
           return field('store-error').focus();

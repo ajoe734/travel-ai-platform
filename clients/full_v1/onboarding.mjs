@@ -1,7 +1,7 @@
 // 原工作台的導入內容。畫面依目前據點、渠道和版本組裝命令，資料與批准仍由服務端核對。
 import {
-  DOCUMENT_ACTIONS, DOCUMENT_CHANNELS, ONBOARDING_NON_TEXT_FIELDS, check, documentTarget, identifier, instant, object,
-  reviewable, sameDocument, text,
+  DOCUMENT_ACTIONS, DOCUMENT_CHANNELS, ONBOARDING_NON_TEXT_FIELDS, SOURCE_CHANGES, TERM_ACTIONS,
+  check, documentTarget, identifier, instant, object, reviewable, sameDocument, text,
 } from './forms.mjs';
 
 const CHANNEL = { DIRECT: '直營', LINE: 'LINE', WEB: '網站', EMAIL: '電子郵件', VOICE: '語音', OTA: '訂房平台' };
@@ -48,38 +48,29 @@ const NEXT = {
 const valueOf = (labels, key) => Object.hasOwn(labels, key) ? labels[key] : key;
 const rows = source => Object.entries(source ?? {});
 const distinct = list => Array.isArray(list) && list.every(text) && new Set(list).size === list.length;
+const period = row => instant(row.valid_from) && instant(row.valid_to) && Date.parse(row.valid_from) < Date.parse(row.valid_to);
+const samePeriod = (a, b) => Date.parse(a.valid_from) === Date.parse(b.valid_from) &&
+  Date.parse(a.valid_to) === Date.parse(b.valid_to);
+const hasExcerpt = c => ['WEB', 'TABLE', 'DOCUMENT', 'MERCHANT', 'SYSTEM'].includes(c.kind) &&
+  text(c.excerpt) && instant(c.observed_at) && period(c);
+const evidence = answer => ['CONFIRMED', 'MISSING', 'CLARIFY'].includes(answer?.state) &&
+  Array.isArray(answer.citations) && (answer.state === 'MISSING') === (answer.citations.length === 0) &&
+  (answer.state === 'CONFIRMED' ? text(answer.value) && answer.citations.every(c => c.value === answer.value) :
+    answer.value === null && (answer.state === 'MISSING' || new Set(answer.citations.map(c => c.value)).size > 1)) &&
+  answer.citations.every(c => identifier(c.source_id) && Number.isSafeInteger(c.revision) && c.revision > 0 &&
+    hasExcerpt(c) && text(c.value) && c.excerpt.includes(c.value));
+const validImpact = list => Array.isArray(list) && list.every(row => text(row.work_id) &&
+  ['REASSESS', 'RECONCILE'].includes(row.next_action));
+const USE = { AVAILABLE: '現行可讀', SUPERSEDED: '已有新版', UNCONFIRMED: '待確認', NOT_YET_OBSERVED: '尚未生效',
+  EXPIRED: '已過期', NO_CONSENT: '用途未獲同意', WITHDRAWN: '已撤回' };
+const BANK_VIEW = { CURRENT: '目前版本', REFRESH_REQUIRED: '待更新', NOT_GENERATED: '尚未產生',
+  UNRESOLVED_VERTICAL: '多種業態尚未確認對應，暫停使用', VERTICAL_CONFLICT: '同範圍來源業態衝突，請先核對歸屬' };
 const VERTICAL_WORK_SERVICES = {};
 for (const [svc, keys] of rows(BUILTIN_WORK)) {
   for (const key of keys) (VERTICAL_WORK_SERVICES[key] ??= []).push(svc);
 }
 
-// resume 的 sources[].version 是顯示文字。只有 _answers 即時查回的 Citation 才帶有整數 revision。
-// 同一來源的引用互相矛盾時，不挑其中一版。撤回後引用會消失，只能查核原先綁定的事件。
-function documentTargets(data, withdrawals) {
-  const citations = new Map();
-  const sources = new Map(data.sources.map(row => [row.ref, row]));
-  for (const answer of data.answers) {
-    for (const row of answer.sources) {
-      const previous = citations.get(row.ref);
-      const registered = sources.get(row.ref);
-      const target = { source_id: row.ref, revision: row.version };
-      const eligible = documentTarget(target) && row.kind === 'DOCUMENT' && answer.state !== 'MISSING' &&
-        [answer.channel, row.channel, row.applies_to].every(c => c === undefined || c === data.channel) &&
-        (!registered || (registered.state === 'READ' && Date.parse(registered.observed_at) === Date.parse(row.observed_at))) &&
-        (previous === undefined || (previous && sameDocument(previous, target)));
-      citations.set(row.ref, eligible ? target : null);
-    }
-  }
-  for (const target of withdrawals) {
-    const current = citations.get(target.source_id);
-    if (current === undefined || (current && sameDocument(current, target))) {
-      citations.set(target.source_id, { ...target, replayOnly: true });
-    }
-  }
-  return [...citations.values()].filter(Boolean);
-}
-
-export function onboardingView(context, data, channel, writable, withdrawals = []) {
+export function onboardingView(context, data, channel, writable) {
   const { revision, scope } = data;
   const empty = data.state === 'EMPTY';
   check(Number.isSafeInteger(revision) && revision >= 0 && (revision === 0) === empty &&
@@ -106,42 +97,78 @@ export function onboardingView(context, data, channel, writable, withdrawals = [
       check(row.operation === key && row.mode === 'SIMULATION' && row.scope?.tenant_id === context.tenant_id &&
         row.scope.store_id === context.tenant_id && Array.isArray(row.gaps), 'INVALID_OPERATION');
     }
-    check(distinct(data.sources.map(s => s.ref)) && data.sources.every(s =>
-      s.applies_to === channel && s.scope?.tenant_id === context.tenant_id &&
-      s.scope.merchant_id === context.tenant_id && text(s.version) && instant(s.observed_at) &&
-      Object.hasOwn(READ, s.state) && distinct(s.fields) && distinct(s.operations)), 'INVALID_SOURCE');
+    for (const list of [data.sources, data.source_candidates ?? []]) {
+      check(distinct(list.map(s => s.ref)) && list.every(s => text(s.version) && instant(s.observed_at) &&
+        Object.hasOwn(READ, s.state) && distinct(s.fields) && distinct(s.operations)), 'INVALID_SOURCE');
+    }
+    const docs = data.documents ?? [];
+    check(distinct(docs.map(d => d.version)), 'INVALID_SOURCE');
+    for (const d of docs) {
+      check(identifier(d.source_id) && Number.isSafeInteger(d.revision) && d.revision > 0 && text(d.service_id) &&
+        text(d.language) && text(d.use) && text(d.purpose) && text(d.source_revision) && instant(d.observed_at) &&
+        (!d.valid_until || instant(d.valid_until)) && validImpact(d.affected) && distinct(d.actions) &&
+        d.actions.every(a => SOURCE_CHANGES.includes(a)) &&
+        (d.actions.length === 0 || (data.can_change === true && data.services.includes(d.vertical))) &&
+        (!d.revoked_at || instant(d.revoked_at)) &&
+        ((!d.revoked_at && !['WITHDRAW_PENDING', 'DELETED'].includes(d.index_state)) ||
+          d.actions.every(a => a === 'REFRESH_QUESTIONS')), 'INVALID_SOURCE');
+    }
+    check((data.question_banks ?? []).every(bank => text(bank.service_id) && text(bank.language) &&
+      Object.hasOwn(BANK_VIEW, bank.status)), 'INVALID_QUESTION_BANK');
+    const supplements = data.supplements ?? [];
+    check(distinct(supplements.map(row => row.term)) &&
+      distinct(supplements.map(row => JSON.stringify([row.service, row.predicate]))), 'INVALID_TERM');
+    for (const row of supplements) {
+      const m = row.memory;
+      check(identifier(row.term) && text(row.version) && Number.isSafeInteger(row.revision) && row.revision >= 0 &&
+        text(row.service) && row.service !== '*' && Object.hasOwn(SUBJECT, row.predicate) && evidence(row.current) &&
+        instant(row.allowed_until) && instant(row.retain_until) && Date.parse(row.allowed_until) <= Date.parse(row.retain_until) &&
+        ['BUSINESS', 'LEGAL'].includes(row.retention_basis) && validImpact(row.affected) && Array.isArray(row.history) &&
+        row.history.every(v => Number.isSafeInteger(v.revision) && instant(v.observed_at) && Object.hasOwn(USE, v.state)) &&
+        (row.revision === 0 ? !m && !row.history.length :
+          row.history[0]?.revision === row.revision && row.history[0].state === m?.state && typeof m.indexed === 'boolean') &&
+        (!m?.value || (m.state === 'AVAILABLE' && m.service === row.service && m.predicate === row.predicate &&
+          m.channel === channel && period(m))) && distinct(row.actions) && row.actions.every(action =>
+          !m?.indexed && ['PREVIEW_TERM', 'CHECK_TERM', 'WITHDRAW_TERM'].includes(action) &&
+          (action !== 'PREVIEW_TERM' || (row.current.citations.length && row.current.citations.every(c => c.kind !== 'SYSTEM'))) &&
+          (action !== 'WITHDRAW_TERM' || (m?.state === 'AVAILABLE' && text(m.value)))), 'INVALID_TERM');
+    }
   }
   const managed = !context.capabilities.includes('journeys:offline');
-  const targets = !empty && managed && DOCUMENT_CHANNELS.includes(channel)
-    ? documentTargets(data, withdrawals) : [];
-  return { data: { ...data, documentTargets: targets, managedDocuments: managed },
+  return { data: { ...data, managedDocuments: managed },
     version: String(revision), view_state: empty ? 'EMPTY' : 'READY',
-    actions: writable ? ['onboard'] : [] };
+    actions: writable && data.can_change !== false ? ['onboard'] : [] };
 }
 
 const INDEX = { PENDING: '等待索引', LAGGING: '索引尚未同步', INDEXED: '已索引', FAILED: '索引失敗',
   WITHDRAW_PENDING: '已停止檢索，等待遠端刪除', DELETED: '已撤回，平台已記錄刪除' };
 const BANK = { ONBOARDING_NOT_STARTED: '尚未開始導入', NO_ELIGIBLE_SOURCE: '沒有適用來源',
   SOURCE_TEXT_UNAVAILABLE: '原文缺件', MODEL_FAILED: '出題或標註失敗', STALE: '來源已變更',
+  VERTICAL_CONFLICT: '同範圍來源業態衝突',
   FROZEN: '已建立題庫版本', UNCHANGED: '沒有變更', MEASURED: '已量測', INCOMPLETE: '量測缺件',
   NO_BANK: '尚無題庫', REFRESH_REQUIRED: '需要更新題庫' };
 const only = (row, keys) => object(row) && Object.keys(row).every(key => keys.includes(key));
 const valid = condition => check(condition, 'INVALID_RESPONSE');
 
-function checkBank(source) {
+function checkBank(source, tenant) {
   const change = source.index_change;
   if (Object.hasOwn(source, 'index_change_error')) {
     valid(change === null && text(source.index_change_error));
     return;
   }
-  valid(only(change, ['bank_id', 'status', 'retryable', 'refresh_status', 'measurement']) &&
-    Object.hasOwn(BANK, change.status) && typeof change.retryable === 'boolean');
+  valid(only(change, ['bank_id', 'status', 'retryable', 'refresh_status', 'measurement', 'merchant']) &&
+    Object.hasOwn(BANK, change.status) && typeof change.retryable === 'boolean' &&
+    (change.merchant === undefined || (object(change.merchant) && reviewable(change.merchant, tenant))));
   const { status, bank_id, refresh_status, measurement: m } = change;
   if (status === 'ONBOARDING_NOT_STARTED') {
     valid(bank_id === null && refresh_status === null && m === null && change.retryable);
     return;
   }
   valid(identifier(bank_id));
+  if (status === 'VERTICAL_CONFLICT') {
+    valid(refresh_status === null && m === null && !change.retryable);
+    return;
+  }
   if (m === null) {
     valid(status === refresh_status && ['NO_ELIGIBLE_SOURCE', 'STALE', 'SOURCE_TEXT_UNAVAILABLE', 'MODEL_FAILED'].includes(status)
       && change.retryable === (status !== 'NO_ELIGIBLE_SOURCE'));
@@ -161,7 +188,7 @@ function checkBank(source) {
 }
 
 // _dispatch_document 只回傳已公開的分項。重播不會帶出原始對帳或刪除的 retryable。
-function checkDocument(source, action, target) {
+function checkDocument(source, action, target, tenant) {
   valid(only(source, ['source_id', 'revision', 'index_state', 'status', 'retryable', 'index_change', 'index_change_error']) &&
     documentTarget(source) && (!target || sameDocument(source, target)) &&
     text(source.index_state) && Object.hasOwn(INDEX, source.index_state));
@@ -186,19 +213,40 @@ function checkDocument(source, action, target) {
   } else {
     valid((withdrawn || state === 'INDEXED') && status === undefined && retryable === undefined);
   }
-  checkBank(source);
+  checkBank(source, tenant);
 }
 
-export function onboardingReceipt(result, body, tenant) {
+export function onboardingReceipt(result, body, tenant, key) {
   valid(reviewable(result, tenant));
   if (DOCUMENT_ACTIONS.includes(body.action)) {
-    valid(only(result, ['revision', 'source']) && result.revision === body.expected_revision);
-    checkDocument(result.source, body.action, body.args);
+    valid(only(result, ['revision', 'source', 'detail']) && result.revision === body.expected_revision);
+    checkDocument(result.source, body.action, body.args, tenant);
+    if (result.detail !== undefined) {
+      valid(only(result.detail, ['action', 'source_id', 'revision', 'index_state']) &&
+        result.detail.source_id === result.source.source_id &&
+        result.detail.revision === result.source.revision &&
+        result.detail.index_state === result.source.index_state);
+    }
+  } else if (TERM_ACTIONS.includes(body.action)) {
+    const d = result.detail;
+    valid(result.revision === body.expected_revision && object(d) &&
+      d.action === body.action && d.term === body.args.term);
+    if (body.action === 'PREVIEW_TERM') {
+      valid((!key || d.review_ref === key) && d.channel === body.channel && d.version === body.args.expected_version &&
+        d.value === body.args.value && samePeriod(d, body.args) && instant(d.expires_at) &&
+        evidence(d.before) && validImpact(d.affected) && Array.isArray(d.until_change) &&
+        d.until_change.every(row => text(row.value) && period(row) &&
+          Date.parse(row.valid_to) <= Date.parse(d.valid_from)));
+    } else if (body.action === 'CHECK_TERM') {
+      valid(instant(d.at) && Date.parse(d.at) === Date.parse(body.args.at) && evidence(d.answer));
+    } else {
+      valid(Number.isSafeInteger(d.revision) && d.revision > 0);
+    }
   } else {
     valid(result.revision === body.expected_revision + 1 && object(result.detail) && result.source === undefined);
     if (result.question_bank_refresh !== undefined) {
       valid(Array.isArray(result.question_bank_refresh));
-      for (const row of result.question_bank_refresh) checkDocument(row, 'REPLAY_SOURCE');
+      for (const row of result.question_bank_refresh) checkDocument(row, 'REPLAY_SOURCE', undefined, tenant);
     }
   }
   return result;
@@ -260,32 +308,98 @@ function receiptNote(receipt, data, esc) {
   if (receipt.revision !== data.revision) return '<p role="alert">最新導入版本與收據不符，請重新查核。</p>';
   if (receipt.source) {
     const source = receipt.source;
-    const cited = data.answers.some(answer => answer.sources.some(row =>
-      row.ref === source.source_id && row.version === source.revision));
-    // 他處已撤回時，本分頁沒有撤回紀錄。重讀後應已不再引用該修訂。
-    const matches = source.status === 'SKIPPED_WITHDRAWN' ? !cited :
-      data.documentTargets.some(row => sameDocument(row, source)) &&
-      !(cited && ['WITHDRAW_PENDING', 'DELETED'].includes(source.index_state));
+    const doc = Array.isArray(data.documents)
+      ? data.documents.find(d => d.source_id === source.source_id && d.revision === source.revision)
+      : undefined;
+    const withdrawn = ['WITHDRAW_PENDING', 'DELETED'].includes(source.index_state);
+    const matches = Boolean(doc) && (!withdrawn || Boolean(doc.revoked_at) ||
+      ['WITHDRAW_PENDING', 'DELETED'].includes(doc.index_state));
     return matches ? documentResult(source, esc) : '<p role="alert">最新來源與收據不符，請重新查核。</p>';
+  }
+  if (TERM_ACTIONS.includes(receipt.detail?.action)) {
+    const d = receipt.detail;
+    if (d.action === 'PREVIEW_TERM') {
+      return `<p role="status">已建立限期補充預覽（${esc(d.service)} · ${esc(SUBJECT[d.predicate] ?? d.predicate)}），確認範圍與下方適用期間後才生效。</p>`;
+    }
+    if (d.action === 'CHECK_TERM') {
+      return `<p role="status">指定時點查核結果：${d.answer?.state === 'CONFIRMED' ? esc(d.answer.value) :
+        d.answer?.state === 'CLARIFY' ? '來源衝突，待核對' : '無適用資料'}。</p>`;
+    }
+    if (d.action === 'SAVE_TERM') {
+      return `<p role="status">已儲存第 ${esc(d.revision)} 版限期補充，原訂單維持成交時條件。</p>`;
+    }
+    return `<p role="status">已撤回限期補充（第 ${esc(d.revision)} 版），請核對下方最新狀態。</p>`;
   }
   return `<p role="status">已儲存第 ${esc(receipt.revision)} 版導入紀錄，請核對下方最新狀態。</p>
     ${(receipt.question_bank_refresh ?? []).map(row => documentResult(row, esc)).join('')}`;
 }
 
-function documentControls(data, edit, esc) {
+function documentControls(data, edit, esc, deadline) {
   if (!DOCUMENT_CHANNELS.includes(data.channel)) return '<p>此渠道不支援受管文件操作。</p>';
   if (!data.managedDocuments) return '<p>離線旅程帳號無法操作受管文件。</p>';
-  if (!data.documentTargets.length) {
-    return '<p>此渠道沒有可核對的文件來源識別（source_id）與整數修訂號（revision），無法操作文件。</p>';
+  if (!Array.isArray(data.documents)) {
+    return '<p>此據點尚未組裝受管文件與題庫操作。</p>';
   }
-  return data.documentTargets.map((row, i) => `<article>
-    <p>文件來源 ${esc(row.source_id)} · 修訂 ${row.revision}</p>
-    ${row.replayOnly ? '<p>已提出撤回，只能查核原事件。</p>' : ''}
-    ${edit && !row.replayOnly ? submit('RECONCILE_SOURCE-' + i, '重新索引並查核') : ''}
-    ${edit ? submit('REPLAY_SOURCE-' + i, '重播來源事件並查核題庫') : ''}
-    ${edit && !row.replayOnly ? `<label for="withdraw-reason-${i}">撤回理由（撤回後停止檢索）</label>
-      <textarea id="withdraw-reason-${i}" maxlength="4000" required></textarea>
-      ${submit('WITHDRAW_SOURCE-' + i, '撤回此文件來源')}` : ''}</article>`).join('');
+  if (!data.documents.length) return '<p>此渠道目前沒有可核對的受管文件版本。</p>';
+  return data.documents.map((doc, i) => {
+    const can = action => edit && doc.actions.includes(action);
+    return `<article><p>文件來源 ${esc(doc.source_id)} · 修訂 ${doc.revision} · ${esc(INDEX[doc.index_state] ?? doc.index_state)}
+      · ${esc(USE[doc.state] ?? doc.state)}${doc.revoked_at ? ' · 已撤回 ' + deadline(doc.revoked_at) : ''}</p>
+      ${doc.affected.length ? `<p>受影響工作：${doc.affected.map(row => `${esc(row.work_id)}（${row.next_action === 'RECONCILE' ? '需對帳' : '需重估'}）`).join('、')}</p>` : ''}
+      ${can('RECONCILE_SOURCE') ? submit('RECONCILE_SOURCE-' + i, '查核原文件索引') : ''}
+      ${can('REFRESH_QUESTIONS') ? submit('REFRESH_QUESTIONS-' + i, '更新題庫並補做量測') : ''}
+      ${can('WITHDRAW_SOURCE') ? `<label for="withdraw-reason-${i}">撤回理由（撤回後停止檢索）</label>
+        <textarea id="withdraw-reason-${i}" maxlength="500" required></textarea>
+        ${submit('WITHDRAW_SOURCE-' + i, '撤回此文件來源')}` : ''}</article>`;
+  }).join('');
+}
+
+function questionBanks(data, { esc }) {
+  if (!Array.isArray(data.question_banks)) return '';
+  if (!data.question_banks.length) return '<section class="card"><h3>自動題庫結果</h3><p>目前尚無適用此渠道的題庫。</p></section>';
+  return `<section class="card"><h3>自動題庫結果</h3>
+    ${data.question_banks.map(b => `<details open><summary>${esc(b.service_id)} · ${esc(b.language)}
+      · ${esc(BANK_VIEW[b.status] ?? b.status)}${b.total !== undefined ? `（已量測 ${b.measured ?? 0}/${b.total}）` : ''}</summary>
+      ${b.can_answer?.length ? `<p>可回答：${b.can_answer.map(q => esc(q.question)).join('、')}</p>` : ''}
+      ${b.unreliable?.length ? `<p>結果不可靠：${b.unreliable.map(q => esc(q.question)).join('、')}</p>` : ''}
+      ${b.not_measured?.length ? `<p>尚未量測：${b.not_measured.map(q => esc(q.question)).join('、')}</p>` : ''}
+      ${b.missing?.length ? `<p>缺漏主題：${b.missing.map(m => esc(m.topic)).join('、')}</p>` : ''}
+      ${b.conflicts?.length ? `<p>衝突問題：${b.conflicts.map(q => esc(q.question)).join('、')}</p>` : ''}
+      ${b.questions?.length ? `<ul>${b.questions.map(q => `<li>${esc(q.text)}</li>`).join('')}</ul>` : ''}
+      <p class="muted">自動題庫結果不構成正式驗收。</p></details>`).join('')}</section>`;
+}
+
+function termCards(data, edit, { esc, deadline }, receipt) {
+  const list = data.supplements ?? [];
+  if (!list.length) return '';
+  const d = receipt?.detail;
+  const retention = row => `${row.retention_basis === 'LEGAL' ? '法規保存' : '業務保存'}至 ${deadline(row.retain_until)}`;
+  return `<section class="card"><h3>主管限期補充（原訂單不受覆蓋）</h3>
+    ${list.map((row, i) => {
+      const can = action => edit && row.actions.includes(action);
+      const previewing = d?.action === 'PREVIEW_TERM' && d.term === row.term && d.version === row.version &&
+        d.channel === data.channel && Date.parse(d.expires_at) > Date.now();
+      return `<article><details open><summary>${esc(row.service)} · ${esc(SUBJECT[row.predicate] ?? row.predicate)} · 第 ${row.revision} 版</summary>
+        <p>目前依據：${row.current.state === 'CONFIRMED' ? esc(row.current.value) :
+          row.current.state === 'CLARIFY' ? '來源衝突，待核對' : '待確認'}</p>
+        ${row.current.citations.map(c => `<p class="muted">摘錄「${esc(c.excerpt)}」（${deadline(c.valid_from)} 至 ${deadline(c.valid_to)}）</p>`).join('')}
+        ${row.memory ? `<p>最新補充：${esc(USE[row.memory.state] ?? row.memory.state)}${row.memory.value ? ' · ' + esc(row.memory.value) : ''}</p>` : ''}
+        ${row.affected.length ? `<p>受影響工作：${row.affected.map(a => `${esc(a.work_id)}（${a.next_action === 'RECONCILE' ? '需對帳' : '需重估'}）`).join('、')}</p>` : ''}
+        ${can('CHECK_TERM') ? `<label for="term-at-${i}">指定查核時間（含時區 ISO）</label>
+          <input id="term-at-${i}" maxlength="64">${submit('CHECK_TERM-' + i, '查核指定時間條件')}` : ''}
+        ${can('PREVIEW_TERM') ? `<p>核准期限至 ${deadline(row.allowed_until)} · ${retention(row)}。正式系統條件重疊時將拒絕。</p>
+          ${previewing ? `<p>預覽內容：${esc(d.value)}（${deadline(d.valid_from)} 至 ${deadline(d.valid_to)}）</p>
+            ${d.until_change.length ? `<p>保留生效前已排定區段：${d.until_change.map(u => `${esc(u.value)}（${deadline(u.valid_from)} 至 ${deadline(u.valid_to)}）`).join('、')}</p>` : ''}
+            ${submit('SAVE_TERM-' + i, '確認保存此範圍的補充')}` :
+            `<label for="term-value-${i}">補充說明（勿填客人資料、即時價格或庫存）</label>
+            <textarea id="term-value-${i}" maxlength="500"></textarea>
+            <label for="term-from-${i}">適用開始</label><input type="datetime-local" id="term-from-${i}">
+            <label for="term-to-${i}">適用結束</label><input type="datetime-local" id="term-to-${i}">
+            ${submit('PREVIEW_TERM-' + i, '預覽限期補充')}`}` : ''}
+        ${can('WITHDRAW_TERM') ? `<label for="term-withdraw-${i}">撤回理由</label>
+          <textarea id="term-withdraw-${i}" maxlength="500"></textarea>
+          ${submit('WITHDRAW_TERM-' + i, '確認撤回補充')}` : ''}</details></article>`;
+    }).join('')}</section>`;
 }
 
 function sourceCards(data, edit, { esc, deadline }) {
@@ -294,8 +408,11 @@ function sourceCards(data, edit, { esc, deadline }) {
     <p>適用業態　${esc(s.vertical ?? '共用／目前服務')}　已讀欄位　${list(s.fields)}　操作責任　${list(s.operations)}</p>
     ${s.reason ? `<p>${esc(s.reason)}</p>` : ''}
     ${s.next_step ? `<p class="muted">建議處理　${esc(valueOf(NEXT, s.next_step))}</p>` : ''}`;
+  const candidates = data.source_candidates ?? [];
   return `<section class="card"><h3>已登記來源與負責系統</h3>
-    ${documentControls(data, edit, esc)}
+    ${documentControls(data, edit, esc, deadline)}
+    ${candidates.length && edit ? `<h4>可加入此渠道的已登記來源</h4>${candidates.map((s, i) => `<article>${summarize(s)}
+      ${submit('SOURCE-' + i, '加入此來源')}</article>`).join('')}` : ''}
     ${data.sources.length ? data.sources.map(s => `<article>${summarize(s)}</article>`).join('') :
       '<p>此渠道目前尚無已讀取的來源紀錄。</p>'}
     ${rows(data.responsibilities).map(([field, account]) => `<p>${esc(valueOf(FIELD, field))} 的負責系統　
@@ -421,12 +538,12 @@ export function renderOnboarding({ data, actions, phase, route, pending, canChec
       <p>已確認　${labels(step.completed) || '尚無'}</p><p>待補　${labels(step.missing) || '無'}</p></details>`).join('')}
     ${edit && next ? `<p>可略過缺項並稍後補充。前往下一階段不會授權或啟用服務。</p>
       ${submit('ADVANCE', '儲存並前往' + STEP[next])}` : ''}</section>
-    ${verticalCards(data, edit, helpers)}${sourceCards(data, edit, helpers)}
-    ${understanding(data, edit, helpers)}${operations(data, edit, helpers)}`;
+    ${verticalCards(data, edit, helpers)}${sourceCards(data, edit, helpers)}${questionBanks(data, helpers)}
+    ${understanding(data, edit, helpers)}${termCards(data, edit, helpers, receipt)}${operations(data, edit, helpers)}`;
 }
 
 // 只接受目前卡片所示的對象。商家確認的資料不含身分、渠道憑證、來源內容或授權宣告。
-export function onboardingChange(state, item, field) {
+export function onboardingChange(state, item, field, receipt) {
   const { data, route } = state;
   const channel = route.query?.channel ?? 'DIRECT';
   const [action, index] = String(item).split('-');
@@ -462,14 +579,52 @@ export function onboardingChange(state, item, field) {
     }
   } else if (!data.revision) return invalid;
   else if (DOCUMENT_ACTIONS.includes(action)) {
-    const row = data.documentTargets[index];
-    if (!row || item !== `${action}-${index}` || (row.replayOnly && action !== 'REPLAY_SOURCE') ||
+    if (!data.managedDocuments || !Array.isArray(data.documents)) return invalid;
+    const doc = data.documents[index];
+    if (!doc || item !== `${action}-${index}` || !doc.actions.includes(action) ||
         value('onboard-channel') !== channel) return invalid;
-    args.source_id = row.source_id;
-    args.revision = row.revision;
+    args.source_id = doc.source_id;
+    args.revision = doc.revision;
+    args.expected_version = doc.version;
     if (action === 'WITHDRAW_SOURCE') {
       args.reason = value('withdraw-reason-' + index);
-      if (!args.reason) return { error: '請填寫撤回理由。' };
+      if (!args.reason || [...args.reason].length > 500) return { error: '請填寫 1 至 500 字的撤回理由。' };
+    }
+  } else if (action === 'SOURCE') {
+    const row = data.source_candidates?.[index];
+    if (!row || item !== `SOURCE-${index}`) return invalid;
+    args.source = row.ref;
+  } else if (TERM_ACTIONS.includes(action)) {
+    const row = data.supplements?.[index];
+    const required = action === 'SAVE_TERM' ? 'PREVIEW_TERM' : action;
+    if (!row || item !== `${action}-${index}` || !row.actions.includes(required)) return invalid;
+    args.term = row.term;
+    args.expected_version = row.version;
+    if (action === 'CHECK_TERM') {
+      const at = value('term-at-' + index);
+      if (!instant(at)) return { error: '請填寫含時區的 ISO 查核時間。' };
+      args.at = at;
+    } else if (action === 'WITHDRAW_TERM') {
+      args.reason = value('term-withdraw-' + index);
+      if (!args.reason || [...args.reason].length > 500) return { error: '請填寫 1 至 500 字的撤回理由。' };
+    } else if (action === 'PREVIEW_TERM') {
+      const textValue = value('term-value-' + index);
+      const from = Date.parse(value('term-from-' + index));
+      const to = Date.parse(value('term-to-' + index));
+      if (!textValue || [...textValue].length > 500 || !(from > Date.now()) || !(to > from)) {
+        return { error: '請填寫補充說明與有效的未來適用期間。' };
+      }
+      args.value = textValue;
+      args.valid_from = new Date(from).toISOString();
+      args.valid_to = new Date(to).toISOString();
+    } else if (action === 'SAVE_TERM') {
+      const d = receipt?.detail;
+      if (d?.action !== 'PREVIEW_TERM' || d.term !== row.term || d.version !== row.version ||
+          d.channel !== channel || !(Date.parse(d.expires_at) > Date.now())) return invalid;
+      args.value = d.value;
+      args.valid_from = d.valid_from;
+      args.valid_to = d.valid_to;
+      args.review_ref = d.review_ref;
     }
   } else if (action === 'CONFIRM_VERTICAL' || action === 'SYNC_VERTICAL') {
     const row = rows(data.verticals)[index]?.[1];

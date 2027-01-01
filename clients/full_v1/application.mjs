@@ -2,8 +2,8 @@ import { memberSettings, channelConnections, rulesView, overlappingRules } from 
 import { onboardingReceipt, onboardingView } from './onboarding.mjs';
 import {
   ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
-  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, currentQuote, fields, identifier, instant, object, scheduleCommands,
-  storeChange, storeChangeAllowed, text,
+  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, TERM_ACTIONS, currentQuote, fields, identifier, instant, object,
+  scheduleCommands, storeChange, storeChangeAllowed, text,
   travelerMessageAction, validate,
 } from './forms.mjs';
 
@@ -422,26 +422,10 @@ export function application(fetchSession, domains = {}) {
   const scoped = context => (path, body, headers = {}, options = {}) => send(path, body,
     context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers, options);
 
-  // 撤回後 READ 會失效。選店快照會輪替，原事件歸屬依登入、操作人、店家、渠道及導入版本核對。
-  // 每次請求仍帶當次快照。只保留送出的來源識別與修訂，絕不保存理由。
-  const withdrawals = new Map();
-  let activeLogin;
-  function events(context, channel, revision, create = false) {
-    const login = context.login_ref ?? context;
-    if (login !== activeLogin) {
-      withdrawals.clear();
-      activeLogin = login;
-    }
-    const scope = JSON.stringify([context.tenant_id, context.actor_id, channel, revision]);
-    if (create && !withdrawals.has(scope)) withdrawals.set(scope, new Map());
-    return withdrawals.get(scope);
-  }
-
   async function readOnboarding(context, channel) {
     const writable = context.capabilities.includes('workbench:write');
     const data = await scoped(context)('onboarding?channel=' + segment(channel));
-    return onboardingView(context, data, channel, writable,
-      writable ? events(context, channel, data.revision)?.values() : []);
+    return onboardingView(context, data, channel, writable);
   }
 
   return {
@@ -879,8 +863,8 @@ export function application(fetchSession, domains = {}) {
         check(text(key) && command.version === String(body.expected_revision) &&
           route.id === undefined && Object.keys(route.query ?? {}).every(k => k === 'channel') &&
           (route.query?.channel ?? 'DIRECT') === body.channel, 'STALE_FORM');
-        if (DOCUMENT_ACTIONS.includes(body.action)) {
-          // 文件換版、撤權不一定改動導入版次。寫入前再讀一次，直接呼叫 command 也要核對。
+        if (DOCUMENT_ACTIONS.includes(body.action) || TERM_ACTIONS.includes(body.action)) {
+          // 文件或限期補充換版、撤權不一定改動導入版次。寫入前再讀一次，直接呼叫 command 也要核對。
           try {
             const current = await readOnboarding(context, body.channel);
             check(isCurrent() && storeChangeAllowed('onboarding', current.data, action, body), 'STALE_FORM');
@@ -889,16 +873,8 @@ export function application(fetchSession, domains = {}) {
             throw Object.assign(error, { [DOCUMENT_NOT_SUBMITTED]: true });
           }
         }
-        const withdrawal = body.action === 'WITHDRAW_SOURCE';
-        const history = withdrawal && events(context, body.channel, body.expected_revision, true);
-        if (withdrawal) history.set(body.args.source_id, fields(body.args, ['source_id', 'revision']));
-        try {
-          const result = await request('onboarding/commands', body, headers);
-          return onboardingReceipt(result, body, context.tenant_id);
-        } catch (error) {
-          if (withdrawal && error.status < 500 && error.status !== 408) history.delete(body.args.source_id);
-          throw error;
-        }
+        const result = await request('onboarding/commands', body, headers);
+        return onboardingReceipt(result, body, context.tenant_id, key);
       }
       if (action === 'propose') {
         validate(route.group, action, body);

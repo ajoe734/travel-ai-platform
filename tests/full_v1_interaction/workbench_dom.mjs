@@ -13,10 +13,27 @@ export function onboardingFixture() {
 
 // 來源顯示版號、Citation 修訂號、導入版本刻意不同。
 export const documentRef = { source_id: '42a2b133-7c55-4277-9ebb-6896fafa5939', revision: 7 };
-export function documentFixture() {
+export const documentVersion = 'doc-v1';
+export const versionedDocument = { ...documentRef, expected_version: documentVersion };
+export function documentEntry(overrides = {}) {
+  const observed_at = '2026-12-20T00:00:00Z';
+  return {
+    source_id: documentRef.source_id, revision: documentRef.revision,
+    service_id: 'room-deluxe', language: 'zh-TW', purpose: 'POLICY',
+    visibility: 'traveler_visible', use: 'guest_terms', vertical: 'lodging',
+    source_revision: 'r900', observed_at, valid_until: '2099-12-31T00:00:00Z',
+    state: 'AVAILABLE', index_state: 'INDEXED', revoked_at: null, affected: [],
+    actions: ['RECONCILE_SOURCE', 'REFRESH_QUESTIONS', 'WITHDRAW_SOURCE'],
+    version: documentVersion,
+    ...overrides,
+  };
+}
+export function documentFixture(docOverrides = {}) {
   const base = onboardingFixture();
   const observed_at = '2026-12-20T00:00:00Z', ref = documentRef.source_id;
-  return { ...base, channel: 'LINE', services: ['lodging'], work: ['faq'],
+  return { ...base, channel: 'LINE', services: ['lodging'], work: ['faq'], can_change: true,
+    source_candidates: [], question_banks: [],
+    documents: [documentEntry(docOverrides)],
     sources: [{ ref, version: 'r900', scope: base.scope, applies_to: 'LINE', observed_at,
       fields: ['breakfast'], state: 'READ', operations: [] }],
     answers: [{ service: '客房', field: 'faq', predicate: 'breakfast', state: 'CONFIRMED', value: '七點',
