@@ -446,7 +446,10 @@ def test_preference_lookup_rechecks_deadlines_after_reading_consent(merchant, mo
     def delayed_lookup(sql, params=()):
         result = execute(sql, params)
         if params == (TENANT, CONSENT, stream):
-            db.today = expires
+            if deadline == "session":
+                db.transaction_time = expires
+            else:
+                db.today = expires
         return result
 
     monkeypatch.setattr(db, "execute", delayed_lookup)
@@ -741,3 +744,14 @@ def test_settings_rejects_same_key_different_payload_and_unconfigured_store(merc
     for action in ("permissions", "recover", "export", "notifications"):
         status, problem, _ = call(bare, "POST", f"{PATH}/{action}", headers=KEY, body={})
         assert (status, problem["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+
+
+def test_managed_login_expires_at_database_deadline(merchant):
+    config, db, users = merchant
+    deadline = db.today + timedelta(seconds=1)
+    users["Bearer merchant"] = replace(users["Bearer merchant"], expires_at=deadline.isoformat())
+    target = create_application(**config)
+    assert call(target, "GET", PATH)[0] == 200
+    db.today = deadline
+    status, body, _ = call(target, "GET", PATH)
+    assert status == 401 and body["code"] == "SESSION_INVALID"

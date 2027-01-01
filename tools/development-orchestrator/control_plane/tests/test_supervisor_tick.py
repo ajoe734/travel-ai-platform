@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 from unittest import mock
 
+from control_plane.infra import agent_directory
 from control_plane.infra.queue_repo import enqueue_event
 from control_plane.infra.runtime_repo import (
     load_runtime_state,
@@ -22,6 +23,7 @@ from control_plane.infra.runtime_repo import (
     update_runtime_state,
 )
 from control_plane.runtime import supervisor_runtime as supervisor
+from orchestrator_test_support import DiskUsageIsolation, ResourceGuardInputIsolation
 from control_plane.usecases import supervisor_tick
 from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
@@ -238,17 +240,35 @@ def held_event() -> dict[str, Any]:
     }
 
 
-class PersistedTickProgressTests(unittest.TestCase):
+class PersistedTickProgressTests(DiskUsageIsolation, ResourceGuardInputIsolation, unittest.TestCase):
     """What another process can read from state.json while a tick is still inside
     a slow call. Runs the shipped run_once and state repository; only the clock
     and the calls named in each test are replaced."""
 
     def setUp(self) -> None:
+        super().setUp()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.config, _ = write_config(Path(tmp.name))
         self.state_path = Path(self.config["paths"]["state_file"])
         self.now = datetime(2027, 1, 1, tzinfo=timezone.utc)
+        existing_age_patch = getattr(self, "_provider_report_age_patch", None)
+        if existing_age_patch is not None:
+            existing_age_patch.stop()
+            self._provider_report_age_patch = None
+        real_provider_report_age = agent_directory.provider_report_age_seconds
+        age_patch = mock.patch.object(
+            supervisor,
+            "provider_report_age_seconds",
+            side_effect=lambda path, report, *, now=None: real_provider_report_age(
+                path, report, now=self.now if now is None else now
+            ),
+        )
+        age_patch.start()
+        self._provider_report_age_patch = age_patch
+        if not getattr(self, "_provider_report_age_cleanup_registered", False):
+            self._provider_report_age_cleanup_registered = True
+            self.addCleanup(self._stop_provider_report_age_patch)
         self.alive = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"])
         self.addCleanup(self.alive.wait)
         self.addCleanup(self.alive.kill)
@@ -280,6 +300,13 @@ class PersistedTickProgressTests(unittest.TestCase):
                 },
             },
         )
+
+    def _stop_provider_report_age_patch(self) -> None:
+        age_patch = getattr(self, "_provider_report_age_patch", None)
+        self._provider_report_age_patch = None
+        self._provider_report_age_cleanup_registered = False
+        if age_patch is not None:
+            age_patch.stop()
 
     def clock(self) -> str:
         return self.now.isoformat().replace("+00:00", "Z")
@@ -784,7 +811,7 @@ class PersistedTickProgressTests(unittest.TestCase):
         caps_path.write_text(
             json.dumps(
                 {
-                    "generated_at": "2027-01-01T00:00:00Z",
+                    "generated_at": self.clock(),
                     "providers": {
                         "gemini": {"auth_ready": True, "installed": True, "identity": {"fingerprint": "fp-g"}}
                     },
@@ -817,15 +844,21 @@ class PersistedTickProgressTests(unittest.TestCase):
             with self.subTest(max_entries=max_entries, cooldown_count=cooldown_count):
                 self.setUp()
                 self.config["supervisor"]["max_worker_history"] = max_entries
+                # Synchronize record timestamps with the actual UTC clock read by
+                # poll_workers (300s stall check) and trim_worker_history (cooldown).
+                judge_now = datetime.now(timezone.utc).replace(microsecond=0)
+                alive_event_at = (judge_now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+                recent_event_at = judge_now.isoformat().replace("+00:00", "Z")
+                cooldown_until = (judge_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
                 state = load_runtime_state(self.config)
-                state["workers"]["alive"]["last_event_at"] = "2026-12-31T23:59:00Z"
+                state["workers"]["alive"]["last_event_at"] = alive_event_at
                 state["workers"]["done-new"] = {
                     "run_id": "done-new",
                     "task_id": "T-EXITED",
                     "agent_id": "claude",
                     "provider": "claude",
                     "status": "completed",
-                    "last_event_at": "2027-01-01T00:00:00Z",
+                    "last_event_at": recent_event_at,
                 }
                 for i in range(cooldown_count):
                     state["workers"][f"cool-{i}"] = {
@@ -835,8 +868,8 @@ class PersistedTickProgressTests(unittest.TestCase):
                         "provider": "claude2",
                         "status": "completed",
                         "terminal_outcome": "progress",
-                        "redispatch_after": "2099-01-01T00:00:00Z",
-                        "last_event_at": "2027-01-01T00:00:00Z",
+                        "redispatch_after": cooldown_until,
+                        "last_event_at": recent_event_at,
                     }
                 save_runtime_state(self.config, state)
                 seen: list[dict[str, Any]] = []
@@ -1054,7 +1087,7 @@ class PersistedTickProgressTests(unittest.TestCase):
         Path(self.config["paths"]["provider_capabilities"]).write_text(
             json.dumps(
                 {
-                    "generated_at": "2027-01-01T00:00:00Z",
+                    "generated_at": self.clock(),
                     "providers": {
                         "claude": {"auth_ready": False, "installed": True},
                         "gemini": {"auth_ready": True, "installed": True},
@@ -1088,13 +1121,98 @@ class PersistedTickProgressTests(unittest.TestCase):
             picked.append((task_id, new_owner, new_reviewer))
             return True
 
-        with mock.patch.object(
-            supervisor, "persist_task_reassignment", side_effect=fake_reassign
+        with (
+            mock.patch.object(
+                supervisor, "persist_task_reassignment", side_effect=fake_reassign
+            ),
+            mock.patch.object(
+                supervisor,
+                "build_provider_capabilities",
+                side_effect=AssertionError("fresh provider report must not reprobe"),
+            ),
         ):
             self.run_once(watch=False)
 
         self.assertEqual(picked, [("T-HELD", "Gemini", "Codex")])
         self.assertEqual(self.on_disk()["workers"]["exited"]["status"], "reassigned")
+
+    def test_provider_report_freshness_valid_boundary_and_expired(self) -> None:
+        for case, advance_seconds, expect_reprobe, expected_owner in (
+            ("valid_before_expiry", 3599, False, "Gemini"),
+            ("at_expiry_boundary", 3600, True, "Claude"),
+            ("expired_past_boundary", 3601, True, "Claude"),
+        ):
+            with self.subTest(case=case):
+                self.setUp()
+                self.config["chair_review"]["enabled"] = False
+                self.config["worker_reassignment"]["enabled"] = True
+                self.config["worker_reassignment"]["owner_fallbacks"] = {
+                    "Claude2": ["Claude", "Gemini"]
+                }
+                self.config["supervisor"]["provider_capabilities_refresh_interval_seconds"] = 3600
+                caps_path = Path(self.config["paths"]["provider_capabilities"])
+                caps_path.write_text(
+                    json.dumps(
+                        {
+                            "generated_at": self.clock(),
+                            "providers": {
+                                "claude": {"auth_ready": False, "installed": True},
+                                "gemini": {"auth_ready": True, "installed": True},
+                            },
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+                self.advance(advance_seconds)
+                refreshed = {
+                    "generated_at": self.clock(),
+                    "providers": {
+                        "claude": {"auth_ready": True, "installed": True},
+                        "gemini": {"auth_ready": True, "installed": True},
+                    },
+                }
+                log_path = Path(self.config["paths"]["state_file"]).parent / "exited-401.log"
+                log_path.write_text("API Error: 401 Unauthorized\n", encoding="utf-8")
+                state = load_runtime_state(self.config)
+                state["workers"]["exited"].update(
+                    {
+                        "task_id": "T-HELD",
+                        "agent_id": "claude2",
+                        "provider": "claude2",
+                        "log_path": str(log_path),
+                    }
+                )
+                save_runtime_state(self.config, state)
+                picked: list[tuple[str, str, str]] = []
+
+                def fake_reassign(
+                    _cfg: dict[str, Any],
+                    *,
+                    task_id: str,
+                    new_owner: str,
+                    new_reviewer: str,
+                    **_kwargs: Any,
+                ) -> bool:
+                    picked.append((task_id, new_owner, new_reviewer))
+                    return True
+
+                with (
+                    mock.patch.object(
+                        supervisor, "persist_task_reassignment", side_effect=fake_reassign
+                    ),
+                    mock.patch.object(
+                        supervisor, "build_provider_capabilities", return_value=refreshed
+                    ) as build_mock,
+                ):
+                    self.run_once(watch=False)
+
+                if expect_reprobe:
+                    build_mock.assert_called_once()
+                    self.assertEqual(json.loads(caps_path.read_text(encoding="utf-8")), refreshed)
+                else:
+                    build_mock.assert_not_called()
+                self.assertEqual(picked, [("T-HELD", expected_owner, "Codex")])
+                self.assertEqual(self.on_disk()["workers"]["exited"]["status"], "reassigned")
 
     def test_normal_completion_and_disabled_reassignment_do_not_reassign(self) -> None:
         import provider_permissions
@@ -1390,7 +1508,7 @@ class PersistedTickProgressTests(unittest.TestCase):
         Path(self.config["paths"]["provider_capabilities"]).write_text(
             json.dumps(
                 {
-                    "generated_at": "2027-01-01T00:00:00Z",
+                    "generated_at": self.clock(),
                     "providers": {
                         "gemini": {
                             "auth_ready": True,
@@ -1879,11 +1997,12 @@ class RealEntrypointBlockedSyncTests(unittest.TestCase):
         )
 
 
-class DeferredRotationDispatchRegressionTests(unittest.TestCase):
+class DeferredRotationDispatchRegressionTests(DiskUsageIsolation, unittest.TestCase):
     """Deferred Antigravity rotation must still redeliver candidate repair and
     owner verification events without bypassing duplicate-replay or staleness guards."""
 
     def setUp(self) -> None:
+        super().setUp()
         from adapters.base import DeliveryResult
 
         tmp = tempfile.TemporaryDirectory()

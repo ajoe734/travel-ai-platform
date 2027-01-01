@@ -6,9 +6,10 @@ from unittest import mock
 from control_plane.runtime import supervisor_runtime as supervisor
 from control_plane.infra.runtime_repo import prune_worker_records
 from control_plane.infra.worktree_maintenance import active_worker_workspace_roots
+from orchestrator_test_support import DiskUsageIsolation
 
 
-class LiveApprovalResumeTests(unittest.TestCase):
+class LiveApprovalResumeTests(DiskUsageIsolation, unittest.TestCase):
     def worker(self, status="waiting_approval"):
         return {
             "run_id": "claude2-live-run",
