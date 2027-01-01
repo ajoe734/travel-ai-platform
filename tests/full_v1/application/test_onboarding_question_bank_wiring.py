@@ -1,5 +1,5 @@
 """從受管 HTTP 導入與正式來源流程，驗證提交後的題庫事件。只替換資料庫與外部 I/O。"""
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 import json
 from types import SimpleNamespace
@@ -14,6 +14,7 @@ from services.source_context import question_bank as qb
 from services.source_context.evidence_judge import EvidenceJudge
 from services.workbench.repository import PostgresWorkbenchRepository
 from tests.full_v1.application.test_http_entrypoint import call
+from tests.full_v1.application.test_merchant_knowledge import document_query
 from tests.full_v1.application.test_single_entry_assembly import ORG, _merchant, _prod_config
 from tests.full_v1.onboarding.question_bank_fixture import ManagedMerchant, Merchant
 from tests.full_v1.source_context import test_ragflow_sync_unit as unit
@@ -28,10 +29,45 @@ def application(monkeypatch, store, onboarding):
     user = replace(_merchant(), tenant_id=store.tenant, actor={"actor_kind": "EMPLOYEE", "actor_id": actor})
     repository = PostgresWorkbenchRepository(lambda: nullcontext(store.db), actor_id=actor)
 
+    orig_command = store.session.command
+
+    class _Scope(tuple):
+        principal = SimpleNamespace(org_id=ORG)
+
+    @contextmanager
+    def command(scope):
+        with orig_command(scope) as ctx:
+            ctx.scope = _Scope(ctx.scope)
+            yield ctx
+
+    monkeypatch.setattr(store.session, "command", command)
+
     def session(conn, *, organization_id, actor_id):
         assert conn is store.db and organization_id == ORG and actor_id == actor
         return store.session
 
+    execute = store.db.execute
+
+    def query(sql, params=()):
+        if "FROM tenant WHERE organization_id" in sql:
+            return SimpleNamespace(fetchone=lambda: (store.tenant, "PRODUCTION"))
+        if "FROM store_membership m" in sql:
+            assert params[:2] == (store.tenant, actor) and params[2] == ["MANAGER"]
+            return SimpleNamespace(fetchone=lambda: (1,) if store.db.roles[store.scope] == "MANAGER" else None)
+        statement = " ".join(sql.split())
+        projection = document_query(store.db, store.tenant, None, statement, params)
+        if projection is not None:
+            return projection
+        if statement.startswith(("SELECT revision,recorded_at,detail", "SELECT DISTINCT f.service,f.predicate")):
+            return []
+        if "FROM context_dependency d" in statement:
+            return SimpleNamespace(fetchall=lambda: [])
+        return execute(sql, params)
+
+    selected = SimpleNamespace(principal=SimpleNamespace(org_id=ORG))
+    monkeypatch.setattr(unit._FakeCtx, "scope", selected, raising=False)
+    monkeypatch.setattr(store.db, "execute", query)
+    monkeypatch.setattr(store.db, "cursor", lambda **_: nullcontext(store.db), raising=False)
     monkeypatch.setattr("services.application.store.StoreSession", session)
     return create_application(**_prod_config(
         repository=repository, sessions=SimpleNamespace(resolve=lambda _: user),
@@ -43,6 +79,16 @@ def post(app, action, expected_revision=1, channel="LINE", **args):
     return call(app, "POST", "/v1/onboarding/commands", token="m", body={
         "action": action, "channel": channel, "expected_revision": expected_revision, "args": args,
     })[:2]
+
+
+def current_document(app, action, **args):
+    status, projection, _ = call(app, "GET", "/v1/onboarding?channel=LINE", token="m")
+    assert status == 200, projection
+    document = next(
+        d for d in projection["documents"]
+        if d["source_id"] == args["source_id"] and d["revision"] == args["revision"]
+    )
+    return post(app, action, expected_version=document["version"], **args)
 
 
 def events(store):
@@ -67,7 +113,7 @@ def test_managed_source_notification(monkeypatch, trigger):
         indexed, = result["question_bank_refresh"]
     else:
         assert not events(store)
-        status, result = post(app, "RECONCILE_SOURCE", **store.target)
+        status, result = current_document(app, "RECONCILE_SOURCE", **store.target)
         assert status == 200, result
         indexed = result["source"]
     assert indexed["index_state"] == "INDEXED"
@@ -76,20 +122,20 @@ def test_managed_source_notification(monkeypatch, trigger):
     assert store.items("ANSWERABLE")[0]["basis"][0]["source_id"] == store.source
 
     if trigger == "WITHDRAW":
-        status, result = post(app, "WITHDRAW_SOURCE", **store.target, reason="舊公告下架")
+        status, result = current_document(app, "WITHDRAW_SOURCE", **store.target, reason="舊公告下架")
         assert status == 200 and result["source"]["index_state"] == "DELETED", result
         assert result["source"]["index_change"]["status"] == "MEASURED"
         assert store.items("WITHDRAWN") and not store.items("ANSWERABLE")
         assert store.engine.calls.count("DELETE") == 1
     if trigger == "REDELIVERY":
-        assert post(app, "RECONCILE_SOURCE", **store.target)[1]["source"]["index_change"]["status"] == "UNCHANGED"
+        assert current_document(app, "RECONCILE_SOURCE", **store.target)[1]["source"]["index_change"]["status"] == "UNCHANGED"
 
     before = [list(group) for group in (store.asked, store.labelled, store.observed, store.engine.calls)]
     for action in ("SOURCE_REPLAY", "REPLAY_SOURCE"):
-        status, result = post(app, action, **store.target)
+        status, result = current_document(app, action, **store.target)
         assert status == 200 and result["source"]["index_change"]["status"] == "UNCHANGED"
     if trigger == "WITHDRAW":
-        status, result = post(app, "SOURCE_WITHDRAW", **store.target, reason="舊公告下架")
+        status, result = current_document(app, "SOURCE_WITHDRAW", **store.target, reason="舊公告下架")
         assert status == 200 and result["source"]["index_change"]["status"] == "UNCHANGED"
     assert before == [store.asked, store.labelled, store.observed, store.engine.calls]
     assert events(store) == [qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT] * (2 if trigger == "WITHDRAW" else 1)
@@ -104,7 +150,7 @@ def test_five_kinds_follow_revision_and_withdrawal_through_managed_commands(monk
     assert post(app, "START", 0, services=["lodging"], work=["faq"])[0] == 200
 
     def send(action, target, **args):
-        status, result = post(app, action, **target, **args)
+        status, result = current_document(app, action, **target, **args)
         assert status == 200, result
         return result["source"]["index_change"]
 
@@ -155,7 +201,7 @@ def test_managed_assembly_runs_index_revision_withdrawal_and_replay_with_formal_
 
     def send(action, target, **args):
         before = len(events(store)), len(store.sent), len(store.author_sent)
-        status, result = post(app, action, **target, **args)
+        status, result = current_document(app, action, **target, **args)
         assert status == 200, result
         change = result["source"]["index_change"]
         return change, events(store)[before[0]:], len(store.sent) - before[1], len(store.author_sent) - before[2]
@@ -217,7 +263,7 @@ def test_disagreement_returns_a_merchant_question_without_scoring_or_source_text
     question = store.questions["ANSWERABLE", "breakfast"] = "早餐有哪些餐點？"
     app = application(monkeypatch, store, store.api)
     assert post(app, "START", 0, services=["lodging"], work=["faq"])[0] == 200
-    status, result = post(app, "RECONCILE_SOURCE", **store.target)
+    status, result = current_document(app, "RECONCILE_SOURCE", **store.target)
     assert status == 200
     evidence, = [payload for text, payload in store.labelled if text == question]
     assert set(evidence) == {"citations"} and all(set(c) == {"chunk"} for c in evidence["citations"])
@@ -239,13 +285,13 @@ def test_replay_after_retrieval_failure_only_retries_missing_observation(monkeyp
     app = application(monkeypatch, store, store.api)
     assert post(app, "START", 0, services=["lodging"], work=["faq"])[0] == 200
     store.fail_next = True
-    status, result = post(app, "RECONCILE_SOURCE", **store.target)
+    status, result = current_document(app, "RECONCILE_SOURCE", **store.target)
     assert status == 200
     change = result["source"]["index_change"]
     assert change["status"] == "INCOMPLETE" and change["retryable"]
     missing, = change["measurement"]["incomplete"]
     before = list(store.asked), list(store.labelled), list(store.observed)
-    status, result = post(app, "REPLAY_SOURCE", **store.target)
+    status, result = current_document(app, "REPLAY_SOURCE", **store.target)
     assert status == 200 and result["source"]["index_change"]["measurement"]["measured"] == [missing]
     assert (store.asked, store.labelled, store.observed[:-1]) == before
     assert store.observed[-1] == missing and store.engine.calls == ["GET"]
@@ -316,8 +362,9 @@ def test_wrong_channel_stale_revision_and_request_overrides_never_resolve_connec
     for channel in ("LINE", "DIRECT"):
         assert post(app, "START", 0, channel, services=["lodging"], work=["faq"])[0] == 200
     for action, args in (("RECONCILE_SOURCE", {}), ("WITHDRAW_SOURCE", {"reason": "停用"}), ("SOURCE_REPLAY", {})):
-        assert post(app, action, channel="DIRECT", **store.target, **args)[0] == 403
-        assert post(app, action, 0, **store.target, **args)[0] == 400
+        assert post(app, action, channel="DIRECT", **store.target, expected_version="v", **args)[0] == 403
+        assert post(app, action, **store.target, **args)[0] == 400
+        assert post(app, action, 0, **store.target, expected_version="v", **args)[0] == 400
         for option in ("vertical_key", "run_id", "ingestion_connector", "withdraw_governance", "on_index_change"):
             assert post(app, action, **store.target, **args, **{option: False})[0] == 400
     assert not store.resolved and not store.reads and not store.engine.calls and not events(store)

@@ -140,7 +140,17 @@ def test_build_onboarding_runtime_validates_environment_and_dispatcher_binding()
 
 
 def _fake_store_session(monkeypatch, service_calls):
-    command = SimpleNamespace(conn=object(), tenant=TENANT, require=lambda *a: None, bind=lambda *a: SimpleNamespace(resource_id=CASE_ID))
+    conn = Mock()
+
+    def execute(sql, params=()):
+        if "SELECT id::text,CASE environment" in sql:
+            return SimpleNamespace(fetchone=lambda: (TENANT, "PRODUCTION"))
+        if "FROM store_membership" in sql:
+            return SimpleNamespace(fetchone=lambda: (1,))
+        return SimpleNamespace(fetchone=lambda: None, fetchall=lambda: [])
+
+    conn.execute.side_effect = execute
+    command = SimpleNamespace(conn=conn, tenant=TENANT, require=lambda *a: None, bind=lambda *a: SimpleNamespace(resource_id=CASE_ID))
 
     class FakeSession:
         def __init__(self, conn, *, organization_id, actor_id):

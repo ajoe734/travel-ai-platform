@@ -446,6 +446,26 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
   題庫前置與自動判證維持由 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 負責，六組預設前端旅程與
   瀏覽器整體驗收維持由 `FV1-UI-MERCHANT` 負責。
 
+## FV1-UI-MERCHANT 受管來源知識投影、限期補充與導入選店綁定
+
+- `/v1/onboarding` 納入 `store_revision` 綁定（與 `settings`、`rules`、`connection`、`metrics` 同列）。
+  啟用 `StoreSelection` 時，切回原店（A → B → A）後須重讀最新版本與文件 `version`，舊版命令回 `409`。
+- `services/application/knowledge.py`（`SourceKnowledge`）於受管導入讀取時附帶
+  `can_change`、`source_candidates`、`documents`、`question_banks`。
+  所有文件操作（`RECONCILE_SOURCE`、`WITHDRAW_SOURCE`、`SOURCE_WITHDRAW`、`REFRESH_QUESTIONS`、
+  `REPLAY_SOURCE`、`SOURCE_REPLAY`）均須帶入目前 `expected_revision`、`source_id`、`revision` 與
+  `expected_version`（缺失或型別錯誤回 `400`，與最新狀態不符回 `409`），並於交易外解析連接器、
+  交易內重建畫面範圍與權限（不接受未受信任之覆寫參數）。
+  回應收據僅投影商家可見欄位（含 `#650` 題庫 `merchant` 投影與補問），不暴露供應商位置、憑證或原文。
+  已撤回文件僅允許補送題庫通知或重播原撤回，不再要求已停用的上傳帳號。
+- `services/application/terms.py`（`MerchantTerms`、`TERM_ACTIONS`）透過 `create_application(..., onboarding_terms=...)`
+  在既有導入渠道提供 `supplements` 投影與 `PREVIEW_TERM`／`SAVE_TERM`／`WITHDRAW_TERM`／`CHECK_TERM` 命令。
+  寫入須帶 `Idempotency-Key` 並同時要求 `workbench:read` 與 `workbench:write`；
+  涵蓋正式 `SYSTEM` 條件重疊拒絕（`409`）、跨版本保留生效前已排定區段（`until_change`）、
+  預覽效期與登入期限核對，以及依原同意與 `governance.withdraw` 撤回。
+  `answers[].sources[]` 維持 `services/onboarding/service.py` 現行契約，摘錄與效期由
+  `supplements[].current.citations[]` 提供。
+
 ## FV1-UI-OPERATIONS-DEV-8 受管支援與復原（基線 2a252b73，驗收 3、5）
 
 母卡 `FV1-UI-OPERATIONS` 從 `application(fetchSession)` 的支援清單接回以下契約。

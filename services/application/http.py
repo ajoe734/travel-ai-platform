@@ -598,7 +598,7 @@ class Application:
                 return self._workspace_context(environ, context, method, query)
             selected = self._check_snapshot(context, environ.get("HTTP_X_STORE_SNAPSHOT"))
             if selected is not None and parts[:2] in {
-                ("v1", "settings"), ("v1", "rules"), ("v1", "connection"), ("v1", "metrics"),
+                ("v1", "settings"), ("v1", "rules"), ("v1", "connection"), ("v1", "metrics"), ("v1", "onboarding"),
             }:
                 context = replace(context, store_revision=selected.revision)
         except (TimeoutError, ConnectionError, OperationalError) as exc:
@@ -953,6 +953,11 @@ class Application:
                        if method == "GET" else self._body(environ))
             if method == "POST" and payload.get("action") == "RESUME":
                 self._require(context, "workbench:read", subject=_MERCHANT)
+            from .terms import TERM_ACTIONS
+            if method == "POST" and payload.get("action") in TERM_ACTIONS:
+                self._require(context, "workbench:read", subject=_MERCHANT)
+                return 200, dict(self._onboarding_command(
+                    context, payload, key=environ.get("HTTP_IDEMPOTENCY_KEY", "")))
             return 200, dict(self._onboarding_command(context, payload))
         if method == "POST" and parts == ("v1", "conversations", "inbound"):
             self._require(context, "workbench:write", subject=_MERCHANT)
