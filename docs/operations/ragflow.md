@@ -291,6 +291,7 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
   - 建立後在 RAGFlow 改了實例名稱時，清單會顯示新名稱，以舊名稱接回會回 `EMBEDDING_MODEL_MISMATCH`。確認是同一個實例後，才改用新名稱接回。這項依原始碼判斷，沒有實測。
   - 供應商的模型紀錄已被刪除時，引擎會改為顯示建立時填入的名稱，因此接回成功不代表供應商仍可使用。以第 5 步的匯入確認。這項同樣沒有實測。
   - 內建模型與一種自架供應商（`OpenAI-API-Compatible`）已在隔離主機實測，見[量測紀錄](../verification/ragflow-live/README.md#非內建嵌入模型的接回voice-e2e-travel-01-dev-46)。其他供應商依原始碼適用相同規則，沒有實測。
+- **題庫通知**：`reconcile_document_index` 與 `withdraw_source_document` 預設必須帶 `on_index_change`，缺少時在送出任何請求前以 `ValueError` 拒絕。受管入口的派送器會自動帶入，以低階函式執行本節步驟時，傳入與受管入口相同的題庫通知。只有下方「清除被取代的舊版」與隔離量測可明示 `require_index_change=False`。回應含 `index_change_error` 或 `index_change.retryable=true` 時，索引或撤回已完成但題庫未更新，以 `replay_document_index_change` 補送。
 - **解析結果不明而停住**：引擎沒有收到解析請求時，平台不會重送，該版次會一直不能引用。處理方式是撤回這個版次，再以新版次重新同步。以 `MANAGER` 身分執行：
   1. 列出候選紀錄。以 `parse_state` 判斷，不要看 `index_state`：重跑同步後它是 `LAGGING`，索引對帳後會變成 `PENDING`，看起來像正常排程。
 
@@ -309,7 +310,7 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
      - 引擎恢復後至少隔 30 秒再查一次，結果相同。30 秒是量測採用的等待時間，不是正式時限；引擎忙碌時應等更久。
 
      其他原因（例如 `RECONCILE_PARSE_TIMEOUT`、`PARSE_STOPPING`）不適用，先排除原因再重跑第 2 步。
-  4. 對停住的版次呼叫 `withdraw_source_document(..., revision=<停住的版次>, withdraw_governance=False)`，確認回傳 `index_state='DELETED'`。若為 `WITHDRAW_PENDING`，以 `retry_pending_delete` 接續。
+  4. 對停住的版次呼叫 `withdraw_source_document(..., revision=<停住的版次>, withdraw_governance=False, on_index_change=<題庫通知>)`，確認回傳 `index_state='DELETED'`。此時新版尚未索引，題庫仍以舊版為依據，因此不得以 `require_index_change=False` 略過。通知後舊題目會暫停，新版次索引後才重測。若為 `WITHDRAW_PENDING`，以 `retry_pending_delete` 接續。
   5. 以下一個版次重新登記來源（內容可以相同）、同意與批准，再執行 `sync_source_document` 與 `reconcile_document_index` 直到 `INDEXED`。批准內容包含版次，舊批准不能沿用。`source_revision` 不可與既有版次相同，`observed_at` 必須晚於既有版次。
   6. 查詢一次，確認引用的是新版次。
   - 若已用預設值撤回（`withdraw_governance=True`），來源本身也會撤回並多佔用一個版次。例如第 1 版停住時，新版次是第 3 版。新來源的 `observed_at` 必須晚於撤回時間，否則會以「版本已變更或事件過舊」拒絕。
@@ -346,7 +347,7 @@ Travel 以上傳 API 匯入文件，不使用 RAGFlow 的資料來源連接器�
      - `REMOTE_DOCUMENT_STILL_PRESENT`（屬 `retryable=true`）：引擎回報刪除成功但文件仍在，常見於文件引擎（OpenSearch）尚未可用。先確認它已恢復再重跑。
      - `AMBIGUOUS_REMOTE_DOCUMENT`、`REMOTE_DOCUMENT_ID_MISMATCH`、`REMOTE_DOCUMENT_OWNERSHIP_MISMATCH`：無法證明歸屬，不會刪除。由維運人員核對引擎內的文件，不得直接以連接器刪除。
   4. 全部完成後再跑一次，每筆都應為 `engine_cleared=true` 且 `resurfaced=false`。
-- **清除被取代的舊版**：來源更新後，舊版不會自動從引擎刪除。新版為 `INDEXED` 後，對舊版次呼叫 `withdraw_source_document(..., revision=<舊版次>, withdraw_governance=False)`。必須帶 `withdraw_governance=False`；預設值會要求撤回來源的最新版次，因此對舊版次會被拒絕。失敗時以 `retry_pending_delete` 接續。
+- **清除被取代的舊版**：來源更新後，舊版不會自動從引擎刪除。確認新版已為 `INDEXED` 且題庫已更新後，對舊版次呼叫 `withdraw_source_document(..., revision=<舊版次>, withdraw_governance=False, require_index_change=False)`。此處僅清除已被取代的舊版，正式索引和治理撤回仍須通知題庫。必須帶 `withdraw_governance=False`；預設值會要求撤回來源的最新版次，因此對舊版次會被拒絕。失敗時以 `retry_pending_delete` 接續。
 - **索引重建與退出**：
   1. 依 `deploy/ragflow/engine-pin.json` 部署新固定摘要實例（或核准替代引擎）。
   2. 從 Travel PostgreSQL 篩選所有 `confirmed=true`、`usage='ACTIVE'`、有效且具同意紀錄的 `source_version`。

@@ -5186,10 +5186,25 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
             language="zh-TW",
             query="幾點入住",
             config=self.config,
+            clock=lambda: BASE_TIME,
             transport=_RetrievalFakeTransport([_ret_ok([good_chunk])]),
         )
         self.assertEqual(found.status, "FOUND")
         self.assertEqual(len(found.verified_citations), 1)
+
+        expired = ragflow_sync.knowledge_search(
+            self.viewer_a,
+            channel="LINE",
+            purpose="POLICY",
+            visibility="traveler_visible",
+            service_id="room-deluxe",
+            language="zh-TW",
+            query="幾點入住",
+            config=self.config,
+            clock=lambda: EFF_UNTIL,
+            transport=_RetrievalFakeTransport([_ret_ok([good_chunk])]),
+        )
+        self.assertEqual((expired.status, len(expired.verified_citations)), ("NO_ANSWER", 0))
 
         # COMPLETED 但遠端停用（status="0"）或 metadata 漂移 → 阻擋引用且回 INDEX_LAG
         for drift_label, bad_doc in (
@@ -5218,6 +5233,7 @@ class TestRagflowSyncOrchestration(unittest.TestCase):
                     language="zh-TW",
                     query="幾點入住",
                     config=self.config,
+                    clock=lambda: BASE_TIME,
                     transport=_RetrievalFakeTransport([]),
                 )
                 self.assertEqual((lag.status, lag.reason_code, len(lag.verified_citations)), ("UNKNOWN", "INDEX_LAG", 0))

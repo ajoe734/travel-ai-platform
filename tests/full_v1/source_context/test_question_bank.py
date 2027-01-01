@@ -501,6 +501,28 @@ def test_withdrawal_only_retests_related_questions_and_replays(store):
     assert not store.items("WITHDRAWN")
 
 
+def test_stuck_revision_is_notified_and_only_superseded_cleanup_may_skip(store):
+    source = store.add(BREAKFAST, BREAKFAST_FACT, on_index_change=store.hook())
+    store.record(BREAKFAST, BREAKFAST_FACT, source=source, revision=2)
+    store.upload(source, 2)
+    # 第 2 版停住時題庫仍以第 1 版為依據，撤回必須通知。
+    with pytest.raises(ValueError, match="on_index_change"):
+        sync.withdraw_source_document(
+            store.session, store.scope, source_id=source, revision=2, purpose="guest_terms", reason="synthetic",
+            withdraw_governance=False, ingestion_connector=None)
+    assert store.withdraw(source, 2, on_index_change=store.hook())["index_change"]["refresh_status"] == "FROZEN"
+    assert not store.bank().scorable() and store.view()["can_answer"] == []
+
+    store.record(BREAKFAST, BREAKFAST_FACT, source=source, revision=3)
+    store.upload(source, 3)
+    assert store.index(source, 3, on_index_change=store.hook())["index_change"]["status"] == "MEASURED"
+    before = store.bank(), store.view(), len(store.asked), len(store.labelled), len(store.observed)
+    # 第 3 版已索引且題庫已更新，清除第 1 版不影響題庫。
+    assert "index_change" not in store.withdraw(source, 1)
+    assert (store.bank(), store.view(), len(store.asked), len(store.labelled), len(store.observed)) == before
+    assert store.view()["can_answer"]
+
+
 def test_withdrawing_the_last_source_needs_no_model(store):
     source = store.add(BREAKFAST, BREAKFAST_FACT)
     store.refresh()
