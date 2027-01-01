@@ -3,8 +3,9 @@
 任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
 `VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）、`VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
 租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）、`VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼）、
-`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）、`VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出）與
-`VOICE-E2E-TRAVEL-01-DEV-71`（訂位與退款決定），原卡 `VOICE-E2E-TRAVEL-01`。
+`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）、`VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出）、
+`VOICE-E2E-TRAVEL-01-DEV-71`（訂位與退款決定）與 `DEV-FIX-8083868370B789AA`（獨立旅程隔離與逐案收證），
+原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
@@ -12,11 +13,103 @@
 | 工作 | `/v1` 由誰處理 | 核對重點 |
 | --- | --- | --- |
 | `workbench-browser` | [合成伺服器](../../../tests/full_v1_browser/server.mjs) | 鍵盤、焦點、重排、錯誤畫面，63 筆 |
-| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，桌面 78 筆、窄螢幕觸控 18 筆 |
+| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還、決定、營運、旅客、商家設定與文件及拒絕情境的實際寫入結果，桌面 120 筆（40×3）、窄螢幕觸控 39 筆（13×3），合計 159 筆（先前 102 筆歷史收據保留於下節） |
 
 這份結果不是實機、輔助科技、正式環境、真實渠道或 Google 設計審查，**不得登錄為 `real_channels`、
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
+
+## 正式 API 瀏覽器流程隔離與逐案收證（DEV-FIX-8083868370B789AA）
+
+### 原卡與接回位置
+
+- 共用問題「工作台正式 API 瀏覽器流程隔離與逐案收證」，分支 `antigravity/dev-fix-8083868370b789aa`（base `origin/dev@ba9fe7bc504f5e4327644df1f923c34baab423de`）。
+- 原卡 `VOICE-E2E-TRAVEL-01` 保留原交付與外部驗收（`operational_acceptance_sha`、`real_channels`、`native_voice_media`、`ragflow_measurements`、`design_and_devices`、`release_matrix`、`canary_recovery` 皆不由本卡關閉）。
+- 本卡僅修改 `tests/full_v1_browser/api.spec.mjs`、`.github/workflows/workbench-browser.yml` 與本文件；接回位置即此三檔，未更動任何產品碼、原卡或候選。
+
+### 首因定位與修正前耗時對照
+
+`git diff 370cf894..ba9fe7bc -- tests/full_v1_browser/ .github/workflows/workbench-browser.yml` 為空，三筆 hosted `dev` push 執行跑的是完全相同的測試與工作流：
+
+| 執行（`attempt 1`） | SHA | `workbench-api-browser` artifact | 統計 | `firefox FLOW-01` | `chromium FLOW-01` | `webkit FLOW-01` | `firefox-touch TOUCH-FLOW` |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: |
+| [53183567899](https://github.com/ajoe734/travel-ai-platform/actions/runs/53183567899) | `7cbc4c32` | `18420426293` | 102 通過、0 失敗 | 92.99s（passed，含 teardown） | 76.13s | 80.82s | 77.32s |
+| [53202474799](https://github.com/ajoe734/travel-ai-platform/actions/runs/53202474799) | `370cf894` | `18427577136` | 101 通過、1 失敗（`timedOut`） | **96.31s（timedOut：90.00s + 6.32s After Hooks）** | 78.01s | 81.74s | 77.05s |
+| [53209966814](https://github.com/ajoe734/travel-ai-platform/actions/runs/53209966814) | `ba9fe7bc` | `18429942668` | 102 通過、0 失敗 | 81.26s（passed） | 66.41s | 66.25s | 66.69s |
+
+**首因結論（`53202474799/1` job `164752578150` artifact `18427577136` 之 `trace.zip`／`test.trace`）**：純屬**多組獨立 `open(...)` PostgreSQL 環境串接於單一測試案例導致累積逾時**，非產品斷言失敗、非等待條件卡死、亦非登入／資料庫初始化失敗。`firefox FLOW-01` 於 `+90.04s` 已通過所有業務斷言直至最後一行 `expect(facts.bank_events).toEqual(...)`，僅因測試體累積超過 `90_000ms` 而被 Playwright 標記 `timedOut`。
+
+| `firefox FLOW-01` 分段（`trace.zip`） | 時間區間 | 耗時 | 環境／流程 |
+| --- | --- | ---: | --- |
+| 1 | `+0.00s → +5.93s` | 5.93s | 預設 `open()`：接手、回覆、轉接查核、交還 |
+| 2 | `+5.93s → +8.81s` | 2.88s | 同 `host`/`user`：`reviewProposalDraft(user, false)`（保留於 `FLOW-01`） |
+| 3 | `+8.81s → +14.46s` | 5.65s | `open({ kind: 'decisions' })`：退款與訂位決定 |
+| 4 | `+14.46s → +22.18s` | 7.72s | `open({ kind: 'operations' })`：受管營運桌面鍵盤 |
+| 5 | `+22.18s → +30.63s` | 8.45s | `open({ kind: 'operations' })`：受管營運窄屏 320px 鍵盤 |
+| 6 | `+30.63s → +48.14s` | 17.51s | `open({ voice_case: 'same', same_case_content: true })`：同案文字／AI／語音／斷線接回／轉接未接／停舊 AI／撤權 |
+| 7 | `+48.14s → +69.50s` | 21.36s | `open({ kind: 'journey' })`：旅客本人與店長核對同一張訂單 |
+| 8 | `+69.50s → +82.54s` | 13.04s | `open({ kind: 'merchant' })`：商家設定、渠道連線、持續授權規則與導入 |
+| 9 | `+82.54s → +90.04s` | 7.49s | `open({ kind: 'documents' })`：受管文件對帳、題庫補測與撤回遺失回應（原巢狀於 `merchantControls`） |
+
+修正前其他複合案例耗時（`53202474799/1`／`53209966814/1`）：
+
+| 原複合案例 | `53202474799/1`（chr / ff / wk） | `53209966814/1`（chr / ff / wk） |
+| --- | --- | --- |
+| `STATE-01` | 37.02s / 44.64s / 31.36s | 35.06s / 39.32s / 27.22s |
+| `CUT-REPLY` | 7.78s / 10.32s / 8.51s | 7.54s / 8.35s / 8.31s |
+| `REVOKE-WRITE` | 7.83s / 7.39s / 5.70s | 6.41s / 6.48s / 4.82s |
+| `REVOKE-READ` | 8.09s / 7.87s / 5.62s | 7.62s / 5.89s / 4.92s |
+| `SHAPE-01` | 11.06s / 12.73s / 9.15s | 8.94s / 9.71s / 7.97s |
+
+### 獨立旅程清單與分母變更（102 → 159）
+
+全部另開 `open(...)` 環境之獨立旅程均提取為具唯一、互不為子字串識別碼的頂層測試；同案接手／回覆／轉接／交還／草稿及同 `same` 案件共用狀態均保留連續性。未放寬任何逾時、未增加重試、未刪除任何斷言或操作；`merchantControls` 內七個共用 helper 抽為 `merchantHelpers(touch)`，原巢狀與重複串接呼叫已全部移除。
+
+| 新增案例識別碼 | 專案類型 | 原所屬案例 | 隔離環境 | 保留內容 |
+| --- | --- | --- | --- | --- |
+| `FLOW-DECISION` | 桌面（×3） | `FLOW-01` | `open({ kind: 'decisions' })` | 退款與訂位決定、資料庫核對與 `finish_refund` |
+| `FLOW-OPS-DESKTOP` | 桌面（×3） | `FLOW-01` | `open({ kind: 'operations' })` | 受管營運報表、交辦、決定、觀察期、查核與支援票（桌面鍵盤） |
+| `FLOW-OPS-NARROW` | 桌面（×3） | `FLOW-01` | `open({ kind: 'operations' })` | 受管營運工作台窄屏 320px 鍵盤流程 |
+| `FLOW-SAME-CASE` | 桌面（×3） | `FLOW-01` | `open({ voice_case: 'same', same_case_content: true })` | 同案文字／AI／逐字稿錄音、斷線接回、轉接未接、停舊 AI、交還與撤權 |
+| `FLOW-TRAVELER` | 桌面（×3） | `FLOW-01` | `open({ kind: 'journey' })` | 旅客本人與店長核對同一張訂單 |
+| `FLOW-MERCHANT-CONTROLS` | 桌面（×3） | `FLOW-01` | `open({ kind: 'merchant' })` | 商家設定、渠道連線、持續授權規則與導入 |
+| `FLOW-MERCHANT-DOCS` | 桌面（×3） | `merchantControls`（原巢狀於 `FLOW-01`） | `open({ kind: 'documents' })` | 受管文件對帳、題庫補測與撤回遺失回應 |
+| `CUT-DECISION` | 桌面（×3） | `CUT-REPLY` | `open({ kind: 'decisions' })` | 決定提交後中斷、查核原操作與拒重送 |
+| `STATE-DECISION-LIFECYCLE` | 桌面（×3） | `STATE-01` | `open({ kind: 'decisions' })` | 決定過期、變更、他人拒絕、選項對調與訂位第二版核准 |
+| `STATE-DECISION-MISMATCH` | 桌面（×3） | `STATE-01` | `open({ kind: 'decisions' })` | 訂位決策換工作、缺內容或換報價拒絕且不阻擋退款 |
+| `REVOKE-DECISION-WRITE` | 桌面（×3） | `REVOKE-WRITE` | `open({ kind: 'decisions' })` | 停在決定畫面撤權後寫入遭拒並清空畫面 |
+| `REVOKE-DECISION-READ` | 桌面（×3） | `REVOKE-READ` | `open({ kind: 'decisions' })` | 停在決定畫面撤權後讀取遭拒並清空畫面 |
+| `SHAPE-DECISION` | 桌面（×3） | `SHAPE-01` | `open({ kind: 'decisions' })` + 合成伺服器 | 決定 API 狀態碼、標頭與欄位和正式 API 一致 |
+| `TOUCH-DECISION-FLOW` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'decisions' })` | 觸控連點完成退款與訂位決定 |
+| `TOUCH-OPS` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'operations' })` | 320px 觸控受管營運全流程 |
+| `TOUCH-DECISION-RENEW` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'decisions' })` | 觸控完成訂位決策第二版核准（附圖 `TOUCH-DECISION-RENEW-booking-v2-320.png`） |
+| `TOUCH-TRAVELER` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'journey' })` | 觸控旅客本人與店長核對同一張訂單 |
+| `TOUCH-MERCHANT-CONTROLS` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'merchant' })` | 觸控商家設定、渠道連線、持續授權規則與導入 |
+| `TOUCH-MERCHANT-DOCS` | 觸控（×3） | `merchantControls`（原巢狀於 `TOUCH-FLOW`） | `open({ kind: 'documents' })` | 觸控商家受管文件對帳、題庫補測與撤回遺失回應 |
+
+分母由桌面 27×3=81、觸控 7×3=21（合計 **102**）更新為桌面 **40×3=120**、觸控 **13×3=39**（合計 **159**）。
+
+### 工作流閘門與配對負測更新
+
+- `REQUIRED_CASES`（40）與 `REQUIRED_TOUCH_CASES`（13）逐案對應 `tests/full_v1_browser/api.spec.mjs` 全部頂層 `test(`。
+- `gate.mjs` 保留全部既有錯誤訊息字串，新增：
+  1. 必要清單本身重複偵測（`${key} 重複列於必要清單（${count} 次）`）。
+  2. 逐案耗時輸出（`- ${key}: ${status}（${(durationMs / 1000).toFixed(2)}s）`）。
+- `Confirm missing or invalid API results fail` 保留全部既有 21 項負測，並新增：
+  1. 桌面／觸控必要清單重複拒絕。
+  2. 全部 13 個新增桌面識別碼與 6 個新增觸控識別碼於三種瀏覽器的漏案拒絕。
+  3. 以真實 Playwright 單獨重跑 `FLOW-DECISION`（Chromium）與 `TOUCH-DECISION-RENEW`（Chromium-touch），確認可獨立執行且漏跑其他瀏覽器被拒。
+  4. 全部 13 個新增桌面與 6 個新增觸控識別碼的重複、略過、失敗、不穩定拒絕檢查。
+  5. 前段失敗隔離檢查：`FLOW-01`（或 `TOUCH-FLOW`）失敗時，閘門仍拒絕且各獨立旅程仍分別印出 `通過`。
+
+### 交付品質與驗收證據表（依 `AI_COLLABORATION_GUIDE.md` §0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 驗收 1：重現或定位首個失敗動作並區分累積逾時與斷言失敗 | `tests/full_v1_browser/api.spec.mjs`（`FLOW-01`、`TOUCH-FLOW`、`merchantControls`、`merchantDocuments`） | `53202474799/1`（`370cf894`）artifact `18427577136` 之 `firefox FLOW-01` 在 `+90.04s` 通過全部斷言後逾時（`96.31s`）；對照 `53183567899/1`（`92.99s` 通過）與 `53209966814/1`（`81.26s` 通過），確認為累積逾時而非產品缺陷 | `gh run view 53202474799`、`53209966814`、`53183567899` 及 `trace.zip` 解析（退出碼 0） | 修正後 hosted 三瀏覽器逐案耗時待獨審核准後 `ci-full` 執行回填 |
+| 驗收 2：獨立建置環境旅程逐案執行與辨識，保留原有斷言與移除舊串接 | `tests/full_v1_browser/api.spec.mjs`（`merchantHelpers` 及 19 個新頂層案例） | 舊版桌面 27、觸控 7（多環境串接） → 修正版桌面 40、觸控 13（互不為子字串、無舊串接呼叫、保留全部斷言與共用狀態連續性） | `node --check tests/full_v1_browser/api.spec.mjs`、雙射／`TOUCH-` 分區／子字串獨立／舊呼叫移除靜態核對（退出碼 0） | 本 VM 禁止啟動 Playwright 與 PG，實際三瀏覽器與資料庫斷言由核准後 hosted `ci-full` 驗證 |
+| 驗收 3：三引擎各執行一次，漏案、重複、略過、不穩定、失敗均拒 | `.github/workflows/workbench-browser.yml`（`Write case gate`、`REQUIRED_CASES`、`REQUIRED_TOUCH_CASES`） | 舊版 `gate.mjs` 未偵測必要清單重複且無耗時輸出 → 修正版新增必要清單重複偵測、逐案耗時輸出，對真實 `18427577136` 與 133 項合成負測及隔離情境全數通過 | 抽取 `gate.mjs` 執行 `node --check` 與 133 項負測 + 159 案通過 + 隔離重放；YAML 與全部步驟 `bash -n`（退出碼 0） | 真實 Playwright 負測與 159/159 實跑待核准後 hosted `ci-full` 驗證 |
+| 驗收 4：工作流、負測、說明同步，保留歷史收據與倉庫驗證 | `.github/workflows/workbench-browser.yml`、`docs/verification/workbench-browser/README.md` | 保留 DEV-52～DEV-71 全部歷史章節原文，同步頂部總表與本節 | `python3 -m pytest -q tests/ci/test_ci_fast_then_full_workflows.py tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`、`python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、`git diff --check`（退出碼 0） | PR `validate-fast` 結果列於 PR；合併後需核查 `dev` push 兩套工作流，母卡外部驗收不由本卡執行 |
 
 ## 必要處理事項與訂位、退款決定（DEV-71）
 

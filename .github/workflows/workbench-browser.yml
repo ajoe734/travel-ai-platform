@@ -100,19 +100,25 @@ jobs:
           const walk = suite => {
             for (const spec of suite.specs ?? []) for (const test of spec.tests) {
               const runs = test.results.map(result => result.status);
-              seen.push({ key: `${test.projectName} ${spec.title.split(' ')[0]}`, annotations: test.annotations,
+              const durationMs = test.results.reduce((sum, result) => sum + (result.duration ?? 0), 0);
+              seen.push({ key: `${test.projectName} ${spec.title.split(' ')[0]}`, annotations: test.annotations, durationMs,
                 status: test.status === 'expected' && runs.join() === 'passed' ? '通過' : `${test.status}（${runs.join('、') || '未執行'}）` });
             }
             (suite.suites ?? []).forEach(walk);
           };
           report.suites.forEach(walk);
           const errors = report.errors.map(e => e.message);
-          for (const key of required) {
+          const requiredCounts = new Map();
+          for (const key of required) requiredCounts.set(key, (requiredCounts.get(key) ?? 0) + 1);
+          for (const [key, count] of requiredCounts) {
+            if (count !== 1) errors.push(`${key} 重複列於必要清單（${count} 次）`);
+          }
+          for (const key of requiredCounts.keys()) {
             const hits = seen.filter(test => test.key === key).length;
             if (hits !== 1) errors.push(`${key} 有 ${hits} 筆結果`);
           }
           for (const { key, status } of seen) {
-            if (!required.includes(key)) errors.push(`${key} 不在必要清單`);
+            if (!requiredCounts.has(key)) errors.push(`${key} 不在必要清單`);
             if (status !== '通過') errors.push(`${key} 狀態為 ${status}`);
           }
           const { expected, unexpected, flaky, skipped } = report.stats;
@@ -121,7 +127,7 @@ jobs:
             const passed = seen.filter(test => test.key.startsWith(`${project} `) && test.status === '通過').length;
             console.log(`- ${project}：通過 ${passed}／${cases.length}`);
           }
-          for (const { key, status } of seen) console.log(`- ${key}: ${status}`);
+          for (const { key, status, durationMs } of seen) console.log(`- ${key}: ${status}（${(durationMs / 1000).toFixed(2)}s）`);
           for (const { key, annotations } of seen) for (const a of annotations) console.log(`- ${key} ${a.type}: ${a.description}`);
           if (errors.length) { console.log(errors.map(e => `錯誤：${e}`).join('\n')); process.exit(1); }
           EOF
@@ -217,12 +223,18 @@ jobs:
       ENG02_ADMIN_DATABASE_URL: postgresql://postgres:eng02-ci-only@localhost:5432/postgres
       REQUIRED_BROWSERS: chromium firefox webkit
       REQUIRED_CASES: >-
-        SRC-01 FLOW-01 CUT-REPLY CUT-CLAIM CUT-TAKEOVER LOST-TAKEOVER CUT-RELEASE CUT-RETURN CUT-TRANSFER
+        SRC-01 FLOW-01 FLOW-DECISION FLOW-OPS-DESKTOP FLOW-OPS-NARROW FLOW-SAME-CASE FLOW-TRAVELER
+        FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS
+        CUT-REPLY CUT-DECISION CUT-CLAIM CUT-TAKEOVER LOST-TAKEOVER CUT-RELEASE CUT-RETURN CUT-TRANSFER
         LOST-TRANSFER LATE-TRANSFER RETRY-TRANSFER HALF-TRANSFER DOUBT-TRANSFER RACE-01
-        STATE-01 MOVED-TAKEOVER MOVED-RETURN TRANSFER-BUSY TRANSFER-OWNED TENANT-01
-        REVOKE-WRITE REVOKE-READ REVOKE-SESSION SCOPE-01 SHAPE-01 PHONE-ENTRY
+        STATE-01 STATE-DECISION-LIFECYCLE STATE-DECISION-MISMATCH
+        MOVED-TAKEOVER MOVED-RETURN TRANSFER-BUSY TRANSFER-OWNED TENANT-01
+        REVOKE-WRITE REVOKE-READ REVOKE-DECISION-WRITE REVOKE-DECISION-READ REVOKE-SESSION
+        SCOPE-01 SHAPE-01 SHAPE-DECISION PHONE-ENTRY
       # 窄螢幕觸控案例，每種瀏覽器都要在自己的 -touch 專案通過。
-      REQUIRED_TOUCH_CASES: TOUCH-ENV TOUCH-FLOW TOUCH-CUT TOUCH-LOST TOUCH-LATE TOUCH-AGAIN TOUCH-PHONE
+      REQUIRED_TOUCH_CASES: >-
+        TOUCH-ENV TOUCH-FLOW TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-DECISION-RENEW TOUCH-TRAVELER
+        TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS TOUCH-CUT TOUCH-LOST TOUCH-LATE TOUCH-AGAIN TOUCH-PHONE
     steps:
       - *checkout
       - *tested-commit
@@ -297,6 +309,110 @@ jobs:
           must_fail 'firefox-touch TOUCH-ENV 狀態為 unexpected（failed）' node "$gate" "$RUNNER_TEMP/forged.json"
           forge flaky failed,passed
           must_fail 'firefox-touch TOUCH-ENV 狀態為 flaky（failed、passed）' node "$gate" "$RUNNER_TEMP/forged.json"
+          # 新增桌面與觸控獨立案例的漏案、重複、略過、失敗、不穩定及前段失敗隔離檢查。
+          cp "$results" "$RUNNER_TEMP/base-results.json"
+          NEW_DESKTOP_CASES='FLOW-DECISION FLOW-OPS-DESKTOP FLOW-OPS-NARROW FLOW-SAME-CASE FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS CUT-DECISION STATE-DECISION-LIFECYCLE STATE-DECISION-MISMATCH REVOKE-DECISION-WRITE REVOKE-DECISION-READ SHAPE-DECISION'
+          NEW_TOUCH_CASES='TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-DECISION-RENEW TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS'
+          must_fail_all() {
+            local log="$RUNNER_TEMP/negative.log" reasons=$1; shift
+            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; exit 1; fi
+            while IFS= read -r reason; do
+              [ -z "$reason" ] && continue
+              grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::缺少失敗原因「$reason」：$*"; exit 1; }
+            done <<< "$reasons"
+            echo "如預期失敗：$*"
+          }
+          must_fail 'chromium FLOW-DECISION 重複列於必要清單（2 次）' env REQUIRED_CASES='SRC-01 FLOW-DECISION FLOW-DECISION' REQUIRED_TOUCH_CASES=TOUCH-ENV node "$gate" "$RUNNER_TEMP/base-results.json"
+          must_fail 'chromium-touch TOUCH-DECISION-FLOW 重複列於必要清單（2 次）' env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES='TOUCH-ENV TOUCH-DECISION-FLOW TOUCH-DECISION-FLOW' node "$gate" "$RUNNER_TEMP/base-results.json"
+          for id in $NEW_DESKTOP_CASES; do
+            reasons=$(printf 'chromium %s 有 0 筆結果\nfirefox %s 有 0 筆結果\nwebkit %s 有 0 筆結果' "$id" "$id" "$id")
+            must_fail_all "$reasons" env REQUIRED_CASES="SRC-01 $id" REQUIRED_TOUCH_CASES=TOUCH-ENV node "$gate" "$RUNNER_TEMP/base-results.json"
+          done
+          for id in $NEW_TOUCH_CASES; do
+            reasons=$(printf 'chromium-touch %s 有 0 筆結果\nfirefox-touch %s 有 0 筆結果\nwebkit-touch %s 有 0 筆結果' "$id" "$id" "$id")
+            must_fail_all "$reasons" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/base-results.json"
+          done
+          # 以真實 Playwright 單獨執行新增的桌面與觸控獨立案例，確認可分別重跑且漏跑其他瀏覽器會被拒。
+          run --project=chromium --grep FLOW-DECISION
+          env REQUIRED_BROWSERS=chromium REQUIRED_CASES=FLOW-DECISION REQUIRED_TOUCH_CASES= node "$gate" "$results"
+          must_fail_all "$(printf 'firefox FLOW-DECISION 有 0 筆結果\nwebkit FLOW-DECISION 有 0 筆結果')" \
+            env REQUIRED_CASES=FLOW-DECISION REQUIRED_TOUCH_CASES= node "$gate" "$results"
+          run --project=chromium-touch --grep TOUCH-DECISION-RENEW
+          env REQUIRED_BROWSERS=chromium REQUIRED_CASES= REQUIRED_TOUCH_CASES=TOUCH-DECISION-RENEW node "$gate" "$results"
+          must_fail_all "$(printf 'firefox-touch TOUCH-DECISION-RENEW 有 0 筆結果\nwebkit-touch TOUCH-DECISION-RENEW 有 0 筆結果')" \
+            env REQUIRED_CASES= REQUIRED_TOUCH_CASES=TOUCH-DECISION-RENEW node "$gate" "$results"
+          # 逐類驗證每個新增桌面與觸控案例在重複、略過、失敗、不穩定時均被拒絕。
+          synth() {
+            node -e '
+              const fs = require("fs");
+              const [basePath, outPath, mode, targetProject, targetId, desktopList, touchList] = process.argv.slice(1);
+              const report = JSON.parse(fs.readFileSync(basePath, "utf8"));
+              const desktops = desktopList.split(/\s+/).filter(Boolean);
+              const touches = touchList.split(/\s+/).filter(Boolean);
+              const browsers = process.env.REQUIRED_BROWSERS.split(/\s+/).filter(Boolean);
+              const mkTest = (projectName, status = "expected", runs = ["passed"]) => ({
+                projectName,
+                status,
+                annotations: [],
+                results: runs.map(r => ({ status: r, duration: 1234 })),
+              });
+              const specs = [];
+              for (const id of desktops) {
+                const tests = browsers.map(b => mkTest(b));
+                if (mode === "duplicate" && id === targetId) tests.push(mkTest(targetProject));
+                if (mode === "skipped" && id === targetId) Object.assign(tests.find(t => t.projectName === targetProject), mkTest(targetProject, "skipped", ["skipped"]));
+                if (mode === "failed" && id === targetId) Object.assign(tests.find(t => t.projectName === targetProject), mkTest(targetProject, "unexpected", ["failed"]));
+                if (mode === "flaky" && id === targetId) Object.assign(tests.find(t => t.projectName === targetProject), mkTest(targetProject, "flaky", ["failed", "passed"]));
+                specs.push({ title: `${id} synthetic`, tests });
+              }
+              for (const id of touches) {
+                const tests = browsers.map(b => mkTest(`${b}-touch`));
+                if (mode === "duplicate" && id === targetId) tests.push(mkTest(targetProject));
+                if (mode === "skipped" && id === targetId) Object.assign(tests.find(t => t.projectName === targetProject), mkTest(targetProject, "skipped", ["skipped"]));
+                if (mode === "failed" && id === targetId) Object.assign(tests.find(t => t.projectName === targetProject), mkTest(targetProject, "unexpected", ["failed"]));
+                if (mode === "flaky" && id === targetId) Object.assign(tests.find(t => t.projectName === targetProject), mkTest(targetProject, "flaky", ["failed", "passed"]));
+                specs.push({ title: `${id} synthetic`, tests });
+              }
+              const all = specs.flatMap(s => s.tests);
+              report.errors = [];
+              report.suites = [{ title: "api.spec.mjs", specs, suites: [] }];
+              report.stats = {
+                ...report.stats,
+                expected: all.filter(t => t.status === "expected").length,
+                unexpected: all.filter(t => t.status === "unexpected").length,
+                flaky: all.filter(t => t.status === "flaky").length,
+                skipped: all.filter(t => t.status === "skipped").length,
+              };
+              fs.writeFileSync(outPath, JSON.stringify(report));' \
+              "$RUNNER_TEMP/base-results.json" "$RUNNER_TEMP/synth.json" "$1" "$2" "$3" "$4" "$5"
+          }
+          for id in $NEW_DESKTOP_CASES; do
+            synth duplicate webkit "$id" "SRC-01 $id" TOUCH-ENV
+            must_fail "webkit $id 有 2 筆結果" env REQUIRED_CASES="SRC-01 $id" REQUIRED_TOUCH_CASES=TOUCH-ENV node "$gate" "$RUNNER_TEMP/synth.json"
+            synth skipped firefox "$id" "SRC-01 $id" TOUCH-ENV
+            must_fail "firefox $id 狀態為 skipped（skipped）" env REQUIRED_CASES="SRC-01 $id" REQUIRED_TOUCH_CASES=TOUCH-ENV node "$gate" "$RUNNER_TEMP/synth.json"
+            synth failed chromium "$id" "SRC-01 $id" TOUCH-ENV
+            must_fail "chromium $id 狀態為 unexpected（failed）" env REQUIRED_CASES="SRC-01 $id" REQUIRED_TOUCH_CASES=TOUCH-ENV node "$gate" "$RUNNER_TEMP/synth.json"
+            synth flaky webkit "$id" "SRC-01 $id" TOUCH-ENV
+            must_fail "webkit $id 狀態為 flaky（failed、passed）" env REQUIRED_CASES="SRC-01 $id" REQUIRED_TOUCH_CASES=TOUCH-ENV node "$gate" "$RUNNER_TEMP/synth.json"
+          done
+          for id in $NEW_TOUCH_CASES; do
+            synth duplicate webkit-touch "$id" SRC-01 "TOUCH-ENV $id"
+            must_fail "webkit-touch $id 有 2 筆結果" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/synth.json"
+            synth skipped firefox-touch "$id" SRC-01 "TOUCH-ENV $id"
+            must_fail "firefox-touch $id 狀態為 skipped（skipped）" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/synth.json"
+            synth failed chromium-touch "$id" SRC-01 "TOUCH-ENV $id"
+            must_fail "chromium-touch $id 狀態為 unexpected（failed）" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/synth.json"
+            synth flaky webkit-touch "$id" SRC-01 "TOUCH-ENV $id"
+            must_fail "webkit-touch $id 狀態為 flaky（failed、passed）" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/synth.json"
+          done
+          # 前段失敗隔離檢查：FLOW-01 或 TOUCH-FLOW 失敗時，其餘獨立旅程仍各有通過結果，且閘門仍拒絕。
+          synth failed firefox FLOW-01 "FLOW-01 FLOW-DECISION FLOW-OPS-DESKTOP FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS" TOUCH-ENV
+          must_fail_all "$(printf '錯誤：firefox FLOW-01 狀態為 unexpected（failed）\n- firefox FLOW-DECISION: 通過\n- firefox FLOW-OPS-DESKTOP: 通過\n- firefox FLOW-TRAVELER: 通過\n- firefox FLOW-MERCHANT-CONTROLS: 通過\n- firefox FLOW-MERCHANT-DOCS: 通過')" \
+            env REQUIRED_CASES="FLOW-01 FLOW-DECISION FLOW-OPS-DESKTOP FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS" REQUIRED_TOUCH_CASES=TOUCH-ENV node "$gate" "$RUNNER_TEMP/synth.json"
+          synth failed firefox-touch TOUCH-FLOW SRC-01 "TOUCH-FLOW TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS"
+          must_fail_all "$(printf '錯誤：firefox-touch TOUCH-FLOW 狀態為 unexpected（failed）\n- firefox-touch TOUCH-DECISION-FLOW: 通過\n- firefox-touch TOUCH-OPS: 通過\n- firefox-touch TOUCH-TRAVELER: 通過\n- firefox-touch TOUCH-MERCHANT-CONTROLS: 通過\n- firefox-touch TOUCH-MERCHANT-DOCS: 通過')" \
+            env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-FLOW TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS" node "$gate" "$RUNNER_TEMP/synth.json"
       # 上一步失敗時仍執行，才看得到各案例的結果。工作本身仍為失敗。
       - name: Run API browser cases
         if: ${{ !cancelled() }}
