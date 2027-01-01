@@ -9,6 +9,7 @@ from pathlib import Path
 from unittest import mock
 
 from control_plane.runtime import supervisor_runtime as supervisor
+from orchestrator_test_support import DiskUsageIsolation
 
 
 def _ago_iso(**delta) -> str:
@@ -19,10 +20,11 @@ def _ago_iso(**delta) -> str:
 
 
 
-class ReviewedFailureDispatchTests(unittest.TestCase):
+class ReviewedFailureDispatchTests(DiskUsageIsolation, unittest.TestCase):
     """以隔離管理交易、原生佇列和派工器驗證退修，不啟動實際 worker。"""
 
     def setUp(self):
+        super().setUp()
         import watch_events
         from adapters.base import DeliveryResult
         from test_ai_status import ReviewedFailureResumeTests
@@ -136,7 +138,7 @@ class ReviewedFailureDispatchTests(unittest.TestCase):
         escalate.assert_not_called()
 
 
-class ChairmanFlowTests(unittest.TestCase):
+class ChairmanFlowTests(DiskUsageIsolation, unittest.TestCase):
     def test_read_only_release_gate_never_creates_or_resumes_source_helper(self) -> None:
         parent = {
             "id": "SHARED-DEV-DELIVERY", "status": "blocked",
@@ -3608,7 +3610,7 @@ class ChairmanFlowTests(unittest.TestCase):
         self.assertNotIn("resume_at_source", entry)
 
 
-class IdleOperationalReviewTests(unittest.TestCase):
+class IdleOperationalReviewTests(DiskUsageIsolation, unittest.TestCase):
     """An operational review that reports no change should not be re-run.
 
     chair_review_reason ended in an unconditional `return "operational_review"`,
@@ -6439,7 +6441,7 @@ class ExistingMergedAcceptanceBoundedAdmissionTests(unittest.TestCase):
         self.assertEqual(len(opened), len(board["blockers"]) - 1)
 
 
-class ExistingApprovalSuccessCooldownFairnessTests(unittest.TestCase):
+class ExistingApprovalSuccessCooldownFairnessTests(DiskUsageIsolation, unittest.TestCase):
     """A successful approval_triage must neither extend nor clear the shared
     cooldown. Extending it let back-to-back approvals (each a fresh signal that
     bypasses the cooldown) push an already-due blocked_task_triage, which may
@@ -6448,6 +6450,7 @@ class ExistingApprovalSuccessCooldownFairnessTests(unittest.TestCase):
     START = datetime(2026, 10, 29, 9, 0, 0, tzinfo=timezone.utc)
 
     def setUp(self) -> None:
+        super().setUp()
         import copy
         from datetime import timedelta
         from test_ai_status import MERGED_BLOCKED_ACCEPTANCE_TASK, ai_status as board_commands

@@ -11,12 +11,12 @@ from adapters.base import DeliveryRequest, DeliveryResult
 from common import apply_worker_unit_env
 from control_plane.domain.task_records import build_dispatch_event, task_is_dispatch_eligible_for_agent
 from control_plane.runtime import supervisor_runtime as runtime
-from orchestrator_test_support import DispatchEnvironmentIsolation
+from orchestrator_test_support import DiskUsageIsolation, DispatchEnvironmentIsolation
 
 from .fixtures import acceptance_task, requested_task, snapshot
 
 
-class ManagedAcceptanceReviewRuntime(DispatchEnvironmentIsolation, unittest.TestCase):
+class ManagedAcceptanceReviewRuntime(DiskUsageIsolation, DispatchEnvironmentIsolation, unittest.TestCase):
     """Actual policy/queue/admission/workspace/fence metadata; process delivery is mocked."""
 
     def setUp(self):
