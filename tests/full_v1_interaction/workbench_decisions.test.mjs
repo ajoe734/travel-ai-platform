@@ -4399,6 +4399,19 @@ async function checkLostDocument() {
 
 test('導入送出後遺失回覆或收據版本錯誤，查回新版不可當成成功，撤回只能查核原事件', async () => {
   await checkLostDocument();
+  const changed = await openDocuments();
+  changed.srv.addRoute(onboardingPath, () => { throw new Error('重播回應遺失'); });
+  await changed.click('onboard', 'REPLAY_SOURCE-0');
+  assert.match(changed.html(), /check-source-btn/);
+  changed.data.revision++;
+  await changed.click('recheck');
+  assert.match(changed.html(), /無法從最新狀態判定上次操作是否生效/);
+  assert.doesNotMatch(changed.html(), /check-source-btn|resend-store-btn|已量測/);
+  assert.match(changed.html(), /onboard-RECONCILE_SOURCE-0/);
+  changed.srv.addRoute(onboardingPath, () => saveOnboarding(changed, { milestone: 'SOURCES' }));
+  await changed.click('onboard', 'ADVANCE');
+  assert.deepEqual(onboardingPosts(changed).map(req => JSON.parse(req.body).expected_revision), [3, 4]);
+  assert.match(changed.html(), /已儲存第 5 版/);
   for (const bad of ['lost', 'mismatch']) {
     const d = await openOnboarding(onboardingFixture());
     d.srv.addRoute(onboardingPath, () => {
@@ -4590,6 +4603,23 @@ test('導入命令 422 CAPABILITY_UNAVAILABLE 顯示經跳脫的限制原因', a
   assert.equal(onboardingPosts(lost).length, 1);
   assert.match(lost.html(), /check-source-btn/);
   assert.doesNotMatch(lost.html(), /resend-store-btn/);
+  const key = lost.m.ui.state.pending.key;
+  lost.srv.addRoute('/v1/onboarding?channel=LINE', () => json({ code: 'CAPABILITY_UNAVAILABLE' }, 422));
+  await lost.click('recheck');
+  assert.equal(lost.m.ui.state.phase, 'UNAVAILABLE');
+  assert.equal(lost.m.ui.state.pending, undefined);
+  assert.doesNotMatch(lost.html(), /check-source-btn|操作結果未知|設定或權限已變更/);
+  lost.srv.addRoute('/v1/onboarding?channel=LINE', () => json(lost.data));
+  await lost.click('recheck');
+  assert.equal(lost.m.ui.state.pending.key, key);
+  assert.match(lost.html(), /check-source-btn/);
+  // 另一處撤回後，這個登入沒有可用的原事件或引用。
+  lost.data.answers = [];
+  await lost.click('recheck');
+  assert.match(lost.html(), /無法從最新狀態判定上次操作是否生效/);
+  assert.match(lost.html(), /onboard-ADVANCE/);
+  assert.doesNotMatch(lost.html(), /check-source-btn|resend-store-btn|onboard-RECONCILE_SOURCE|已撤回/);
+  assert.equal(onboardingPosts(lost).length, 1);
   const unavailable = await openDocuments();
   unavailable.srv.addRoute(onboardingPath, () => json({ code: 'CAPABILITY_UNAVAILABLE', detail: '未配置此來源的受管連接器' }, 422));
   await unavailable.click('onboard', 'RECONCILE_SOURCE-0');

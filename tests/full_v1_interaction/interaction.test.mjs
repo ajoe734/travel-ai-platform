@@ -1711,7 +1711,7 @@ async function checkLostIndexResponse() {
   }
 }
 
-async function documentSelection() {
+async function documentSelection({ relogin = false } = {}) {
   const ui = new Interaction();
   const route = { group: 'onboarding', query: { channel: 'LINE' } };
   const withdrawal = { action: 'WITHDRAW_SOURCE', channel: 'LINE', expected_revision: 3,
@@ -1719,6 +1719,7 @@ async function documentSelection() {
   const choices = { A: 'a'.repeat(32), B: 'b'.repeat(32) };
   const posts = [], wait = deferred();
   let tenant = 'A', selection = 1, allowed = true, withheld = false, pause = false;
+  let login = 'e'.repeat(32);
   const client = application(async (path, { method, body, headers }) => {
     if (path === '/v1/context') {
       if (method === 'POST') {
@@ -1726,7 +1727,7 @@ async function documentSelection() {
         selection++;
       }
       const other = tenant === 'A' ? 'B' : 'A';
-      return response({ ...onboardingManager, tenant_id: tenant, login_ref: 'e'.repeat(32),
+      return response({ ...onboardingManager, tenant_id: tenant, login_ref: login,
         ...(allowed ? {} : { capabilities: ['workbench:read'] }),
         store_label: tenant, store_snapshot: String(selection).repeat(64),
         store_choices: [{ tenant_id: other, label: other, selection_id: choices[other] }] });
@@ -1761,6 +1762,22 @@ async function documentSelection() {
   await ui.submit(ui.state.token, 'onboard', withdrawal);
   await ui.refresh();
   assert.ok(ui.state.canCheckSource);
+  if (relogin) {
+    ui.logout();
+    login = 'f'.repeat(32);
+    selection++;
+    await ui.connect(client, 'merchant');
+    await ui.open(route);
+    assert.deepEqual(ui.state.data.documentTargets, []);
+    assert.equal(ui.state.previousChange, true);
+    assert.deepEqual(ui.state.actions, ['onboard']);
+    assert.equal(ui.state.pending, undefined);
+    assert.doesNotMatch(JSON.stringify(ui.state), new RegExp(documentRef.source_id));
+    await assert.rejects(ui.checkSource(ui.state.token), { code: 'STALE_FORM' });
+    await assert.rejects(ui.submit(ui.state.token, 'onboard', withdrawal), { code: 'STALE_FORM' });
+    assert.deepEqual(posts, [withdrawal]);
+    return;
+  }
   await ui.switchStore(client, choices.B);
   await ui.open(route);
   assert.deepEqual(ui.state.data.documentTargets, []);
@@ -1782,6 +1799,7 @@ async function documentSelection() {
 test('導入收據驗遞增版與 detail，文件收據驗原版、來源、渠道及分項量測，拒絕跨店和敏感欄位', async () => {
   await documentContract();
   await documentSelection();
+  await documentSelection({ relogin: true });
   await checkLostIndexResponse();
   for (const badReceipt of [
     { revision: 9, detail: {} }, { revision: 4 }, { revision: 4, detail: {}, source: {} },

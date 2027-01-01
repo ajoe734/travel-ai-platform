@@ -678,15 +678,14 @@ export class Interaction {
         if (storeChange(route.group, pending.action) || (route.group === 'onboarding' && pending.action === 'onboard')) {
           if (route.group === 'onboarding') {
             if (sourceAttempt(pending)) {
-              if (!view.actions.includes('onboard')) return;
-              const { source_id, revision } = pending.body.args;
-              if (view.data.documentTargets.some(row => row.source_id === source_id && row.revision !== revision)) {
-                // 新的文件版本不能用來查核原事件，也不應被舊版本鎖住。
+              // 唯讀或暫時不可用時保留待查。能寫入時，依原導入版次與原文件修訂判定能否重播。
+              if (view.phase === 'UNAVAILABLE' || !view.actions.includes('onboard')) return;
+              if (!storeChangeAllowed(route.group, view.data, 'onboard', replayBody(pending.body))) {
                 this.#pending.delete(resource);
                 this.#state.previousChange = true;
                 return;
               }
-              this.#state.canCheckSource = storeChangeAllowed(route.group, view.data, 'onboard', replayBody(pending.body));
+              this.#state.canCheckSource = true;
               this.#state.pending = pending;
               this.#state.actions = [];
               return;
