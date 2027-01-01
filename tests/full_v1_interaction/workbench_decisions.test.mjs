@@ -4,7 +4,7 @@ import { resolveObjectURL } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { environment, fillProposal, onboardingFixture } from './workbench_dom.mjs';
+import { documentFixture, documentRef, sourceReceipt, environment, fillProposal, onboardingFixture } from './workbench_dom.mjs';
 
 const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 async function flush() { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); }
@@ -4141,7 +4141,78 @@ test('導入按服務列出銷售履約與缺口，衝突證據並列，不合�
   assert.equal(onboardingPosts(d).length, 0);
 });
 
+async function openDocuments(context) {
+  const d = await openOnboarding(onboardingFixture(), context);
+  d.data = documentFixture();
+  d.input('onboard-channel', 'LINE');
+  await d.click('load-channel');
+  return d;
+}
+
+async function documentControls() {
+  for (const capabilities of [['workbench:read'], [...TENANT_A.capabilities, 'journeys:offline']]) {
+    const limited = await openDocuments({ capabilities });
+    assert.doesNotMatch(limited.html(), /data-item="(?:WITHDRAW|REPLAY|RECONCILE)_SOURCE/);
+    await limited.m.handle('onboard', 'RECONCILE_SOURCE-0');
+    assert.equal(onboardingPosts(limited).length, 0);
+  }
+  const d = await openDocuments();
+  assert.match(d.html(), /修訂 7/);
+  d.input('withdraw-reason-0', '   ');
+  await d.click('onboard', 'WITHDRAW_SOURCE-0');
+  assert.match(d.e('store-error').textContent, /撤回理由/);
+  assert.equal(d.e('store-error').focused, true);
+  d.input('onboard-channel', 'WEB');
+  await d.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.equal(onboardingPosts(d).length, 0);
+  d.input('onboard-channel', 'LINE');
+  const partial = sourceReceipt('INDEXED', 'INCOMPLETE');
+  Object.assign(partial.source, { status: 'SUCCEEDED', retryable: false });
+  d.srv.addRoute(onboardingPath, () => json(partial));
+  await d.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.deepEqual(JSON.parse(onboardingPosts(d)[0].body), {
+    channel: 'LINE', action: 'RECONCILE_SOURCE', expected_revision: 3, args: documentRef,
+  });
+  assert.match(d.html(), /已索引/);
+  assert.match(d.html(), /量測缺件，可重播原事件/);
+  assert.match(d.html(), /待補測 1 題/);
+  assert.doesNotMatch(d.html(), /已儲存第 3 版/);
+  d.srv.addRoute(onboardingPath, () => json(sourceReceipt()));
+  await d.click('onboard', 'REPLAY_SOURCE-0');
+  assert.match(d.html(), /本次量測 1 題，待補測 0 題/);
+  d.srv.addRoute(onboardingPath, () => json({ revision: 3,
+    source: { ...documentRef, index_state: 'INDEXED', index_change: null, index_change_error: 'TimeoutError' } }));
+  await d.click('onboard', 'REPLAY_SOURCE-0');
+  assert.match(d.html(), /已索引/);
+  assert.match(d.html(), /通知失敗，可重播原事件/);
+  assert.doesNotMatch(d.html(), /已量測|TimeoutError/);
+  d.srv.addRoute(onboardingPath, () => {
+    d.data.answers = [];
+    const receipt = sourceReceipt('WITHDRAW_PENDING');
+    receipt.source.retryable = true;
+    return json(receipt);
+  });
+  d.input('withdraw-reason-0', '  更換說明  ');
+  await d.click('onboard', 'WITHDRAW_SOURCE-0');
+  assert.match(d.html(), /已停止檢索，等待遠端刪除/);
+  assert.doesNotMatch(d.html(), /withdraw-reason-0|已記錄刪除|七點/);
+  assert.deepEqual(JSON.parse(onboardingPosts(d).at(-1).body).args, { ...documentRef, reason: '更換說明' });
+  d.srv.addRoute(onboardingPath, () => json(sourceReceipt('DELETED', 'UNCHANGED')));
+  await d.click('onboard', 'REPLAY_SOURCE-0');
+  assert.match(d.html(), /已撤回/);
+  assert.match(d.html(), /題庫事件　沒有變更/);
+  assert.deepEqual(onboardingPosts(d).map(c => JSON.parse(c.body).action),
+    ['RECONCILE_SOURCE', 'REPLAY_SOURCE', 'REPLAY_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE']);
+  assert.equal(d.calls.at(-1).path, '/v1/onboarding?channel=LINE');
+  const missing = await openDocuments();
+  missing.data.answers = [];
+  await missing.click('recheck');
+  assert.match(missing.html(), /來源識別（source_id）與整數修訂號（revision）/);
+  assert.doesNotMatch(missing.html(), /onboard-RECONCILE_SOURCE|onboard-WITHDRAW_SOURCE|onboard-REPLAY_SOURCE/);
+}
+
 test('讀取失敗與缺少授權分開，依渠道呈現文件能力，責任衝突須主動指定來源', async () => {
+  await documentControls();
   const base = { version: 'v1', observed_at: observedAt, applies_to: 'DIRECT',
     scope: onboardingFixture().scope, fields: [], operations: ['booking'] };
   const d = await openOnboarding({ ...onboardingFixture(),
@@ -4231,7 +4302,64 @@ test('渠道草稿結果未明時只允許重讀同版再由人重試，切換�
   assert.doesNotMatch(d.html(), /上次操作結果未知/);
 });
 
-test('導入送出後遺失回覆或收據版本錯誤，查回新版不可把進度當作本次操作已成功', async () => {
+async function checkLostDocument() {
+  const d = await openDocuments();
+  const ui = d.m.ui;
+  d.srv.addRoute(onboardingPath, () => {
+    d.data.answers = [];
+    throw new Error('撤回回應遺失');
+  });
+  d.input('withdraw-reason-0', '私人理由');
+  await d.click('onboard', 'WITHDRAW_SOURCE-0');
+  assert.equal(d.calls.at(-1).path, '/v1/onboarding?channel=LINE');
+  assert.match(d.html(), /check-source-btn/);
+  assert.doesNotMatch(d.html(), /resend-store-btn|withdraw-reason|onboard-WITHDRAW_SOURCE|私人理由/);
+  assert.equal(ui.state.pending.body.args.reason, undefined);
+  await assert.rejects(ui.resend(ui.state.token), { code: 'STALE_FORM' });
+  await d.click('recheck');
+  assert.equal(onboardingPosts(d).length, 1);
+  d.srv.addRoute('/v1/onboarding?channel=WEB', () => json({ ...onboardingFixture(), channel: 'WEB' }));
+  d.input('onboard-channel', 'WEB');
+  await d.click('load-channel');
+  assert.doesNotMatch(d.html(), /check-source-btn|私人理由|原來源事件/);
+  await assert.rejects(ui.checkSource(ui.state.token), { code: 'STALE_FORM' });
+  d.input('onboard-channel', 'LINE');
+  await d.click('load-channel');
+  for (const receipt of [sourceReceipt('INDEXED'), { ...sourceReceipt('DELETED'), revision: 4 }]) {
+    d.srv.addRoute(onboardingPath, () => json(receipt));
+    await d.click('check-source');
+    if (ui.state.phase === 'ERROR') await d.click('recheck');
+    assert.match(d.html(), /check-source-btn/);
+    assert.equal(ui.state.pending.body.action, 'WITHDRAW_SOURCE');
+  }
+  d.srv.addRoute(onboardingPath, () => json(sourceReceipt('DELETED', 'UNCHANGED')));
+  await d.click('check-source');
+  assert.equal(ui.state.pending, undefined);
+  assert.match(d.html(), /已撤回/);
+  assert.doesNotMatch(d.html(), /check-source-btn|onboard-WITHDRAW_SOURCE|resend-store-btn/);
+  assert.equal(onboardingPosts(d).length, 4);
+  for (const req of onboardingPosts(d).slice(1)) {
+    assert.deepEqual(JSON.parse(req.body), { action: 'REPLAY_SOURCE', args: documentRef, channel: 'LINE', expected_revision: 3 });
+  }
+  const lag = await openDocuments();
+  lag.srv.addRoute(onboardingPath, () => json({ revision: 3, source: { ...documentRef,
+    index_state: 'LAGGING', status: 'UNKNOWN', retryable: true } }));
+  await lag.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.match(lag.html(), /對帳結果未知/);
+  assert.doesNotMatch(lag.html(), /resend-store-btn|onboard-RECONCILE_SOURCE/);
+  lag.srv.addRoute(onboardingPath, () => json({ revision: 3, source: { ...documentRef,
+    index_state: 'PENDING', status: 'NOT_ELIGIBLE', retryable: false, index_change: null } }));
+  await lag.click('check-source');
+  assert.match(lag.html(), /目前沒有可重播的事件/);
+  assert.match(lag.html(), /check-source-btn/);
+  lag.data.revision++;
+  await lag.click('recheck');
+  assert.doesNotMatch(lag.html(), /check-source-btn|resend-store-btn/);
+  assert.ok(lag.m.ui.state.pending.unknown);
+}
+
+test('導入送出後遺失回覆或收據版本錯誤，查回新版不可當成成功，撤回只能查核原事件', async () => {
+  await checkLostDocument();
   for (const bad of ['lost', 'mismatch']) {
     const d = await openOnboarding(onboardingFixture());
     d.srv.addRoute(onboardingPath, () => {
@@ -4411,6 +4539,17 @@ test('結果未明的導入操作遇重讀 422 保留原鍵，恢復同版後可
 });
 
 test('導入命令 422 CAPABILITY_UNAVAILABLE 顯示經跳脫的限制原因', async () => {
+  const unavailable = await openDocuments();
+  unavailable.srv.addRoute(onboardingPath, () => json({ code: 'CAPABILITY_UNAVAILABLE', detail: '未配置此來源的受管連接器' }, 422));
+  await unavailable.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.match(unavailable.html(), /未配置此來源的受管連接器/);
+  assert.doesNotMatch(unavailable.html(), /已索引|已量測|resend-store-btn/);
+  const revoked = await openDocuments();
+  revoked.srv.addRoute('/v1/onboarding?channel=LINE', () => json({ code: 'SCOPE_DENIED' }, 403));
+  await revoked.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.equal(revoked.m.ui.state.phase, 'DENIED');
+  assert.equal(onboardingPosts(revoked).length, 0);
+  assert.doesNotMatch(revoked.html(), /七點|withdraw-reason/);
   const d = await openOnboarding(onboardingFixture());
   d.srv.addRoute(onboardingPath, () => json({
     code: 'CAPABILITY_UNAVAILABLE',

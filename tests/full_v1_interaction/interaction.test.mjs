@@ -4,7 +4,7 @@ import { application } from '../../clients/full_v1/application.mjs';
 import { validate, groups } from '../../clients/full_v1/forms.mjs';
 import { Interaction } from '../../clients/full_v1/interaction.mjs';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { environment, onboardingFixture } from './workbench_dom.mjs';
+import { documentFixture, documentRef, sourceReceipt, environment, onboardingFixture } from './workbench_dom.mjs';
 
 const merchant = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
@@ -1560,6 +1560,17 @@ test('導入入口拒絕假注入，已移除的舊動作、萬用渠道與無�
   ]) {
     assert.throws(() => validate('onboarding', 'onboard', bad));
   }
+  for (const command of ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE']) {
+    const args = command === 'WITHDRAW_SOURCE' ? { ...documentRef, reason: '過期' } : documentRef;
+    const body = { action: command, channel: 'LINE', expected_revision: 3, args };
+    validate('onboarding', 'onboard', body);
+    for (const patch of [{ revision: 0 }, { revision: '7' }, { revision: true }, { revision: 1.5 },
+      { revision: Number.MAX_SAFE_INTEGER + 1 }, { source_id: '顯示編號' }, { run_id: '決定題庫' },
+      { tenant_id: 'A' }, { ingestion_connector: true }, { reason: '  ' }]) {
+      assert.throws(() => validate('onboarding', 'onboard', { ...body, args: { ...args, ...patch } }));
+    }
+    if (command === 'WITHDRAW_SOURCE') assert.throws(() => validate('onboarding', 'onboard', { ...body, args: documentRef }));
+  }
   let injectedCalled = false;
   let fetched = false;
   const client = application(async path => {
@@ -1612,9 +1623,61 @@ test('導入權限門檻：無 available_views、無 actor_id、非主管角色�
   assert.deepEqual(ui.state.actions, []);
 });
 
-test('導入收據版本不符、跨租戶欄位與敏感鍵回應遭拒收', async () => {
+async function documentContract() {
+  const route = { group: 'onboarding', query: { channel: 'LINE' } };
+  const command = { action: 'onboard', version: '3', key: 'source-key',
+    body: { action: 'RECONCILE_SOURCE', channel: 'LINE', expected_revision: 3, args: documentRef } };
+  const receipt = sourceReceipt();
+  const source = { ...receipt.source, status: 'SUCCEEDED', retryable: false };
+  let view = documentFixture(), result = { revision: 3, source };
+  const requests = [];
+  const client = application(async (path, options) => {
+    requests.push([path, options.method]);
+    return response(options.method === 'GET' ? view : result);
+  }, { onboarding: { command: () => assert.fail('不可由注入的領域代送') } });
+  const send = () => client.command(onboardingManager, route, command);
+  assert.deepEqual(await send(), result);
+  assert.deepEqual(requests, [['/v1/onboarding?channel=LINE', 'GET'], ['/v1/onboarding/commands', 'POST']]);
+  for (const patch of [{ revision: 4 }, { detail: {} }, { source: null }, { channel: 'WEB' }]) {
+    result = { revision: 3, source, ...patch };
+    await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  }
+  const event = source.index_change;
+  for (const patch of [
+    { source_id: crypto.randomUUID() }, { revision: 8 }, { revision: '7' }, { index_state: 'DELETED' },
+    { status: 'UNKNOWN' }, { index_change: null }, { retryable: 'false' }, { index_change_error: 'fail' },
+    { tenant_id: 'B' }, { channel: 'WEB' }, { index_change: { ...event, status: 'INCOMPLETE' } },
+    { index_change: { ...event, measurement: { ...event.measurement, run_id: event.measurement.run_id + 'x' } } },
+    { index_change: { ...event, measurement: { ...event.measurement, token: '不可顯示' } } },
+    { index_change: { ...event, measurement: { ...event.measurement, incomplete: event.measurement.measured } } },
+  ]) {
+    result = { revision: 3, source: { ...source, ...patch } };
+    await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  }
+  requests.length = 0;
+  for (const update of [
+    data => data.revision++, data => data.answers = [], data => data.answers[0].sources[0].version++,
+    data => data.sources[0].state = 'MISSING_AUTHORIZATION', data => data.answers[0].sources[0].kind = 'WEB',
+    data => data.answers[0].sources.push({ ...data.answers[0].sources[0], version: 8 }),
+  ]) {
+    view = documentFixture();
+    update(view);
+    await assert.rejects(send(), { code: 'STALE_FORM' });
+  }
+  view = documentFixture();
+  view.scope.tenant_id = 'B';
+  await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  view = documentFixture();
+  view.channel = 'WEB';
+  await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  assert.equal(requests.some(([, method]) => method === 'POST'), false);
+}
+
+test('導入收據驗遞增版與 detail，文件收據驗原版、來源、渠道及分項量測，拒絕跨店和敏感欄位', async () => {
+  await documentContract();
   for (const badReceipt of [
-    { revision: 9, detail: {} },
+    { revision: 9, detail: {} }, { revision: 4 }, { revision: 4, detail: {}, source: {} },
+    { revision: 4, detail: {}, question_bank_refresh: [sourceReceipt().source, {}] },
     { revision: 4, detail: { tenant_id: 'B' } },
     { revision: 4, detail: { api_key: 'leak' } },
   ]) {
