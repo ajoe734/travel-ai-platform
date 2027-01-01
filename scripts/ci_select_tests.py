@@ -148,7 +148,7 @@ LIMITED_ARGUMENTS = {
 # 它的 import 與指名的檔案照追，本身有變更時照常處理。
 TEMPORARY_ONLY = {
     # 記錄測試在 pytest 暫存目錄內建立的 Git 倉庫。包裝 subprocess 只轉交原參數，指令在呼叫端分析
-    "tests/conftest.py": "8d562fe6d885c1200b10a15c4734eb67a5c1aedcc494703129368b0466cb30ec",
+    "tests/conftest.py": "cee147481b257a14ec40e7d2229b0da27b49bc0bcb9140aa2acfb87844099c61",
 }
 SCRIPT_SUFFIXES = (".mjs", ".cjs", ".js", ".html", ".sh")
 # 逐一讀過原始碼、確認只把 .py 當文字解析而不執行的引用，不再追該檔的 import。它本身有變更時照選。
