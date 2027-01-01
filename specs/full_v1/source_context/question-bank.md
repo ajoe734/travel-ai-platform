@@ -215,6 +215,20 @@ python3 -m pytest -q tests/full_v1/application/test_onboarding_question_bank_wir
 | `python3 scripts/validate_repository.py`、`scripts/check_secret_hygiene.py`、`scripts/full_v1_inventory.py` | 各退出 0 |
 | `tests/db/full_v1_onboarding`、`tests/db/full_v1_source_context`、`tests/db/full_v1_voice/test_travel_gateway_pg.py` | 本機沒有 PostgreSQL，118 跳過，不計為通過。由完整 CI 實跑 |
 
+### 來源有效期與舊版清除
+
+`ae51f656` 之後的修正。產品碼沒有變動，只改測試與維運手冊。
+
+| 缺口 | 修正前 | 修正後 |
+| --- | --- | --- |
+| 固定來源的查詢使用主機時間。`test_3bca70e5_p1_v1_1_0_ingestion_status_full_lifecycle_reconcile_and_recovery` 有兩處 `knowledge_search` 沒有帶 `clock` | 以 `EFF_UNTIL`（`2027-01-14T08:00:00Z`）前一秒、當刻與後一秒執行，結果為通過、失敗、失敗，失敗處都是 `NO_ANSWER != FOUND` | 兩處明示 `BASE_TIME`，三個時刻都通過。另以 `EFF_UNTIL` 當刻查詢，須為 `NO_ANSWER` 且零引用 |
+| 手冊清除舊版的步驟沒有說明通知 | 照原步驟執行會以 `ValueError` 拒絕 | 新版已 `INDEXED` 且題庫已更新時，明示 `require_index_change=False` |
+| 手冊撤回停住版次的步驟沒有說明通知 | 同樣以 `ValueError` 拒絕。此時題庫仍以舊版為依據，不能略過 | 帶 `on_index_change`。舊題目暫停，新版次索引後重測 |
+
+後兩項由 `test_stuck_revision_is_notified_and_only_superseded_cleanup_may_skip` 驗證。
+全部 `knowledge_search` 呼叫已逐一核對：`test_ragflow_sync_unit.py` 都有帶 `clock`，
+PostgreSQL 測試與實機量測腳本沒有帶，但來源有效期從執行當下起算 30 天，不受固定日期影響。
+
 ### 草稿比對
 
 本機草稿 `56fccc5f`、`8c5008f3` 只作逐檔比對。業態歸屬、補問、暫停與預設拒絕的問題由草稿提示，
