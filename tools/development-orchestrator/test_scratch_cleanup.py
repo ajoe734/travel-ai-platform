@@ -585,6 +585,51 @@ class SupervisorTests(ScratchCase):
         (self.repo / ".orchestrator/state.json").write_text("{}", encoding="utf-8")
         (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
 
+    def test_reference_decisions(self) -> None:
+        """SCRATCH_BENCH=1 使用 3 MB 合成看板，計時包含建立索引與刪除前複查。"""
+        large = os.getenv("SCRATCH_BENCH") == "1"
+        paths = {name: self.entry(name) for name in (
+            "open", "alias", "closed", "lease", "busy", "unused", "open-2",
+        )}
+        paths["dirty"] = self.dirty_clone()
+        (self.repo / "link").symlink_to(paths["alias"])
+        (self.proc / "1234").mkdir()
+        (self.proc / "1234/cwd").symlink_to(paths["busy"])
+        board = {"tasks": [
+            {"id": "A", "status": "review", "artifacts": [
+                *(f"docs/group-{i}/evidence" for i in range(2000 if large else 10)),
+                f"附件在 {paths['open']}/file。", "link/file",
+            ]},
+            {"id": "B", "status": "done", "next": str(paths["closed"])},
+        ]}
+        state = {"leases": {str(paths["lease"]): {}}}
+        status_text = json.dumps(board, indent=2)
+        if large:
+            status_text = status_text.ljust(3_000_000)
+        state_text = json.dumps(state)
+        status_file = self.repo / "ai-status.json"
+        state_file = self.repo / ".orchestrator/state.json"
+        status_file.write_text(status_text)
+        state_file.write_text(state_text)
+        self.offset = 30 * 3600.0
+        start = time.perf_counter()
+        sweep = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config), repo_root=self.repo, state=state,
+            state_file=state_file, status_file=status_file, documents=(state_text, status_text),
+            open_documents=scratch.open_task_texts(board), apply=True, proc=self.proc,
+        )
+        report = sweep.run()
+        elapsed = time.perf_counter() - start
+        results = {name: path.exists() for name, path in paths.items()}
+        if large:
+            print(status_file.stat().st_size, len(paths), elapsed, elapsed / len(paths), results, report)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["kept"], {
+            "open_task": 2, "mentioned": 1, "active_run": 1, "in_use": 1, "unsaved_git": 1,
+        })
+        self.assertEqual(results, {name: name not in {"unused", "open-2"} for name in paths})
+        self.assertEqual({e["name"] for e in sweep.entries}, {"unused", "open-2"})
+
     def test_unconfigured_supervisor_never_sweeps(self) -> None:
         state: dict = {}
         with mock.patch.object(scratch.subprocess, "Popen") as popen:
