@@ -5107,7 +5107,8 @@ test('查核與補送皆驗證原分項、版本和命令，不能自行指定�
   assert.deepEqual(JSON.parse(requests[0].body), body);
   assert.equal(d.calls.at(-1).path, operationPath);
   assert.match(d.html(), /已查回原操作/);
-  assert.match(d.html(), /尚未收到回報[\s\S]*等待外部回覆[\s\S]*已收到成功結果/);
+  assert.match(d.html(), /建立訂位　已核對/);
+  assert.match(d.html(), /第 1 次　送出　尚未收到回報[\s\S]*第 2 次　查回　已受理，等待外部處理[\s\S]*第 2 次　查回　成功/);
   assert.doesNotMatch(d.html(), /data-act="reconcile"|data-act="resend"/);
   await assert.rejects(d.m.ui.submit(token, 'reconcile', body));
 });
@@ -5171,7 +5172,7 @@ test('已知失敗通知補送中斷後綁定原分項，切到其他操作不�
   assert.equal(calls.length, 2);
   assert.deepEqual(calls[0], calls[1]);
   assert.ok(calls[0].headers['Idempotency-Key']);
-  assert.match(d.html(), /等待處理/);
+  assert.match(d.html(), /已受理，等待外部處理/);
   assert.doesNotMatch(d.html(), /已送達|resend-store|data-act="resend"/);
 });
 
@@ -5188,7 +5189,7 @@ test('通知補送後查回較舊的失敗版本時，不得再次補送或宣�
   }
   Object.assign(d.detail, accepted);
   await d.click('recheck');
-  assert.match(d.html(), /等待處理/);
+  assert.match(d.html(), /已受理，等待外部處理/);
   assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
 });
 
@@ -5290,6 +5291,99 @@ test('一次性支援票回覆中斷不重發、不保留票券或假定查閱�
   assert.deepEqual(d.calls.map(r => r.path), ['/v1/context', inspect]);
 });
 
+
+test('單次查閱允許 checked_at 為 null 並明確顯示尚無查核紀錄', async () => {
+  const d = await openStore('support', {}, technician);
+  d.srv.addRoute(inspect, () => json({ channel: 'OTA', checked_at: null }));
+  d.input('approval-id', taskId);
+  await d.click('inspect');
+  assert.match(d.html(), /查閱已結束。渠道 OTA/);
+  assert.match(d.html(), /尚無查核紀錄/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /000000000901|approval-id|inspect-btn|Invalid Date|1970/);
+});
+
+test('維運清單與詳情共用中文對照表，保留原來源與原幣費用，來源為 null 標示待查', async () => {
+  const rows = [
+    { ...originalTask, task_id: '00000000-0000-4000-8000-000000000911', status: 'NEW', operation: 'booking.create' },
+    { ...originalTask, task_id: '00000000-0000-4000-8000-000000000912', status: 'READY', operation: 'aftercare.refund' },
+    { ...originalTask, task_id: '00000000-0000-4000-8000-000000000913', status: 'VALIDATING', operation: 'publication.update' },
+  ];
+  const d = await openStore('support', { items: rows });
+  for (const label of ['建立訂位　尚未開始', '原路退款　待執行', '發布變更　檢查中']) {
+    assert.ok(d.html().includes(label), label);
+  }
+  assert.doesNotMatch(d.html(), /\bNEW\b|\bREADY\b|\bVALIDATING\b|booking\.create|aftercare\.refund/);
+  const fee = { id: 'fee-9', usage_kind: 'WORK_COMPLETED', amount_minor_units: '9007199254740993',
+    currency: 'JPY', currency_scale_ref: 'iso4217-JPY' };
+  const detail = {
+    ...rows[0], status: 'UNKNOWN', revision: 4, available_actions: ['reconcile'],
+    source: { account_id: 'acc-lost-1', environment: 'MOCK' },
+    fees: [fee],
+    attempts: [{ attempt_no: 1, attempt_kind: 'DISPATCH', observation_sequence: 1, outcome: 'UNKNOWN', observed_at: sourceAt }],
+  };
+  d.srv.addRoute('/v1/support?task_id=' + rows[0].task_id, () => json(detail));
+  await d.click('trace-operation', rows[0].task_id);
+  for (const part of ['原來源帳號　acc-lost-1　環境　模擬環境', '第 1 次　送出　結果未知',
+    '本工作計費紀錄', 'WORK_COMPLETED', '9007199254740993 JPY（最小單位）　iso4217-JPY']) {
+    assert.ok(d.html().includes(part), part);
+  }
+  d.srv.addRoute('/v1/support/reconcile', () => {
+    Object.assign(detail, { revision: 5, status: 'DONE', available_actions: [], attempts: [
+      ...detail.attempts,
+      { attempt_no: 2, attempt_kind: 'RECONCILE', observation_sequence: 1, outcome: 'SUCCEEDED', observed_at: expires },
+    ] });
+    return json(detail);
+  });
+  await d.click('reconcile', rows[0].task_id);
+  assert.deepEqual(d.m.ui.state.data.fees, [fee]);
+  assert.deepEqual(d.m.ui.state.data.source, { account_id: 'acc-lost-1', environment: 'MOCK' });
+  assert.match(d.html(), /原來源帳號　acc-lost-1　環境　模擬環境/);
+  assert.match(d.html(), /9007199254740993 JPY（最小單位）　iso4217-JPY/);
+  assert.match(d.html(), /第 2 次　查回　成功/);
+  detail.source = null;
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.data.source, null);
+  assert.match(d.html(), /原來源帳號　待查/);
+  assert.match(d.html(), /9007199254740993 JPY（最小單位）　iso4217-JPY/);
+});
+
+test('維運詳情拒絕非法或跨店 source 與 fees', async () => {
+  for (const source of ['acc-1', {}, { account_id: 'acc-1' }, { environment: 'MOCK' },
+    { account_id: 'acc-1', environment: 'MOCK', tenant_id: 'B' }]) {
+    const d = await recoveryPage({ source });
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.equal(d.m.ui.state.error?.code, 'INVALID_TASK');
+    assert.doesNotMatch(d.html(), /acc-1|原來源帳號/);
+  }
+  for (const fees of ['bad', [{}], [{ usage_kind: 'WORK_COMPLETED', tenant_id: 'B' }],
+    [{ usage_kind: 'WORK_COMPLETED', work_id: 'other' }], [{ id: 123, usage_kind: 'WORK_COMPLETED' }]]) {
+    const d = await recoveryPage({ fees });
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.equal(d.m.ui.state.error?.code, 'INVALID_FEE');
+    assert.doesNotMatch(d.html(), /本工作計費紀錄/);
+  }
+});
+
+test('訂位與退款工作詳情顯示原幣費用並拒絕跨店費用', async () => {
+  const fee = { id: 'fee-b1', usage_kind: 'WORK_COMPLETED', amount_minor_units: '9007199254740993',
+    currency: 'TWD', currency_scale_ref: 'iso4217-TWD' };
+  for (const work_type of ['BOOKING', 'AFTERCARE']) {
+    const detail = { work_id: 'w1', tenant_id: 'A', work_type, objective: '核對訂單費用',
+      status: 'COMPLETED', revision: 2, fees: [fee] };
+    const d = await openStore('support', { items: [{ ...originalTask, work_id: 'w1' }] });
+    d.srv.addRoute('/v1/support?task_id=' + taskId, () => json({ ...originalTask, attempts: [] }));
+    d.srv.addRoute('/v1/workbench/works/w1/status', () => json(detail));
+    await d.click('trace-operation', taskId);
+    await d.click('open-work', 'w1');
+    assert.match(d.html(), /本工作計費紀錄/);
+    assert.match(d.html(), /WORK_COMPLETED　9007199254740993 TWD（最小單位）　iso4217-TWD/);
+    detail.fees = [{ ...fee, tenant_id: 'B' }];
+    await d.click('recheck');
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.equal(d.m.ui.state.error?.code, 'INVALID_FEE');
+    assert.doesNotMatch(d.html(), /9007199254740993/);
+  }
+});
 
 const improvementId = '10000000-0000-4000-8000-000000000001';
 const improvementPath = '/v1/workbench/works/' + improvementId;

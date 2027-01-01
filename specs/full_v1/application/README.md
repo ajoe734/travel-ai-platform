@@ -708,7 +708,7 @@ python3 scripts/validate_repository.py
 
 ### 新增與修改契約
 
-- **營運前端模組（`clients/full_v1/operations.mjs`）**：接通四面向報表（`metricsView`、`renderMetrics`、`reportPeriod`）、改善方案比較／交辦（`planReceipt`）、改善商業決定（`improvementDecision`、`improvementTerms`）、原工作分項進度與觀察期控制（`improvementResults`、`renderImprovementResults`、`trackable`）、維運清單與原操作查核／失敗通知補送（`supportView`、`renderSupport`、`RECOVERY_ACTION`）及單次支援票畫面（`renderSupportSession`）。金額換算與期間差額皆由服務端產生，前端只驗證租戶、時區日界、匯率有效期／量尺與分母不混用，不重算假成效。
+- **營運前端模組（`clients/full_v1/operations.mjs`）**：接通四面向報表（`metricsView`、`renderMetrics`、`reportPeriod`）、改善方案比較／交辦（`planReceipt`）、改善商業決定（`improvementDecision`、`improvementTerms`）、原工作分項進度與觀察期控制（`improvementResults`、`renderImprovementResults`、`trackable`）、共用計費紀錄（`workFees`、`renderFees`，適用改善與非改善工作詳情及維運詳情，保留十進位字串與幣別量尺）、維運清單與原操作查核／失敗通知補送（`supportView`、`renderSupport`、`RECOVERY_ACTION`，驗證並投影 `source` 帳號／環境與 `fees`，`source` 為 `null` 時標示待查，查核或補送前後費用不變）及單次支援票畫面（`renderSupportSession`，允許 `checked_at: null` 並顯示「尚無查核紀錄」）。金額換算與期間差額皆由服務端產生，前端只驗證租戶、時區日界、匯率有效期／量尺與分母不混用，不重算假成效。任務狀態、操作名稱、嘗試類型、結果與環境對照表（`TASK_STATUS`、`TASK_OPERATION`、`ATTEMPT_KIND`、`OUTCOME`、`ENVIRONMENT`）統一由 `operations.mjs` 匯出並供 `thread-workbench.mjs` 共用，避免重複維護。
 - **工作台接線（`forms.mjs`、`application.mjs`、`interaction.mjs`、`thread-workbench.mjs`）**：
   - `STORE_VIEWS` 加入 `metrics`（「經營總覽」）與 `support`（「維運與查核」），並將 `metrics.plan`、`support.reconcile`、`support.resend` 納入 `storeChange`／`storeChangeAllowed`；`work.observe` 走 `POST /v1/metrics/observe`。
   - `Interaction` 保存報表更新失敗時的 `lastReport` 摘要、交辦已受理但清單延遲讀回時的 `receipt`（重讀只查原 `GET /v1/metrics`，撤權／登出／離頁即清除）與未交辦同版方案草稿（`#retainPlanDrafts`）；`reconcile`／`resend` 受理後記錄 `acceptedRevision`，後續 `GET` 追上該版本前不解除待查。

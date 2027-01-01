@@ -1049,18 +1049,20 @@ def test_browser_fixture_work_status_matches_formal_keys(followup):
     _assert_same_shape(actual, formal, "work.status")
 
 
-def _support_trace(managed_store, monkeypatch):
+def _support_trace(managed_store, monkeypatch, *, with_source=True):
     from services.application import recovery
+    from tests.full_v1.application.test_merchant_connection import ACCOUNT
     from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
 
     config, db, users = managed_store
     users["Bearer merchant"] = replace(users["Bearer merchant"], session_id=str(uuid4()))
-    task, work = str(uuid4()), str(uuid4())
+    task, work, fee_id = str(uuid4()), str(uuid4()), str(uuid4())
     config = dict(config, threads=replace(config["threads"], authorize=lambda c, u, w, action: w == work and action == "work.trace"))
     target = create_application(**config)
     original = db.execute
+    snapshot = {"quote": {"inventory_source": {"account": {"id": ACCOUNT}}}} if with_source else {}
     row = dict(id=task, work_id=work, tenant_id=TENANT, operation="booking.create", status="UNKNOWN",
-               business_key="private", request_hash="a" * 64, request_snapshot={}, revision=4, kind="ACTION",
+               business_key="private", request_hash="a" * 64, request_snapshot=snapshot, revision=4, kind="ACTION",
                lease_until=None, next_run_at=None, deadline=None)
     monkeypatch.setattr(recovery, "recovery_backlog", lambda c, tenant_id: [
         dict(tenant_id=TENANT, work_id=work, task_id=task, operation="booking.create", status="UNKNOWN",
@@ -1077,14 +1079,14 @@ def _support_trace(managed_store, monkeypatch):
         if "SELECT 1 FROM store_membership m" in query:
             return _FakeResult((1,))
         if "FROM business_fee_charge" in query:
-            return _FakeResult(rows=[])
+            return _FakeResult(rows=[(fee_id, "WORK_COMPLETED", "9007199254740993", "TWD", "iso4217-TWD")])
         return original(query, params)
 
     monkeypatch.setattr(db, "execute", sql)
-    return target, db, task, work
+    return target, db, task, work, (ACCOUNT if with_source else None)
 
 
-def _support_ticket(managed_store, monkeypatch):
+def _support_ticket(managed_store, monkeypatch, *, checked_at=True):
     from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
 
     config, db, users = managed_store
@@ -1098,7 +1100,8 @@ def _support_ticket(managed_store, monkeypatch):
             if params[0] != ticket or "EXIT" in log:
                 raise PermissionError
             log.append(params[1])
-            return _FakeResult((dict(channel="OTA", checked_at=db.today.isoformat(), internal="hidden"),))
+            stamp = db.today.isoformat() if checked_at else None
+            return _FakeResult((dict(channel="OTA", checked_at=stamp, internal="hidden"),))
         return execute(query, params)
 
     monkeypatch.setattr(db, "execute", sql)
@@ -1234,13 +1237,17 @@ def test_original_operation_controls(connection, monkeypatch, operation, mode, a
     assert len(db.audit) == int(mode != "revoked")
 
 
-@pytest.mark.parametrize("scenario", ["metrics", "separate", "scale", "source-failed", "trace", "ticket"])
+@pytest.mark.parametrize("scenario", [
+    "metrics", "separate", "scale", "source-failed", "trace", "trace-no-source", "ticket", "ticket-unchecked",
+])
 def test_operational_views(managed_store, monkeypatch, scenario):
     initial = dict(scenario=scenario)
-    if scenario == "ticket":
-        target, _, initial["ticket"], log = _support_ticket(managed_store, monkeypatch)
-    elif scenario == "trace":
-        target, _, _, _ = _support_trace(managed_store, monkeypatch)
+    if scenario in ("ticket", "ticket-unchecked"):
+        target, _, initial["ticket"], log = _support_ticket(
+            managed_store, monkeypatch, checked_at=scenario == "ticket")
+    elif scenario in ("trace", "trace-no-source"):
+        target, _, _, _, initial["account"] = _support_trace(
+            managed_store, monkeypatch, with_source=scenario == "trace")
     else:
         target, _, _, orders, _ = _reporting_period(managed_store, monkeypatch, scenario != "separate",
                                                     same_currency=scenario == "scale")
@@ -1261,12 +1268,38 @@ def test_operational_views(managed_store, monkeypatch, scenario):
             monkeypatch.setattr(insight_repository, "read_improvement_case_rows", Mock(return_value=cases))
 
     def dispatch(token, method, path, **options):
-        assert token == ("service" if scenario == "ticket" else "merchant")
+        assert token == ("service" if scenario in ("ticket", "ticket-unchecked") else "merchant")
         if method == "POST":
-            assert scenario == "ticket" and path == "/v1/support/inspect"
+            assert scenario in ("ticket", "ticket-unchecked") and path == "/v1/support/inspect"
             assert options["body"] == {"approval_id": initial["ticket"]}
         return call(target, method, path, token=token, **options)
 
     _run_client(initial, dispatch)
-    if scenario == "ticket":
+    if scenario in ("ticket", "ticket-unchecked"):
         assert log == ["ENTER", "INSPECT", "EXIT"]
+
+
+def test_booking_work_detail_displays_fees_and_scale(followup, monkeypatch):
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+
+    followup.work["work_type"] = "BOOKING"
+    fee_id = str(uuid4())
+    fees = [dict(id=fee_id, usage_kind="WORK_COMPLETED", amount_minor_units="9007199254740993",
+                 currency="TWD", currency_scale_ref="iso4217-TWD")]
+    base_trace = followup.app._work_trace
+    monkeypatch.setattr(followup.app, "_work_trace",
+                        lambda context, work_id, **kw: dict(base_trace(context, work_id, **kw), fees=fees))
+    original = followup.db.execute
+
+    def sql(query, params=()):
+        if "FROM escalation" in query:
+            return _FakeResult(rows=[])
+        return original(query, params)
+
+    monkeypatch.setattr(followup.db, "execute", sql)
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        return call(followup.app, method, path, token=token, **options)
+
+    _run_client(dict(scenario="booking-fees", work=WORK), dispatch)

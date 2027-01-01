@@ -6,7 +6,7 @@ import {
   scheduleCommands, storeChange, storeChangeAllowed, supportSession, text,
   travelerMessageAction, validate,
 } from './forms.mjs';
-import { improvementDecision, improvementResults, metricsView, planReceipt, reportPeriod, supportView, trackable } from './operations.mjs';
+import { improvementDecision, improvementResults, metricsView, planReceipt, reportPeriod, supportView, trackable, workFees } from './operations.mjs';
 
 const segment = value => {
   check(text(value) && !['.', '..'].includes(value) && !/[/?#\\]/.test(value), 'id');
@@ -652,6 +652,7 @@ export function application(fetchSession, domains = {}) {
             (data.tenant_id === undefined || data.tenant_id === context.tenant_id), 'INVALID_RESPONSE');
           if (route.caseId) check(data.case_id === route.caseId && data.work_type === 'SERVICE_REVISION', 'INVALID_RESPONSE');
           if (route.source === 'metrics') check(data.work_type === 'IMPROVEMENT', 'INVALID_RESPONSE');
+          if ('fees' in data) data = { ...data, fees: workFees(context, id, data.fees) };
           if (data.work_type === 'IMPROVEMENT') {
             data = { ...data, improvements: improvementResults(context, data),
               decision_card: canWrite ? revisionCard(context, id, data) : undefined };
@@ -723,7 +724,7 @@ export function application(fetchSession, domains = {}) {
         validate(route.group, action, body);
         const result = await request('support/inspect', { approval_id: body.approval_id });
         check((result.tenant_id === undefined || result.tenant_id === context.tenant_id) &&
-          text(result.channel) && instant(result.checked_at), 'INVALID_RESPONSE');
+          text(result.channel) && (result.checked_at === null || instant(result.checked_at)), 'INVALID_RESPONSE');
         return fields(result, ['channel', 'checked_at']);
       }
       if (route.group === 'workspace' && action === 'verify') {

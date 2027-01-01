@@ -201,11 +201,50 @@ function periodComparisons(tenant, plan, pairs) {
   });
 }
 
+export const TASK_STATUS = {
+  NEW: '尚未開始', VALIDATING: '檢查中', READY: '待執行', EXECUTING: '執行中', WAITING: '已受理，等待外部處理',
+  VERIFYING: '驗證中', UNKNOWN: '結果未知，先查核原操作', DONE: '已核對', FAILED: '未成功',
+  CANCELLED: '已取消', PARTIAL: '部分完成',
+};
+export const TASK_OPERATION = {
+  'publication.update': '發布變更', 'publication.read': '查核發布', 'notification.send': '派送通知',
+  'booking.create': '建立訂位', 'booking.cancel': '取消訂位', 'refund.create': '原路退款',
+  'aftercare.refund': '原路退款',
+};
+export const ATTEMPT_KIND = { DISPATCH: '送出', RECONCILE: '查回', VERIFY: '驗證' };
+export const OUTCOME = { SUCCEEDED: '成功', FAILED: '未成功', UNKNOWN: '結果未知', PENDING: '已受理，等待外部處理' };
+export const ENVIRONMENT = { SANDBOX: '測試環境', MOCK: '模擬環境', PRODUCTION: '正式環境' };
+
+export function workFees(context, workId, rows) {
+  check(Array.isArray(rows ?? []), 'INVALID_FEE');
+  return (rows ?? []).map(fee => {
+    check(object(fee) && sameStore(fee, context.tenant_id) && (!fee.work_id || fee.work_id === workId) &&
+      text(fee.usage_kind) && (fee.id === undefined || text(fee.id)) &&
+      (fee.currency_scale_ref == null || text(fee.currency_scale_ref)), 'INVALID_FEE');
+    return fields(fee, ['id', 'usage_kind', 'amount_minor_units', 'currency', 'currency_scale_ref']);
+  });
+}
+
+export function renderFees(fees, esc) {
+  if (!fees?.length) return '';
+  return `<section class="card"><h3>本工作計費紀錄</h3><ul>${fees.map(row => {
+    const valid = (Number.isSafeInteger(row.amount_minor_units) ||
+      (text(row.amount_minor_units) && /^-?\d+$/.test(row.amount_minor_units))) && text(row.currency);
+    return `<li>${esc(row.usage_kind)}　${valid ? esc(row.amount_minor_units) + ' ' + esc(row.currency) +
+      '（最小單位）　' + esc(row.currency_scale_ref ?? '量尺待查核') : '金額待查核'}</li>`;
+  }).join('')}</ul></section>`;
+}
+
+function supportSource(source, tenant) {
+  if (source == null) return null;
+  check(object(source) && sameStore(source, tenant) && text(source.account_id) && text(source.environment), 'INVALID_TASK');
+  return fields(source, ['account_id', 'environment']);
+}
+
 export function improvementResults(context, work) {
   const rows = work.improvements ?? [];
   check(Array.isArray(rows) && new Set(rows.map(row => row.id)).size === rows.length, 'INVALID_IMPROVEMENT');
-  check(Array.isArray(work.fees ?? []) && (work.fees ?? []).every(fee => sameStore(fee, context.tenant_id) &&
-    (!fee.work_id || fee.work_id === work.work_id) && text(fee.usage_kind)), 'INVALID_FEE');
+  workFees(context, work.work_id, work.fees);
   return rows.map(row => {
     const effect = row.effect;
     const execution = effect?.execution;
@@ -358,8 +397,10 @@ export function supportView(context, route, result) {
           (notification || ['booking.create', 'publication.update'].includes(result.operation) ||
             (result.operation === 'aftercare.refund' && result.status !== 'VERIFYING'))) actions.push(action);
     }
+    const source = supportSource(result.source, context.tenant_id);
+    const fees = workFees(context, result.work_id, result.fees);
     return { data: { ...fields(result, ['task_id', 'work_id', 'status', 'operation', 'revision']),
-      attempts, available_actions: actions }, actions };
+      source, fees, attempts, available_actions: actions }, actions };
   }
   check(Array.isArray(result.items), 'INVALID_RESPONSE');
   const items = result.items.map(row => {
@@ -618,29 +659,22 @@ export function renderImprovementResults(data, { esc, deadline }, actions) {
       <p class="notice">僅列出觀察到的變化，無法據此判定改善工作造成了這些結果。</p>
     </section>`;
   }).join('') || '<p>尚無可核對的改善成果。</p>';
-  if (!data.fees?.length) return results;
-  return results + `<section class="card"><h3>本工作計費紀錄</h3><ul>${data.fees.map(row => {
-    const valid = (Number.isSafeInteger(row.amount_minor_units) ||
-      (text(row.amount_minor_units) && /^-?\d+$/.test(row.amount_minor_units))) && text(row.currency);
-    return `<li>${esc(row.usage_kind)}　${valid ? esc(row.amount_minor_units) + ' ' + esc(row.currency) +
-      '（最小單位）　' + esc(row.currency_scale_ref ?? '量尺待查核') : '金額待查核'}</li>`;
-  }).join('')}</ul></section>`;
+  return results;
 }
-
-const taskStates = { UNKNOWN: '結果未知，先查原操作', WAITING: '等待處理', EXECUTING: '執行中',
-  VERIFYING: '查核中', FAILED: '未成功', DONE: '已完成', CANCELLED: '已取消', PARTIAL: '部分完成',
-  PENDING: '等待外部回覆', SUCCEEDED: '已收到成功結果' };
 
 export const RECOVERY_ACTION = { reconcile: '查核原操作結果', resend: '依目前授權補送原通知' };
 
 export function renderSupport({ data, actions }, { esc, deadline, notifications, refunds }, receipt) {
   const summary = row => `<p>工作 ${esc(row.work_id)}　分項 ${esc(row.task_id)}</p>
-    <p>${esc(row.operation)}　${esc(taskStates[row.status] ?? row.status)}</p>`;
+    <p>${esc(TASK_OPERATION[row.operation] ?? row.operation)}　${esc(TASK_STATUS[row.status] ?? row.status)}</p>`;
   if (data.task_id) return `<section class="card">${summary(data)}
+    ${data.source
+      ? `<p>原來源帳號　${esc(data.source.account_id)}　環境　${esc(ENVIRONMENT[data.source.environment] ?? data.source.environment)}</p>`
+      : '<p>原來源帳號　待查</p>'}
     <h3>原操作查核</h3>
     ${data.attempts.length ? `<ol>${data.attempts.map(row => `
-      <li>第 ${row.attempt_no} 次　${esc(row.attempt_kind)}　${row.outcome === null ? '尚未收到回報' :
-        esc(taskStates[row.outcome] ?? row.outcome) + '　' + deadline(row.observed_at)}</li>`).join('')}</ol>` : '<p>尚無可核對的執行紀錄。</p>'}
+      <li>第 ${row.attempt_no} 次　${esc(ATTEMPT_KIND[row.attempt_kind] ?? row.attempt_kind)}　${row.outcome === null ? '尚未收到回報' :
+        esc(OUTCOME[row.outcome] ?? row.outcome) + '　' + deadline(row.observed_at)}</li>`).join('')}</ol>` : '<p>尚無可核對的執行紀錄。</p>'}
     ${receipt?.task_id === data.task_id && receipt.work_id === data.work_id ?
       '<p role="status">已查回原操作，執行與送達結果以最新紀錄為準。</p>' : ''}
     ${actions.includes('reconcile') ? '<p>只查核原操作，不重新送出訂位、退款、發布或通知。</p>' : ''}
@@ -648,7 +682,7 @@ export function renderSupport({ data, actions }, { esc, deadline, notifications,
     ${actions.map(action => `<button data-act="${action}" data-item="${esc(data.task_id)}"
       id="${action}-${esc(data.task_id)}">${RECOVERY_ACTION[action]}</button>`).join('')}
     <button data-act="open-work" data-item="${esc(data.work_id)}" id="open-work-${esc(data.work_id)}">開啟原工作</button>
-  </section>`;
+  </section>${renderFees(data.fees, esc)}`;
   if (!data.items.length) return '<p>目前沒有待查核的工作。</p>';
   return data.items.map(row => `<section class="card">${summary(row)}
     ${row.notification ? `<p>通知　${esc(notifications[row.notification] ?? row.notification)}</p>` : ''}
@@ -662,7 +696,7 @@ export function renderSupport({ data, actions }, { esc, deadline, notifications,
 
 export function renderSupportSession({ phase, receipt, actions }, { esc, deadline }) {
   return `<h2 id="store-heading" tabindex="-1">單次連線查閱</h2>
-    ${phase === 'RECEIVED' ? `<p role="status">查閱已結束。渠道 ${esc(receipt.channel)}　查核時間 ${deadline(receipt.checked_at)}</p>` :
+    ${phase === 'RECEIVED' ? `<p role="status">查閱已結束。渠道 ${esc(receipt.channel)}　查核時間 ${receipt.checked_at === null ? '尚無查核紀錄' : deadline(receipt.checked_at)}</p>` :
       actions.includes('inspect') ? `<label for="approval-id">一次性支援核准編號</label>
         <input id="approval-id" type="password" autocomplete="off">
         <p id="store-error" tabindex="-1" role="alert"></p>

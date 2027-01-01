@@ -27,7 +27,10 @@ import {
 } from './forms.mjs';
 import { MEMBER_ROLE, STORE_CONFIRM as MERCHANT_CONFIRM, renderMembers, renderConnections, renderRules } from './merchant.mjs';
 import { onboardingChange, renderOnboarding } from './onboarding.mjs';
-import { RECOVERY_ACTION, improvementTerms, renderImprovementResults, renderMetrics, renderSupport, renderSupportSession, reportPeriod } from './operations.mjs';
+import {
+  ATTEMPT_KIND, ENVIRONMENT, OUTCOME, RECOVERY_ACTION, TASK_OPERATION, TASK_STATUS,
+  improvementTerms, renderFees, renderImprovementResults, renderMetrics, renderSupport, renderSupportSession, reportPeriod,
+} from './operations.mjs';
 import { Interaction, isWorkLease } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -588,19 +591,7 @@ function workStatus(work) {
   return WORK_STATUS[work.status] ?? work.status;
 }
 
-const TASK_STATUS = {
-  NEW: '尚未開始', VALIDATING: '檢查中', READY: '待執行', EXECUTING: '執行中', WAITING: '已受理，等待外部處理',
-  VERIFYING: '驗證中', UNKNOWN: '結果未知，先查核原操作', DONE: '已核對', FAILED: '未成功',
-  CANCELLED: '已取消', PARTIAL: '部分完成',
-};
-const TASK_OPERATION = {
-  'publication.update': '發布變更', 'publication.read': '查核發布', 'notification.send': '派送通知',
-  'booking.create': '建立訂位', 'booking.cancel': '取消訂位', 'refund.create': '原路退款',
-};
-const ATTEMPT_KIND = { DISPATCH: '送出', RECONCILE: '查回', VERIFY: '驗證' };
-const OUTCOME = { SUCCEEDED: '成功', FAILED: '未成功', UNKNOWN: '結果未知', PENDING: '已受理，等待外部處理' };
 const ACTOR = { AI_AGENT: '助理', EMPLOYEE: '商家人員', HUMAN_MERCHANT: '商家人員', SYSTEM: '系統', CUSTOMER: '旅客', PARTNER: '合作渠道' };
-const ENVIRONMENT = { SANDBOX: '測試環境', MOCK: '模擬環境', PRODUCTION: '正式環境' };
 const actorLabel = actor => esc(ACTOR[actor?.actor_kind] ?? actor?.actor_kind ?? '尚未指定');
 
 function channelProgress(data) {
@@ -989,7 +980,7 @@ function renderWork({ actions, context, data, pending, route, canRetry }, notice
       id="open-thread-${esc(id)}">查看相關對話 ${esc(id)}</button>`).join('')}
     ${workNotifications(route)}
   </section>${followup ?? ''}${renderProgress(data, actions)}${renderComplaint(data.complaints?.[0], actions, true)}
-    ${renderImprovementResults(data, { esc, deadline }, actions)}` : ''}
+    ${renderImprovementResults(data, { esc, deadline }, actions)}${renderFees(data.fees, esc)}` : ''}
   ${actions.includes('input') ? `<section class="card">
     <h3>補齊發布素材</h3>
     <label for="work-asset-ref">素材參考</label>
