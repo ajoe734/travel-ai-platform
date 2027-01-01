@@ -1,8 +1,8 @@
 import { memberSettings, channelConnections, rulesView, overlappingRules } from './merchant.mjs';
-import { onboardingView } from './onboarding.mjs';
+import { onboardingReceipt, onboardingView } from './onboarding.mjs';
 import {
   ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
-  currentQuote, fields, identifier, instant, object, reviewable, scheduleCommands, storeChange, text,
+  DOCUMENT_ACTIONS, currentQuote, fields, identifier, instant, object, scheduleCommands, storeChange, storeChangeAllowed, text,
   travelerMessageAction, validate,
 } from './forms.mjs';
 
@@ -421,6 +421,22 @@ export function application(fetchSession, domains = {}) {
   const scoped = context => (path, body, headers = {}, options = {}) => send(path, body,
     context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers, options);
 
+  // 撤回後 READ 會失效。只在這次登入與店家保留曾經送出的目標，供同渠道同版重播，絕不保存理由。
+  const withdrawals = new WeakMap();
+  function events(context, channel, revision) {
+    if (!withdrawals.has(context)) withdrawals.set(context, new Map());
+    const history = withdrawals.get(context);
+    const scope = JSON.stringify([context.tenant_id, context.actor_id, context.store_snapshot, channel, revision]);
+    if (!history.has(scope)) history.set(scope, new Map());
+    return history.get(scope);
+  }
+
+  async function readOnboarding(context, channel) {
+    const data = await scoped(context)('onboarding?channel=' + segment(channel));
+    return onboardingView(context, data, channel, context.capabilities.includes('workbench:write'),
+      events(context, channel, data.revision).values());
+  }
+
   return {
     async context(current, selection_id) {
       if (current === undefined) return verifiedStore(await send('context'));
@@ -664,14 +680,13 @@ export function application(fetchSession, domains = {}) {
           check(text(channel) && channel !== '*', 'UNSUPPORTED_FILTER');
           check(availableView(context, group), 'CAPABILITY_UNAVAILABLE');
           try {
-            data = await request('onboarding?channel=' + segment(channel));
+            return await readOnboarding(context, channel);
           } catch (error) {
             if (error.status !== 422) throw error;
             return { view_state: 'UNAVAILABLE', actions: [], data: {
               code: error.code ?? 'CAPABILITY_UNAVAILABLE', detail: error.detail ?? '目前無法使用導入服務。',
             } };
           }
-          return onboardingView(context, data, channel, canWrite);
         }
         default: throw { code: 'CAPABILITY_UNAVAILABLE' };
       }
@@ -855,11 +870,28 @@ export function application(fetchSession, domains = {}) {
         check(availableView(context, route.group), 'CAPABILITY_UNAVAILABLE');
         validate(route.group, action, body);
         check(text(key) && command.version === String(body.expected_revision) &&
+          route.id === undefined && Object.keys(route.query ?? {}).every(k => k === 'channel') &&
           (route.query?.channel ?? 'DIRECT') === body.channel, 'STALE_FORM');
-        const result = await request('onboarding/commands', body, headers);
-        check(result.revision === body.expected_revision + 1 && object(result.detail) &&
-          reviewable(result.detail, context.tenant_id), 'INVALID_RESPONSE');
-        return result;
+        if (DOCUMENT_ACTIONS.includes(body.action)) {
+          // 文件換版、撤權不一定改動導入版次。寫入前再讀一次，直接呼叫 command 也要核對。
+          try {
+            const current = await readOnboarding(context, body.channel);
+            check(storeChangeAllowed('onboarding', current.data, action, body), 'STALE_FORM');
+          } catch (error) {
+            // GET 沒有發出變更，不應產生「寫入結果未知」或允許重送。
+            throw Object.assign(error, { notSubmitted: true });
+          }
+        }
+        const withdrawal = body.action === 'WITHDRAW_SOURCE';
+        const history = withdrawal && events(context, body.channel, body.expected_revision);
+        if (withdrawal) history.set(body.args.source_id, fields(body.args, ['source_id', 'revision']));
+        try {
+          const result = await request('onboarding/commands', body, headers);
+          return onboardingReceipt(result, body, context.tenant_id);
+        } catch (error) {
+          if (withdrawal && error.status < 500 && error.status !== 408) history.delete(body.args.source_id);
+          throw error;
+        }
       }
       if (action === 'propose') {
         validate(route.group, action, body);

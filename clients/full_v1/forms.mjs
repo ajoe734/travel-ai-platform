@@ -132,6 +132,7 @@ export function reviewable(value, tenant) {
     !/(?:^|_)(?:secret|token|nonce|password|credentials?|api_key)(?:_|$)/i.test(key) && reviewable(item, tenant));
 }
 
+export const DOCUMENT_CHANNELS = ['LINE', 'WEB', 'EMAIL', 'VOICE'];
 export const DOCUMENT_ACTIONS = ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE'];
 export const documentTarget = row => identifier(row?.source_id) && Number.isSafeInteger(row.revision) && row.revision > 0;
 export const sameDocument = (row, target) => row.source_id === target?.source_id && row.revision === target.revision;
@@ -285,7 +286,7 @@ export function validate(group, action, body) {
     check(ONBOARDING_ACTIONS.includes(body.action), 'action');
     if (DOCUMENT_ACTIONS.includes(body.action)) {
       const withdraw = body.action === 'WITHDRAW_SOURCE';
-      check(body.expected_revision > 0 && ['LINE', 'WEB', 'EMAIL', 'VOICE'].includes(body.channel) &&
+      check(body.expected_revision > 0 && DOCUMENT_CHANNELS.includes(body.channel) &&
         documentTarget(body.args) && Object.keys(body.args).length === (withdraw ? 3 : 2) &&
         (!withdraw || bounded(body.args.reason, 1, 4000)), 'INVALID_REQUEST');
     }

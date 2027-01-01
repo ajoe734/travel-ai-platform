@@ -1,6 +1,6 @@
 // 原工作台的導入內容。畫面依目前據點、渠道和版本組裝命令，資料與批准仍由服務端核對。
 import {
-  DOCUMENT_ACTIONS, ONBOARDING_NON_TEXT_FIELDS, check, documentTarget, identifier, instant, object,
+  DOCUMENT_ACTIONS, DOCUMENT_CHANNELS, ONBOARDING_NON_TEXT_FIELDS, check, documentTarget, identifier, instant, object,
   reviewable, sameDocument, text,
 } from './forms.mjs';
 
@@ -110,10 +110,92 @@ export function onboardingView(context, data, channel, writable, withdrawals = [
       Object.hasOwn(READ, s.state) && distinct(s.fields) && distinct(s.operations)), 'INVALID_SOURCE');
   }
   const managed = !context.capabilities.includes('journeys:offline');
-  const targets = !empty && managed && ['LINE', 'WEB', 'EMAIL', 'VOICE'].includes(channel)
+  const targets = !empty && managed && DOCUMENT_CHANNELS.includes(channel)
     ? documentTargets(data, withdrawals) : [];
   return { data: { ...data, documentTargets: targets }, version: String(revision), view_state: empty ? 'EMPTY' : 'READY',
     actions: writable ? ['onboard'] : [] };
+}
+
+const INDEX = { PENDING: '等待索引', LAGGING: '索引尚未同步', INDEXED: '已索引', FAILED: '索引失敗',
+  WITHDRAW_PENDING: '已停止檢索，等待遠端刪除', DELETED: '已撤回，平台已記錄刪除' };
+const BANK = { ONBOARDING_NOT_STARTED: '尚未開始導入', NO_ELIGIBLE_SOURCE: '沒有適用來源',
+  SOURCE_TEXT_UNAVAILABLE: '原文缺件', MODEL_FAILED: '出題或標註失敗', STALE: '來源已變更',
+  FROZEN: '已建立題庫版本', UNCHANGED: '沒有變更', MEASURED: '已量測', INCOMPLETE: '量測缺件',
+  NO_BANK: '尚無題庫', REFRESH_REQUIRED: '需要更新題庫' };
+const only = (row, keys) => object(row) && Object.keys(row).every(key => keys.includes(key));
+const valid = condition => check(condition, 'INVALID_RESPONSE');
+
+function checkBank(source) {
+  const change = source.index_change;
+  if (Object.hasOwn(source, 'index_change_error')) {
+    valid(change === null && text(source.index_change_error));
+    return;
+  }
+  valid(only(change, ['bank_id', 'status', 'retryable', 'refresh_status', 'measurement']) &&
+    Object.hasOwn(BANK, change.status) && typeof change.retryable === 'boolean');
+  const { status, bank_id, refresh_status, measurement: m } = change;
+  if (status === 'ONBOARDING_NOT_STARTED') {
+    valid(bank_id === null && refresh_status === null && m === null && change.retryable);
+    return;
+  }
+  valid(identifier(bank_id));
+  if (m === null) {
+    valid(status === refresh_status && ['NO_ELIGIBLE_SOURCE', 'STALE', 'SOURCE_TEXT_UNAVAILABLE', 'MODEL_FAILED'].includes(status)
+      && change.retryable === (status !== 'NO_ELIGIBLE_SOURCE'));
+    return;
+  }
+  valid(only(m, ['status', 'run_id', 'measured', 'incomplete', 'errors', 'retryable']) &&
+    ['FROZEN', 'UNCHANGED'].includes(refresh_status) &&
+    ['UNCHANGED', 'MEASURED', 'INCOMPLETE', 'STALE', 'NO_BANK', 'REFRESH_REQUIRED'].includes(m.status) &&
+    status === (m.status === 'UNCHANGED' ? refresh_status : m.status) &&
+    m.run_id === `question-bank:${bank_id}:${source.source_id}:r${source.revision}` &&
+    Array.isArray(m.measured) && Array.isArray(m.incomplete) && distinct(m.errors) &&
+    distinct([...m.measured, ...m.incomplete]) && [...m.measured, ...m.incomplete].every(identifier) &&
+    (m.status === 'INCOMPLETE') === Boolean(m.incomplete.length) &&
+    (m.status === 'MEASURED' ? m.measured.length > 0 : m.status === 'INCOMPLETE' || !m.measured.length) &&
+    m.retryable === ['INCOMPLETE', 'STALE', 'REFRESH_REQUIRED'].includes(m.status) && (!m.retryable || change.retryable));
+}
+
+// _dispatch_document 只回傳已公開的分項。重播不會帶出原始對帳或刪除的 retryable。
+function checkDocument(source, action, target) {
+  valid(only(source, ['source_id', 'revision', 'index_state', 'status', 'retryable', 'index_change', 'index_change_error']) &&
+    documentTarget(source) && (!target || sameDocument(source, target)) && Object.hasOwn(INDEX, source.index_state));
+  const { index_state: state, status, retryable } = source;
+  const withdrawn = ['DELETED', 'WITHDRAW_PENDING'].includes(state);
+  if (action === 'RECONCILE_SOURCE') {
+    valid(['SUCCEEDED', 'UNKNOWN', 'FAILED', 'SKIPPED_WITHDRAWN'].includes(status) && typeof retryable === 'boolean' &&
+      (!withdrawn || status === 'SKIPPED_WITHDRAWN') && (status !== 'UNKNOWN' || retryable));
+    if (state !== 'INDEXED' || status === 'SKIPPED_WITHDRAWN') {
+      valid(source.index_change === undefined && source.index_change_error === undefined);
+      return;
+    }
+    valid(status === 'SUCCEEDED' && !retryable);
+  } else if (action === 'WITHDRAW_SOURCE') {
+    valid(withdrawn && status === undefined && (retryable === undefined || typeof retryable === 'boolean') &&
+      (state !== 'DELETED' || !retryable));
+  } else if (status === 'NOT_ELIGIBLE') {
+    valid(!withdrawn && state !== 'INDEXED' && retryable === false && source.index_change === null &&
+      source.index_change_error === undefined);
+    return;
+  } else {
+    valid((withdrawn || state === 'INDEXED') && status === undefined && retryable === undefined);
+  }
+  checkBank(source);
+}
+
+export function onboardingReceipt(result, body, tenant) {
+  valid(reviewable(result, tenant));
+  if (DOCUMENT_ACTIONS.includes(body.action)) {
+    valid(only(result, ['revision', 'source']) && result.revision === body.expected_revision);
+    checkDocument(result.source, body.action, body.args);
+  } else {
+    valid(result.revision === body.expected_revision + 1 && object(result.detail) && result.source === undefined);
+    if (result.question_bank_refresh !== undefined) {
+      valid(Array.isArray(result.question_bank_refresh));
+      for (const row of result.question_bank_refresh) checkDocument(row, 'REPLAY_SOURCE');
+    }
+  }
+  return result;
 }
 
 const tick = (id, label) => `<label class="choice"><input type="checkbox" id="${id}">${label}</label>`;
