@@ -97,7 +97,7 @@ const test = base.extend({
         testInfo.annotations.push({ type: 'database', description: `成員 ${facts.members.length}、` +
           `發布 ${JSON.stringify(facts.channel_access)}、核准 ${facts.approvals.length}、` +
           `規則控制 ${facts.rule_controls.length}、通知同意事件 ${facts.notification_events.length}` });
-        await testInfo.attach('merchant-controls.json', { body: JSON.stringify(facts, null, 1), contentType: 'application/json' });
+        await testInfo.attach(facts.documents ? 'merchant-documents.json' : 'merchant-controls.json', { body: JSON.stringify(facts, null, 1), contentType: 'application/json' });
         const log = await host.close();
         if (log.trim()) await testInfo.attach('api_server.log', { body: log, contentType: 'text/plain' });
         continue;
@@ -1222,7 +1222,7 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).toContainText('裝備');
   await expect(app(page)).toContainText('證照');
   await expect(app(page)).toContainText('桌位');
-  await expect(app(page)).toContainText('尚未組裝受管來源與題庫');
+  await expect(app(page)).toContainText('此渠道不支援受管文件操作');
   await expect(app(page)).toContainText('銷售　海風旅行社');
   await expect(app(page)).toContainText('履約　珊瑚潛水社');
   await expect(app(page)).toContainText('收款　海風旅行社');
@@ -1242,6 +1242,12 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).toContainText('LINE · 第 1 版');
   const lineStarted = await latestJson(sent, 'GET', '/v1/onboarding');
   expect(lineStarted.channel).toBe('LINE');
+  await expect(app(page)).toContainText('此渠道沒有可核對的文件來源識別');
+  await expect(page.locator('#onboard-RECONCILE_SOURCE-0, #onboard-WITHDRAW_SOURCE-0')).toHaveCount(0);
+  const unbound = await apiCall(page, 'POST', '/v1/onboarding/commands', snap1, {
+    action: 'REPLAY_SOURCE', channel: 'LINE', expected_revision: 1, args: { source_id: host.source, revision: 1 },
+  }, randomUUID());
+  expect(unbound).toMatchObject({ status: 422, json: { code: 'CAPABILITY_UNAVAILABLE' } });
   for (const field of ['faq', 'equipment', 'certification', 'table_availability', 'seller']) {
     expect(lineStarted.work).toContain(field);
   }
@@ -1385,7 +1391,139 @@ async function merchantControls({ open, signIn }, touch) {
   await press(merchant, 'logout-btn');
   await cleared(page, host, ['fixture:terms', 'provider-a', 'provider-b', 'doc-a', 'doc-b',
     '海風旅行社', '珊瑚潛水社', '甲車行', '乙車行', '店內規範第一版']);
+
+  await test.step('受管文件對帳、題庫補測與撤回遺失回應', () => merchantDocuments({
+    open, signIn, touch, input, press, check, latestSnapshot, latestJson, apiCall,
+  }));
 }
+
+async function merchantDocuments({ open, signIn, touch, input, press, check, latestSnapshot, latestJson, apiCall }) {
+  const host = await open({ kind: 'documents' });
+  const path = '/v1/onboarding/commands';
+  const enter = async token => {
+    const user = await signIn(host, token);
+    if (touch) await watchTouch(user.page);
+    await input(user.page, 'login-owner', token);
+    await press(user, 'login-btn');
+    await press(user, 'open-onboarding-btn');
+    await expect(user.page.locator('#onboard-channel')).toHaveValue('DIRECT');
+    await user.page.locator('#onboard-channel').fill('');
+    await input(user.page, 'onboard-channel', 'LINE');
+    await press(user, 'load-channel-btn');
+    await expect(app(user.page)).toContainText('目前渠道　LINE');
+    return user;
+  };
+  const user = await enter('merchant');
+  const { page, sent, posts } = user;
+  const snap = await latestSnapshot(sent);
+  await check(page, 'service-lodging');
+  await check(page, 'work-faq');
+  await press(user, 'onboard-START');
+  await expect(app(page)).toContainText('已儲存第 1 版導入紀錄');
+  await expect(app(page)).toContainText('07:00 至 10:00');
+  const view = await latestJson(sent, 'GET', '/v1/onboarding');
+  const [citation] = view.answers.find(a => a.predicate === 'breakfast').sources;
+  expect(citation).toMatchObject({ version: 1, kind: 'DOCUMENT', purpose: 'guest_terms' });
+  expect(view.sources).toContainEqual(expect.objectContaining({ ref: citation.ref, version: 'rev-1' }));
+  const target = { source_id: citation.ref, revision: citation.version };
+  const body = { action: 'RECONCILE_SOURCE', channel: 'LINE', expected_revision: 1, args: target };
+  const reader = await enter('reader');
+  await expect(app(reader.page)).toContainText(citation.ref);
+  await expect(reader.page.locator('[data-act="onboard"]')).toHaveCount(0);
+  expect((await apiCall(reader.page, 'POST', path, await latestSnapshot(reader.sent), body, randomUUID())).status).toBe(403);
+  const start = { action: 'START', channel: 'WEB', expected_revision: 0, args: { services: ['lodging'], work: ['faq'] } };
+  expect((await apiCall(page, 'POST', path, snap, start, randomUUID())).status).toBe(200);
+  for (const [patch, status] of [
+    [{ channel: 'WEB' }, 403], [{ expected_revision: 0 }, 400],
+    [{ args: { ...target, revision: '1' } }, 400], [{ args: { ...target, revision: 2 } }, 403],
+    [{ action: 'WITHDRAW_SOURCE' }, 400],
+  ]) {
+    expect((await apiCall(page, 'POST', path, snap, { ...body, ...patch }, randomUUID())).status).toBe(status);
+  }
+  expect((await host.facts()).ingestion).toEqual([]);
+  const offset = sent.length;
+  await press(user, 'onboard-RECONCILE_SOURCE-0');
+  await expect(app(page)).toContainText('已索引');
+  await expect(app(page)).toContainText('量測缺件');
+  await expect(app(page)).toContainText('待補測 1 題');
+  expect(posts('commands').at(-1).body).toEqual(body);
+  const indexed = await latestJson(sent, 'POST', path);
+  expect(indexed).toMatchObject({ revision: 1, source: { ...target, index_state: 'INDEXED',
+    index_change: { status: 'INCOMPLETE', retryable: true } } });
+  const missing = indexed.source.index_change.measurement.incomplete;
+  expect(missing).toHaveLength(1);
+  await press(user, 'onboard-REPLAY_SOURCE-0');
+  await expect(app(page)).toContainText('本次量測 1 題，待補測 0 題');
+  const replay = await latestJson(sent, 'POST', path);
+  expect(replay.source.index_change.measurement.measured).toEqual(missing);
+  expect((await host.facts()).measured[1]).toEqual(missing);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  if (!touch) {
+    await page.setViewportSize({ width: 320, height: 568 });
+    await page.locator('#onboard-REPLAY_SOURCE-0').press('Tab');
+    await expect(page.locator('#withdraw-reason-0')).toBeFocused();
+    await page.keyboard.press('Tab');
+    await expect(page.locator('#onboard-WITHDRAW_SOURCE-0')).toBeFocused();
+  }
+  await press(user, 'onboard-WITHDRAW_SOURCE-0');
+  await expect(page.locator('#store-error')).toBeFocused();
+  await expect(page.locator('#store-error')).toHaveText('請填寫撤回理由。');
+  const reason = '早餐公告停止適用';
+  await input(page, 'withdraw-reason-0', reason);
+  await host.send('cut', { action: 'commands' });
+  await press(user, 'onboard-WITHDRAW_SOURCE-0');
+  await expect(page.locator('#check-source-btn')).toBeVisible();
+  await expect(app(page)).toContainText('操作結果未知');
+  await expect(app(page)).not.toContainText('07:00 至 10:00');
+  await expect(page.locator('#onboard-WITHDRAW_SOURCE-0, #resend-store-btn')).toHaveCount(0);
+  await press(user, 'check-source-btn');
+  await expect(app(page)).toContainText('已撤回，平台已記錄刪除');
+  await expect(app(page)).toContainText('題庫事件　沒有變更');
+  await expect(page.locator('#check-source-btn, #withdraw-reason-0')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  const calls = sent.slice(offset).filter(c => c.path.startsWith('/v1/onboarding'));
+  expect(calls.map(c => c.method)).toEqual(Array(4).fill(['GET', 'POST', 'GET']).flat());
+  expect(calls.every(c => c.request.headers()['x-store-snapshot'] === snap)).toBe(true);
+  const replayBody = { ...body, action: 'REPLAY_SOURCE' };
+  expect(calls.filter(c => c.method === 'POST').map(c => c.body)).toEqual([
+    body, replayBody, { ...body, action: 'WITHDRAW_SOURCE', args: { ...target, reason } }, replayBody,
+  ]);
+  const final = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(final.revision).toBe(1);
+  expect(final.answers).toEqual([]);
+  expect((await latestJson(sent, 'POST', path)).source).toMatchObject({
+    ...target, index_state: 'DELETED', index_change: { status: 'UNCHANGED', retryable: false },
+  });
+  await test.info().attach('source-event-320.png', {
+    body: await page.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png',
+  });
+
+  await press(user, 'back-btn');
+  await page.selectOption('#store-choice', { label: '南店' });
+  await press(user, 'switch-store-btn');
+  await expect(app(page)).toContainText('南店');
+  const south = await latestSnapshot(sent);
+  expect(south).not.toBe(snap);
+  expect((await apiCall(page, 'POST', path, south, { ...start, channel: 'LINE' }, randomUUID())).status).toBe(200);
+  expect((await apiCall(page, 'POST', path, south, replayBody, randomUUID())).status).toBe(403);
+  await expect(app(page)).not.toContainText(citation.ref);
+  await host.send('revoke_membership');
+  await press(reader, 'recheck-btn');
+  await expect(reader.page.locator('#login-btn')).toBeVisible();
+  await cleared(reader.page, host, [citation.ref, reason, '07:00 至 10:00']);
+
+  const facts = await host.facts();
+  expect(facts.documents).toEqual([[target.source_id, 1, 'DELETED', true]]);
+  expect(facts.withdrawals).toBe(1);
+  expect(facts.ingestion).toEqual(['GET', 'PATCH', 'DELETE', 'GET']);
+  expect(facts.onboarding_revisions).toEqual([['LINE', 1, 'START'], ['WEB', 1, 'START']]);
+  expect(facts.frozen_kinds[0]).toContain('ANSWERABLE');
+  expect(facts.frozen_kinds[1]).toEqual(['WITHDRAWN']);
+  const measurement = ['QUESTION_BANK_MEASURE_START', 'QUESTION_BANK_MEASURE_RESULT'];
+  expect(facts.bank_events).toEqual(['QUESTION_BANK_FREEZE', ...measurement, ...measurement,
+    'QUESTION_BANK_FREEZE', ...measurement]);
+}
+
 
 test('CUT-REPLY 回覆或決定提交後中斷，只查核原操作', async ({ open, signIn }) => {
   const host = await open();

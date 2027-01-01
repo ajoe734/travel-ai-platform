@@ -132,9 +132,17 @@ export function reviewable(value, tenant) {
     !/(?:^|_)(?:secret|token|nonce|password|credentials?|api_key)(?:_|$)/i.test(key) && reviewable(item, tenant));
 }
 
+export const DOCUMENT_CHANNELS = ['LINE', 'WEB', 'EMAIL', 'VOICE'];
+export const DOCUMENT_ACTIONS = ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE'];
+// 只有本機送出前檢查能設定這個記號。伺服器錯誤的 JSON 欄位不能排除寫入結果未知。
+export const DOCUMENT_NOT_SUBMITTED = Symbol('documentNotSubmitted');
+export const documentTarget = row => identifier(row?.source_id) && Number.isSafeInteger(row.revision) && row.revision > 0;
+export const sameDocument = (row, target) => row.source_id === target?.source_id && row.revision === target.revision;
+
 export const ONBOARDING_ACTIONS = [
   'START', 'ADVANCE', 'SOURCE', 'UNDERSTAND', 'SELECT', 'CONFIRM', 'REHEARSE',
   'POLICY', 'WITHDRAW', 'ENABLE', 'PAUSE', 'CONFIRM_VERTICAL', 'SYNC_VERTICAL',
+  ...DOCUMENT_ACTIONS,
 ];
 
 export const ONBOARDING_NON_TEXT_FIELDS = new Set([
@@ -152,7 +160,9 @@ export function storeChangeAllowed(group, data, action, body) {
   if (group === 'onboarding') {
     return action === 'onboard' && Number.isSafeInteger(data?.revision) &&
       data.revision === body.expected_revision &&
-      (data.channel === undefined || data.channel === body.channel);
+      (data.channel === undefined || data.channel === body.channel) &&
+      (!DOCUMENT_ACTIONS.includes(body.action) || data.documentTargets?.some(row =>
+        sameDocument(row, body.args) && (!row.replayOnly || body.action === 'REPLAY_SOURCE')));
   }
   if (group === 'rules') {
     const row = data.rules.find(r => r.rule === body.rule && r.version === body.expected_version);
@@ -276,6 +286,12 @@ export function validate(group, action, body) {
     check(Object.keys(body).every(k => ['action', 'channel', 'expected_revision', 'args'].includes(k)), 'INVALID_REQUEST');
     check(body.channel !== '*', 'channel');
     check(ONBOARDING_ACTIONS.includes(body.action), 'action');
+    if (DOCUMENT_ACTIONS.includes(body.action)) {
+      const withdraw = body.action === 'WITHDRAW_SOURCE';
+      check(body.expected_revision > 0 && DOCUMENT_CHANNELS.includes(body.channel) &&
+        documentTarget(body.args) && Object.keys(body.args).length === (withdraw ? 3 : 2) &&
+        (!withdraw || bounded(body.args.reason, 1, 4000)), 'INVALID_REQUEST');
+    }
     if (body.action === 'CONFIRM') {
       check(text(body.args?.field) && !ONBOARDING_NON_TEXT_FIELDS.has(body.args.field), 'INVALID_REQUEST');
     }

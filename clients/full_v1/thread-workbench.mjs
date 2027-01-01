@@ -21,7 +21,7 @@
 // 核實原事件後以 Interaction.forget() 解除該鍵。
 import { application, availableView, revisionCard, transferable, WORK_SEARCH } from './application.mjs';
 import {
-  TRAVELER_MESSAGE_ACTIONS,
+  DOCUMENT_ACTIONS, TRAVELER_MESSAGE_ACTIONS,
   activeMember, canMarkNotification, canReopen, complaintAction, currentQuote, identifier,
   reportReference, scheduleCommands, storeChangeAllowed, text, travelerMessageAction, validate,
 } from './forms.mjs';
@@ -1366,7 +1366,7 @@ function renderStore(state, receipt) {
       '收到交接紀錄，但目前成員權限與這次變更不符。請核對下方名冊。' : '已套用變更，'}已交接 ${assigned.length} 件工作。 ${assigned.map(esc).join('、')}</p>` : ''}
     ${route.group === 'connection' && receipt?.revision ? `<p role="status">已記錄第 ${receipt.revision} 版發布設定，請核對下方最新狀態。</p>` : ''}
     ${state.previousChange ? '<p role="alert">設定或權限已變更，無法從最新狀態判定上次操作是否生效。請核對目前資料。</p>' : ''}
-    ${pending ? `<p class="notice" role="alert">上次操作結果未知。已重新查核原設定，請先核對下方內容。</p>
+    ${pending && !DOCUMENT_ACTIONS.includes(pending.body.action) ? `<p class="notice" role="alert">上次操作結果未知。已重新查核原設定，請先核對下方內容。</p>
       ${state.canRetry ? `<p>${route.group === 'rules' && pending.action === 'pause' ? '暫停此規則' : STORE_CONFIRM[pending.action]}
         ${esc(pending.body.member ?? pending.body.account_id ?? pending.body.rule ?? pending.body.range ?? pending.body.action)}
         ${MEMBER_ROLE[pending.body.change] ?? ''}</p>
@@ -1442,6 +1442,10 @@ function renderError(state) {
     state.route?.group === 'travelerWork' ? '對話已更新，請重新查核接手進度。' :
     '報價或訂單已更新，請返回原行程重新核對。' : '目前無法讀取這筆行程，請核對工作編號與可用權限。') :
     store ? (state.error?.code === 'VERSION_CONFLICT' ? '據點資料已變更，請重新查核目前設定。' :
+      state.route?.group === 'onboarding' && state.error?.code === 'INVALID_ANSWER' ?
+        '無法核對導入答案與引用。請檢查來源識別（source_id）、整數修訂號（revision）和引用內容。' :
+      state.route?.group === 'onboarding' && state.error?.code === 'STALE_FORM' ?
+        '導入版本、文件修訂或授權已變更，請重新查核。' :
       state.route?.group === 'onboarding' &&
         ['INVALID_REQUEST', 'CAPABILITY_UNAVAILABLE'].includes(state.error?.code) && state.error?.detail ?
         esc(state.error.detail) : '目前無法使用此據點功能，請返回工作台或重新查核。') :
@@ -1699,6 +1703,10 @@ export function mount(doc, fetchSession) {
       root.innerHTML = renderStore(state, storeReceipt);
       if (field('onboard-channel')) field('onboard-channel').value = state.route.query?.channel ?? 'DIRECT';
       if (state.route.group === 'onboarding') {
+        state.data?.documentTargets?.forEach((_, i) => {
+          const reason = field('withdraw-reason-' + i);
+          if (reason) reason.value = '';
+        });
         Object.values(state.data?.verticals ?? {}).forEach((v, i) => {
           if (field('vertical-ok-' + i)) field('vertical-ok-' + i).checked = false;
           (v.conflicts ?? []).forEach((_, n) => {
@@ -2476,6 +2484,17 @@ export function mount(doc, fetchSession) {
         return field('store-error').focus();
       }
       return guarded(() => ui.open({ group: 'onboarding', query: { channel } }, undefined, { replace: true }));
+    }
+    if (act === 'check-source' && ui.state.canCheckSource) {
+      const { token, route } = ui.state;
+      if (field('onboard-channel')?.value?.trim() !== route.query?.channel) {
+        field('store-error').textContent = '請先讀取此渠道進度。';
+        return field('store-error').focus();
+      }
+      return guarded(async () => {
+        const received = await ui.checkSource(token);
+        if (ui.state.token === received && ui.state.phase === 'RECEIVED') return refreshStore(ui.state.receipt);
+      });
     }
     if (Object.hasOwn(STORE_VIEWS, ui.state.route?.group) &&
         (STORE_WRITES.includes(act) || act === 'resend-store')) return submitStore(act, item);

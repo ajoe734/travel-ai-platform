@@ -11,6 +11,29 @@ export function onboardingFixture() {
   };
 }
 
+// 來源顯示版號、Citation 修訂號、導入版本刻意不同。
+export const documentRef = { source_id: '42a2b133-7c55-4277-9ebb-6896fafa5939', revision: 7 };
+export function documentFixture() {
+  const base = onboardingFixture();
+  const observed_at = '2026-12-20T00:00:00Z', ref = documentRef.source_id;
+  return { ...base, channel: 'LINE', services: ['lodging'], work: ['faq'],
+    sources: [{ ref, version: 'r900', scope: base.scope, applies_to: 'LINE', observed_at,
+      fields: ['breakfast'], state: 'READ', operations: [] }],
+    answers: [{ service: '客房', field: 'faq', predicate: 'breakfast', state: 'CONFIRMED', value: '七點',
+      sources: [{ ref, version: 7, kind: 'DOCUMENT', purpose: 'guest_terms', observed_at }] }] };
+}
+
+export function sourceReceipt(index_state = 'INDEXED', status = 'MEASURED') {
+  const bank_id = '465dec48-cdc5-5a09-aad0-a0d83e0da046';
+  const missing = status === 'INCOMPLETE';
+  const measured = status === 'MEASURED' ? [crypto.randomUUID()] : [];
+  const incomplete = missing ? [crypto.randomUUID()] : [];
+  return { revision: 3, source: { ...documentRef, index_state,
+    index_change: { bank_id, status, retryable: missing, refresh_status: status === 'UNCHANGED' ? status : 'FROZEN',
+      measurement: { status, run_id: `question-bank:${bank_id}:${documentRef.source_id}:r7`,
+        measured, incomplete, retryable: missing, errors: missing ? ['TimeoutError'] : [] } } } };
+}
+
 export function fillProposal(x, proposal, localDue) {
   const { case_id, merchant_text, fields: f } = proposal;
   for (const [key, value] of Object.entries({

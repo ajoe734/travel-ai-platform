@@ -1153,7 +1153,7 @@ async function exerciseOnboarding({ mode }) {
   assert.equal(qByField.get('table_availability'), 'MISSING_LIVE_SOURCE');
   assert.ok(html().includes('業態草稿') && html().includes('可售房晚') && html().includes('報價') &&
     html().includes('裝備') && html().includes('證照') && html().includes('桌位'));
-  assert.match(html(), /尚未組裝受管來源與題庫/);
+  assert.match(html(), /此渠道不支援受管文件操作/);
   assert.match(html(), /<summary>服務規範 ·/);
   for (const label of ['可售房晚 ·', '報價 ·', '收款 ·', '履約 ·', '桌位 ·', '訂位 ·']) {
     assert.ok(!html().includes(`<summary>${label}`), `unexpected text setting: ${label}`);
