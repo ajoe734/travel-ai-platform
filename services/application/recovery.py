@@ -20,7 +20,7 @@ from services.organization.effective_scope import ResourceKind
 from services.publication import schedule, worker as publications
 from services.workbench.repository import parse_managed_publication_item_id
 from services.workbench.service import WorkbenchService
-from services.workbench.errors import VersionConflictError, WorkNotFoundError
+from services.workbench.errors import VersionConflictError, WorkNotFoundError, WorkPhaseMismatchError
 
 from .booking import BookingAuthority
 from .connection import connections
@@ -574,15 +574,23 @@ class ManagedWorkbench(WorkbenchService):
                 recovery.require(command.conn, work_id, write=True)
                 tasks = list_tasks_for_work(command.conn, tenant_id=tenant_id, work_id=work_id)
                 actions = [task for task in tasks if task["kind"] == "ACTION"]
-                if not actions or any(t["work_id"] != work_id or t["tenant_id"] != tenant_id or
-                                      t["operation"] not in ("publication.update", "publication.read") for t in actions):
+                if not actions:
+                    routes = None
+                elif any(t["work_id"] != work_id or t["tenant_id"] != tenant_id or
+                         t["operation"] not in ("publication.update", "publication.read") for t in actions):
                     raise VersionConflictError("找不到原發布分項")
-                routes = {_scheduled(t) for t in actions}
-                if len(routes) != 1:
-                    raise VersionConflictError("同一工作不可混用兩種發布途徑")
-                if self._threads.authorize(command.conn, context, work_id, "publication.tick") is not True:
-                    raise PermissionError
-                recovery.require(command.conn, work_id, write=True)
+                else:
+                    routes = {_scheduled(t) for t in actions}
+                    if len(routes) != 1:
+                        raise VersionConflictError("同一工作不可混用兩種發布途徑")
+                    if self._threads.authorize(command.conn, context, work_id, "publication.tick") is not True:
+                        raise PermissionError
+                    recovery.require(command.conn, work_id, write=True)
+            if routes is None:
+                work = self._repo.get_work(tenant_id, work_id)
+                if work and work.get("status") and work["status"] not in ("RUNNING", "WAITING_EXTERNAL", "VERIFYING"):
+                    raise WorkPhaseMismatchError(f"Work is {work['status']}, not RUNNING/WAITING_EXTERNAL")
+                raise VersionConflictError("找不到原發布分項")
             if True in routes:
                 if not self._store.selected_store:
                     raise PermissionError

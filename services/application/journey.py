@@ -116,9 +116,12 @@ def trace(conn, tenant, work_id):
                     WHERE tenant_id=%(tenant)s AND work_id=%(work)s ORDER BY id""")
     for task in tasks:
         audit = ops_repository.assemble_trace(conn, tenant_id=tenant, task_id=task["id"])
+        if audit is None:
+            raise WorkNotFoundError("查無原執行紀錄")
         task["observations"] = audit["attempt_observations"]
-    proposals = rows("""SELECT id,work_id,status,revision FROM change_proposal WHERE tenant_id=%(tenant)s
-                        AND case_id=%(case)s ORDER BY id""")
+    proposals = rows("""SELECT id,work_id,status,revision,cost_impact,shared_resource_impact
+                        FROM change_proposal WHERE tenant_id=%(tenant)s AND case_id=%(case)s
+                        AND work_id=%(work)s ORDER BY id""")
     for proposal in proposals:
         proposal["effect"] = review_improvement_effect(
             conn, tenant_id=tenant, proposal_id=proposal["id"], revision=proposal["revision"],
@@ -160,7 +163,8 @@ def trace(conn, tenant, work_id):
                       WHERE tenant_id=%(tenant)s AND case_id=%(case)s ORDER BY id"""),
         complaints=rows("""SELECT id,order_id,status,verification_state FROM complaint
                            WHERE tenant_id=%(tenant)s AND case_id=%(case)s ORDER BY id"""),
-        fees=rows("""SELECT id,usage_kind,amount_minor_units,currency,evidence->>'source_id' AS source_id
+        fees=rows("""SELECT id,usage_kind,amount_minor_units::text AS amount_minor_units,currency,currency_scale_ref,
+                     evidence->>'source_id' AS source_id
                      FROM business_fee_charge WHERE tenant_id=%(tenant)s AND
                      (business_key='result:WORK_COMPLETED:'||%(work)s::uuid::text OR business_key IN
                      (SELECT 'result:NOTIFICATION_DELIVERED:'||id::text FROM notification_condition

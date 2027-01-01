@@ -4,11 +4,14 @@ from datetime import datetime
 from connectors.idempotency import request_hash
 from connectors.types import CapabilityDescriptor, ConnectorMode, SideEffect, SupportLevel
 from db.repository import ops_repository as ops, publication_repository as publications
+from services.authorization.canonical_json import payload_hash
+from services.execution.policy import SENT_OPEN
 from services.execution.worker import _extract_connector_identity
 from services.onboarding.progress import CapabilityObservation
 from services.onboarding.readiness import OPERATIONS
 from services.ops.recovery import OperationPolicy, operation_status
 from services.workbench.errors import VersionConflictError
+from services.workbench.repository import parse_managed_publication_item_id
 from .http import InvalidApplicationRequest, _HttpError, require_store_session
 
 
@@ -149,6 +152,61 @@ def _account_identity(connector, tenant):
     return identity
 
 
+def _workbench_publications(conn, tenant, account, channel, environment):
+    """工作台的 GROUP 分項可能沒有 channel_publication，以原派送事件辨識在途責任。"""
+    rows = conn.execute("""
+        SELECT t.work_id::text,t.id::text,t.status,w.work_type,t.request_snapshot,t.request_hash,
+               t.business_key,g.business_key
+          FROM execution_task t
+          JOIN work w ON (w.tenant_id,w.id)=(t.tenant_id,t.work_id)
+          JOIN execution_task g ON (g.tenant_id,g.work_id,g.id)=(t.tenant_id,t.work_id,t.parent_task_id)
+          JOIN authorization_use u ON (u.tenant_id,u.root_task_id,u.id)=(g.tenant_id,g.id,g.authorization_use_id)
+         WHERE t.tenant_id=%(tenant)s AND t.operation='publication.update' AND t.kind='ACTION'
+           AND t.status=ANY(%(statuses)s) AND w.work_type IN ('IMPROVEMENT','SERVICE_REVISION')
+           AND t.postcondition_version='service-revision-publication-v1'
+           AND g.kind='GROUP' AND g.parent_task_id IS NULL AND g.operation=t.operation
+           AND g.business_key=u.root_business_key AND g.request_snapshot->'target_id'=t.request_snapshot->'resource_ref'
+           AND g.request_hash=u.request_hash AND t.authorization_use_id=u.id
+           AND t.manifest_item_id=t.request_snapshot->>'item_id'
+           AND g.request_snapshot->'work_id'=jsonb_build_object('tenant_id',t.tenant_id,'id',t.work_id)
+           AND EXISTS (
+               SELECT FROM jsonb_array_elements(CASE WHEN jsonb_typeof(g.request_snapshot->'manifest_items')='array'
+                   THEN g.request_snapshot->'manifest_items' END) AS approved(item)
+               WHERE approved.item=t.request_snapshot)
+           AND t.request_snapshot->>'operation'=t.operation AND NOT (t.request_snapshot ? 'publication_id')
+           AND t.request_snapshot->>'account'=%(account)s AND t.request_snapshot->>'channel'=%(channel)s
+           AND t.request_snapshot#>>'{resource_ref,tenant_id}'=t.tenant_id::text
+           AND NOT EXISTS (SELECT FROM channel_publication p
+                           WHERE p.tenant_id=t.tenant_id AND p.business_key=t.business_key)
+           AND EXISTS (
+               SELECT FROM execution_attempt AS a JOIN work_event e
+                 ON (e.tenant_id,e.work_id)=(t.tenant_id,t.work_id)
+                AND e.event_type='execution.dispatch_started' AND e.schema_version='1.0'
+                AND e.payload->>'task_id'=t.id::text AND e.payload->>'attempt_id'=a.id::text
+                AND e.payload->>'business_key'=t.business_key AND e.payload->>'bound_account_id'=%(account)s
+                AND e.payload->>'bound_environment'=%(environment)s
+                WHERE (a.tenant_id,a.task_id)=(t.tenant_id,t.id)
+                  AND a.attempt_kind='DISPATCH' AND a.request_hash=t.request_hash)
+         ORDER BY t.work_id,t.id""", dict(tenant=tenant, account=account, channel=channel,
+                                           environment=environment, statuses=sorted(SENT_OPEN))).fetchall()
+    for work, task, status, kind, item, digest, key, root in rows:
+        if not isinstance(item, dict):
+            continue
+        try:
+            if payload_hash(item) != digest:
+                continue
+            if kind == "IMPROVEMENT":
+                parse_managed_publication_item_id(item.get("item_id"), channel=channel, account=account)
+                expected = f"{root}:{item['item_id']}"
+            else:
+                expected = f"publication.update:{work}:{channel.lower()}"
+        except (TypeError, ValueError):
+            continue
+        if key == expected:
+            # 有原派送證據不代表已有渠道回報。
+            yield dict(work_id=work, task_id=task, operation=_WRITE, task_status=status, source_status=None)
+
+
 def _account(ctx, context, store, row, *, lock, managing):
     account, channel, source, recorded = row
     conn = ctx.conn
@@ -191,6 +249,12 @@ def _account(ctx, context, store, row, *, lock, managing):
                                        environment=store.environment, source_kind="channel_publication", channel=channel)
     works = [{key: item[key] for key in ("work_id", "task_id", "operation", "task_status", "source_status")}
              for item in affected]
+    if managing:
+        seen = {w["task_id"] for w in works}
+        for item in _workbench_publications(conn, ctx.tenant, account, channel, environment):
+            if item["task_id"] not in seen:
+                seen.add(item["task_id"])
+                works.append(item)
     if access:
         # 保留同一渠道舊帳號的在途責任，即使已改綁或發布單尚未有可連結的 Work。
         pending = dict(conn.execute("""SELECT status,count(*) FROM channel_publication p
