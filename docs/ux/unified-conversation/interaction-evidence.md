@@ -1116,3 +1116,42 @@ done
   [PR #598 checks](https://github.com/ajoe734/travel-ai-platform/pull/598/checks)。VM 未啟動服務。
   Claude 獨審及核准後同 SHA 完整 CI（PG、遷移與兩套瀏覽器）待驗。Google 正式稿及視覺簽核未驗。
   手機實機、輔具未驗。真實供應商與正式上線未驗，未發送、付費、交易或代簽。
+
+## 第十輪 FV1-UI-OPERATIONS（2027-01-01，基線 `0b5cb68c`）
+
+### 範圍與沿用
+
+接續 `origin/dev@0b5cb68c`（含 `FV1-UI-MERCHANT` #667 與既有後端 `DEV` #552、`DEV-2` #566、`DEV-3` #570、`DEV-4` #599、`DEV-5` #605、`DEV-6` #608、#618、`DEV-7` #627、`DEV-8` #642、`DEV-9` #647），僅從本機草稿 `be109db4`／`eaaa62d7` 逐檔移植尚缺的前端營運介面、後端 `run_worker` 重驗缺口與測試，保留 `FV1-UI-MERCHANT`／`FV1-UI-TRAVELER`／`FV1-UI-THREAD-CONTENT`／`FV1-UI-WORKSPACE` 全部行為與原作者歸屬（`Codex`）。不改動 `db/repository/*`、`services/insights/*`、`prototypes/*` 或任何 `write_scopes` 外檔案。
+
+### UI／旅程、正式路徑與操作對照
+
+| 需求／旅程 | 正式工作台入口與 HTTP 請求 | 關鍵不變條件與覆蓋案例 | 實機／未驗限制 |
+| --- | --- | --- | --- |
+| UI-13 經營總覽／J-12 | 商家工作台 → 經營總覽：`GET /v1/metrics`、`GET /v1/metrics?start=...&end=...` | 四面向 Revenue／Profit／Operations／Customer 分列來源、期間、當地日界、分母、工時涵蓋、人工補救原因與顧客主題分母；區分無資料、失敗、缺成本、部分結果與零值；過期／缺少匯率或量尺時不顯示換算合計；重讀失敗僅留 `lastReport` 摘要、撤權即清除。覆蓋 `interaction.test.mjs`、`workbench_decisions.test.mjs`、`test_client.py::test_operational_views[metrics|separate|scale|source-failed]`、`api.spec.mjs`（`FLOW-01` 桌面鍵盤、`TOUCH-FLOW` 320px）。 | 瀏覽器 CI（PG 16 + 三引擎）、Google 視覺稿、實機與真實資料源待驗。 |
+| UI-14 改善方案／J-13 | 經營總覽 → 比較與交辦：`POST /v1/metrics/plan`（帶 `Idempotency-Key`） | 保留草稿（`#retainPlanDrafts`），僅以同版 `option_id`／`option_version` 與目標送出；交辦已受理但清單延遲讀回時顯示原 `work_id`，只重查 `GET /v1/metrics` 不重送，撤權或離頁即清除；超出持續授權時轉既有 `IMPROVEMENT_COMMERCIAL_DECISION` 決策卡且不吐 nonce。覆蓋 `interaction.test.mjs`、`workbench_decisions.test.mjs`、`test_client.py::test_improvement_views`。 | 隔離 PG 與真實供應商授權待 hosted `ci-full`／外部驗收。 |
+| UI-15 成效追蹤／J-11、J-13 | 經營總覽／維運 → 工作詳情：`GET /v1/workbench/works/{id}/status`、`POST /v1/metrics/observe`、`GET /v1/journeys/{id}/trace` | 依原工作呈現分項渠道進度、核准／部分生效／待觀察／樣本不足／歸因限制、當地日界兩期比較與 `business_fee_charge` 原幣量尺十進位字串；支援店長在原工作延長或停止觀察，拒絕無權、過期、跨店與舊版；從 `metrics`／`support` 進入返回按鈕分別顯示「返回經營總覽」／「返回操作查核」。覆蓋 `workbench_decisions.test.mjs`、`test_recovery_operations.py::test_work_trace_retains_original_fee_scale_and_bigint`。 | 實庫並行鎖、正式發布與真實成效比較待驗。 |
+| UI-22 維運與受控支援／J-16 | 商家工作台 → 維運與查核：`GET /v1/support`、`GET /v1/support?task_id=...`、`POST /v1/support/{reconcile,resend}`；支援票登入：`GET /v1/context` → `POST /v1/support/inspect` | 未知操作僅可查核原鍵；僅確認失敗的 `notification.send` 可依授權補送；`reconcile`／`resend` 受理後記錄 `acceptedRevision`，讀回舊版回 `STALE_TASK` 不允許再補送；支援票不保留 `approval_id` 於 `pending.body`／畫面／錯誤且禁止 `POST /v1/context` 與所有商家端點。覆蓋 `workbench_decisions.test.mjs`、`test_client.py::test_original_operation_controls`、`test_client.py::test_operational_views[trace|ticket]`、`test_recovery_operations.py::test_support_login_cannot_borrow_merchant_authority`、`api.spec.mjs`（`FLOW-01`、`TOUCH-FLOW` 零寫入與焦點返回）。 | 瀏覽器 CI、實庫稽核交易與真實供應商查核待驗。 |
+
+### 刪改清單
+
+- **新增**：`clients/full_v1/operations.mjs`（672 行，來自 `be109db4`）。
+- **修改**：
+  - `clients/full_v1/forms.mjs`：移除舊群組 `plan`、`outcomes` 與舊 `metrics`／`support` 動作；新增 `supportSession`、`work.observe`、`metrics.plan`、`support.{inspect,reconcile,resend}`。
+  - `clients/full_v1/application.mjs`：移除 `case 'outcomes':`、`case 'plan':`；接通 `SUPPORT` 查閱、`metrics`／`support` 正式讀寫、`work.observe` 與 `IMPROVEMENT` `revisionCard`；保留 `FV1-UI-MERCHANT` 全部邏輯。
+  - `clients/full_v1/interaction.mjs`：移除 `scoped` 中的 `'plan'`、`'outcomes'`；新增 `observe` 查核、`#acceptReceipt`、`#retainPlanDrafts`、`metrics` `lastReport`／`receipt` 保留、`support` `resourceKey`、`IMPROVEMENT` `request-decision` 驗證及 `inspect` `pending.body` 淨化（不保留 `approval_id`）。
+  - `clients/full_v1/thread-workbench.mjs`：接通 `STORE_VIEWS`（`metrics`、`support`）、`STORE_CONFIRM`、`WORK_WRITES`（`observe`）、`WRITES`（`inspect`）、`renderRevisionDecision`（改善決定）、`renderWork`（改善成果與返回按鈕）、`renderError`（`lastReport`／`receipt`／`STALE_TASK`）、`refreshStore`（`metrics` 不覆寫 `storeReceipt`）、`submitWork`／`submitStore`／`handle`／`goal-*` 草稿。
+  - `services/application/http.py`：`Application.run_worker(..., "publication")` 在 `publication.tick` 授權後重驗 `store_session_time` 與 `_check_snapshot`；`Application._dispatch` 允許 `SUPPORT` 讀取 `GET /v1/context`（仍拒絕 `POST /v1/context` 與商家端點）。
+  - `tests/full_v1_interaction/{workbench_dom.mjs,interaction.test.mjs,workbench_decisions.test.mjs,thread_timeline.test.mjs,application.mjs,test_client.py,node_tap.py}`：移除未使用 `deferred` 與舊 `plan`／`outcomes` 測試，移植營運測試與 Python→Node 往返案例；更新 `node_tap.py` `CASES` 為 `{interaction: 91, thread_timeline: 31, thread_workbench_dom: 89, workbench_decisions: 258}`。
+  - `tests/full_v1_browser/{workbench.spec.mjs,api.spec.mjs}`：`SRC-01` 改用 `clientFiles` 自動涵蓋 `operations.mjs`；在 `FLOW-01`（桌面鍵盤）與 `TOUCH-FLOW`（320px 觸控）加入唯讀 `operationsViews`（UI-13 期間查詢、UI-22 任務查核、零寫入、焦點返回）。
+  - `tests/full_v1/application/{test_store_selection.py,test_recovery_operations.py}`：補回 `test_switch_back_between_header_check_and_store_command_requires_new_request`、`test_operations_reject_changed_selection_after_snapshot_validation`、`test_publication_rechecks_selection_and_login_after_tick_grant`、`test_work_trace_retains_original_fee_scale_and_bigint` 及 `SUPPORT` `GET`/`POST /v1/context` 斷言。
+  - `specs/full_v1/application/README.md` 與本文件。
+
+### 交付品質與退修規範（§0.7）核對表
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `run_worker("publication")` 等鎖／授權後未重驗登入到期與選店切回 | `services/application/http.py::Application.run_worker`、`tests/full_v1/application/test_store_selection.py` | 舊版 `0b5cb68c` 執行 `test_publication_rechecks_selection_and_login_after_tick_grant[switch|expiry]` 2 失敗（未拋出 `PermissionError`）、122 通過 → 修後全過 | `/home/hsinping_hung_cctech_support_com/.cache/fv1-ui-operations-dev-venv/bin/python -m pytest -p no:cacheprovider -q tests/full_v1/application/{test_store_selection,test_recovery_operations,test_improvement_operations,test_http_entrypoint}.py`：193 passed、0 failed、exit 0 | 實庫並行交易與鎖等待待 hosted `db-repository-tests`。 |
+| 一次性支援票 `inspect` 不可殘留 `approval_id`、且 `SUPPORT` 須可讀 `GET /v1/context` | `clients/full_v1/interaction.mjs::submit`、`services/application/http.py::_dispatch`、`test_recovery_operations.py`、`test_client.py::test_operational_views[ticket]` | 舊版 `0b5cb68c` `SUPPORT` 呼叫 `GET /v1/context` 回 `403`；移植初期 `pending.body` 殘留 `approval_id` 致 2 項 Node 測試失敗 → 修後 `GET /v1/context` 回 `200`（`available_views: []`）、`POST /v1/context` 回 `403`、`pending.body` 為 `{}` | Node 四套 469/469 passed（exit 0）；`test_client.py::test_operational_views[ticket]` 通過 | 實庫稽核交易 `ENTER`/`INSPECT`/`EXIT` 待 hosted `db-repository-tests`。 |
+| UI-13～15、22 與 J-11～13、16 工作台介面及往返驗證 | `clients/full_v1/{operations,forms,application,interaction,thread-workbench}.mjs`、`tests/full_v1_interaction/*` | 舊版缺 `operations.mjs`、仍留 `plan`／`outcomes` 假群組；初版返回按鈕未區分 `metrics`／`support` 且 `refreshStore` 未略過 `metrics` → 修後 469 項 Node 與 2,044 項 Python（含往返）全過 | `node --check clients/full_v1/*.mjs tests/full_v1_interaction/*.mjs tests/full_v1_browser/{workbench,api}.spec.mjs`（exit 0）；`node --test` 469 passed、0 fail、0 skip（exit 0）；venv `pytest -p no:cacheprovider -q tests/full_v1_interaction tests/full_v1/application/{test_improvement_operations,test_recovery_operations,test_store_selection,test_http_entrypoint,test_single_entry_assembly}.py tests/full_v1/{improvement,ops}` 2,044 passed、0 fail、0 skip、384 warnings（exit 0） | 外部邊界皆為 mock／合成替身；hosted `ci-full`（PG 16、遷移、兩套三引擎瀏覽器）待獨審核准後觸發。 |
+| PG 測試收集與靜態檢查 | `tests/db/full_v1_{application/test_managed_operations.py,improvement/test_improvement_end_to_end.py,recovery}`、`scripts/validate_repository.py` | 收集無匯入或語法錯誤 | venv `pytest --collect-only -q ...` 149 collected（exit 0）；`python3 scripts/validate_repository.py` 結果見本機最終驗證 | 本 VM 限制不可啟動 PostgreSQL／Playwright／Docker／dev server；未執行 PG 實跑與瀏覽器實跑。 |
+| 視覺設計、實機與外部交易界限 | `docs/ux/google-design-specification.md`、`tests/full_v1_browser/{workbench,api}.spec.mjs` | 未修改原型與既有設計系統 | 已將 `operationsViews` 接進 `FLOW-01` 與 `TOUCH-FLOW`（`clientFiles` 自動驗 SHA-256） | Google 正式視覺稿與簽核、手機實機／輔具、真實供應商、付款退款與部署均未執行。 |

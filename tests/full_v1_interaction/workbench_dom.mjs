@@ -1,5 +1,50 @@
 import assert from 'node:assert/strict';
 
+// 與受管報表相同的四組分母、來源與涵蓋資料。完整金額和匯率另由 WSGI 範例交叉驗證。
+export function reportFixture(start = '2026-12-01', end = '2027-01-01') {
+  const timezone = 'Asia/Taipei';
+  const as_of = '2026-12-31T16:00:00Z';
+  const axes = {};
+  const totals = { orders: 3, eligible_work: 2, cases_with_known_resolution: 1, mixed_allowed: false };
+  for (const [axis, key, unit, value] of [
+    ['Revenue', 'refund_adjusted_revenue', 'orders', 200],
+    ['Profit', 'known_cost_contribution', 'orders', null],
+    ['Operations', 'fully_automated_rate', 'eligible_work', 0],
+    ['Customer', 'resolution_rate', 'cases_with_known_resolution', 1],
+  ]) {
+    const missing = value === null;
+    axes[axis] = { state: missing ? 'PARTIAL' : 'READY', gaps: missing ? [{ code: 'MISSING_COSTS' }] : [], observations: [{
+      tenant_id: 'A', metric_key: key, denominator: { unit, value: totals[unit] },
+      period_start: start + 'T00:00:00+08:00', period_end: end + 'T00:00:00+08:00',
+      numerator: { value, ...(unit === 'orders' ? { currency: 'EUR', currency_scale_ref: 'iso-EUR' } : {}) },
+      coverage: { axis, store_id: 'A', timezone, population: totals[unit], covered: missing ? 0 : totals[unit], minimum_sample: 1 },
+      evidence_refs: [{ ref: 'source-' + axis, version: 'db-v1', updated_at: as_of, status: 'ok' }],
+    }] };
+  }
+  return { start, end, timezone, as_of, axes, denominator_separation: totals, currency_comparison: { buckets: [] },
+    breakdown: { order: { missing_count: 3 }, work: null, case: null } };
+}
+
+export function improvementFixture() {
+  const report = reportFixture();
+  const option = { option_id: 'clarify', option_version: 'a'.repeat(64), title: '標示集合處', summary: '接送說明',
+    target_scope: { channel: 'OTA' }, operation: 'publication.update', purpose: 'CONTENT_UPDATE',
+    steps: ['調整文案', '查核結果'], projections: {
+      Revenue: { is_estimate: true, direction: 'UP' }, Profit: { is_estimate: true, direction: 'DOWN' },
+      Operations: { is_estimate: true, workload_direction: 'UP', released_capacity_minutes: 30,
+        released_capacity_note: 'not_cash_savings' }, Customer: { is_estimate: true, direction: 'UP' } },
+    shared_resource_impact: { guide: '共用工時' }, required_capabilities: ['publication.update'],
+    unknowns: ['尚無來電量'], observation_metrics: ['case_count'], tradeoff_warnings: ['REVENUE_UP_CONTRIBUTION_DOWN'],
+    commercial_commitment_change: false, authorization_status: 'UNKNOWN_POLICY', causality: 'not_established',
+    content_diff: { description: '新增 <接送說明>' }, customer_impact: '旅客將看到新增的說明',
+    cost_impact: { estimate: '成本仍待確認' }, expires_at: '2099-01-01T00:00:00Z',
+    observation: { start: '2027-01-02', end: '2027-01-09', timezone: report.timezone, minimum_sample: 5,
+      sources: [['case', 'platform:case'], ['order', 'platform:billing'], ['work', 'platform:work']] },
+    service_revision: 2, policy_version: 'pickup-v2' };
+  return { ...report, plans: { options: [option], comparison_axes: Object.keys(option.projections),
+    causality: 'not_established' }, improvements: [], can_plan: true };
+}
+
 // 以畫面實際欄位填入同一份商家資料，供 Node 與 WSGI 案例共用。
 export function onboardingFixture() {
   return {

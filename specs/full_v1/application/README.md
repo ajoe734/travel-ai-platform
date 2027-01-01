@@ -701,3 +701,27 @@ python3 scripts/validate_repository.py
 
 - 原版（`18e75cd8..cbbbba6a`，`53016242990/1`）：變更 8 檔（`http.py`、`improvement.py`、`journey.py`、`recovery.py`、`store.py`、`README.md`、`test_managed_operations.py`、`test_improvement_operations.py`），`mode: "selected"`，選出 69 檔。
 - 同步後（`origin/dev..HEAD`）：新增 `services/application/connection.py` 與 `tests/full_v1/application/test_merchant_connection.py`（共 10 檔，全數在 `write_scopes` 內）；提交後在乾淨工作樹執行 `python3 scripts/ci_select_tests.py --base origin/dev --head HEAD`，並以 PR #647 新版 `validate-fast` 驗證。
+
+## FV1-UI-OPERATIONS 工作台營運介面、單次支援登入與發布背景重驗（基線 `0b5cb68c`）
+
+保留已合併的 `DEV`（#552）、`DEV-2`（#566）、`DEV-3`（#570）、`DEV-4`（#599）、`DEV-5`（#605）、`DEV-6`（#608）、`DEV-FIX-6F699A74F976DBFF`（#618）、`DEV-7`（#627）、`DEV-8`（#642）、`DEV-9`（#647）與 `FV1-UI-MERCHANT`（#667），在同一個 `clients/full_v1/thread-workbench.html` 工作台接通 UI-13～15、22 及 J-11～13、16，不另立儀表板、資料庫或支援後台。
+
+### 新增與修改契約
+
+- **營運前端模組（`clients/full_v1/operations.mjs`）**：接通四面向報表（`metricsView`、`renderMetrics`、`reportPeriod`）、改善方案比較／交辦（`planReceipt`）、改善商業決定（`improvementDecision`、`improvementTerms`）、原工作分項進度與觀察期控制（`improvementResults`、`renderImprovementResults`、`trackable`）、維運清單與原操作查核／失敗通知補送（`supportView`、`renderSupport`、`RECOVERY_ACTION`）及單次支援票畫面（`renderSupportSession`）。金額換算與期間差額皆由服務端產生，前端只驗證租戶、時區日界、匯率有效期／量尺與分母不混用，不重算假成效。
+- **工作台接線（`forms.mjs`、`application.mjs`、`interaction.mjs`、`thread-workbench.mjs`）**：
+  - `STORE_VIEWS` 加入 `metrics`（「經營總覽」）與 `support`（「維運與查核」），並將 `metrics.plan`、`support.reconcile`、`support.resend` 納入 `storeChange`／`storeChangeAllowed`；`work.observe` 走 `POST /v1/metrics/observe`。
+  - `Interaction` 保存報表更新失敗時的 `lastReport` 摘要、交辦已受理但清單延遲讀回時的 `receipt`（重讀只查原 `GET /v1/metrics`，撤權／登出／離頁即清除）與未交辦同版方案草稿（`#retainPlanDrafts`）；`reconcile`／`resend` 受理後記錄 `acceptedRevision`，後續 `GET` 追上該版本前不解除待查。
+  - 一次性支援票（`action === 'inspect'`）不把 `approval_id` 寫入 `pending.body`、畫面或錯誤訊息，且禁止 `edit` 草稿與重送。
+- **後端補缺（`services/application/http.py`）**：
+  - `Application.run_worker(..., "publication")` 在 `publication.tick` 授權通過後重驗 `store_session_time(conn, context)`（`expires_at` 非空時）與 `self._check_snapshot(context, store_snapshot)`（`selected` 非空時），防止等鎖／查權期間切店切回或登入到期仍派送。
+  - `Application._dispatch` 允許 `SUPPORT` 身分呼叫唯讀 `GET /v1/context`（僅回傳 `capabilities: ["support.inspect"]`、`available_views: []`），讓單次支援登入能進入工作台送出 `POST /v1/support/inspect`；`POST /v1/context` 與所有商家端點仍維持 `403`。
+
+### 移除的被取代入口
+
+- `clients/full_v1/forms.mjs` 移除舊群組 `plan`、`outcomes`；將 `metrics` 舊動作（`explain`、`improve`）取代為 `{ plan: 'option_id option_version objective' }`；將 `support` 舊動作（`verify`、`resume`、`redeliver`、`open`）取代為 `{ inspect: 'approval_id', reconcile: 'task_id expected_revision', resend: 'task_id expected_revision' }`。
+- `clients/full_v1/application.mjs` 移除 `case 'outcomes':`、`case 'plan':` 假追蹤讀取分支，改走受管 `/v1/metrics` 與 `/v1/support`。
+- `clients/full_v1/interaction.mjs` 從 `scoped` 移除 `'plan'`、`'outcomes'`。
+- `tests/full_v1_interaction/thread_timeline.test.mjs` 移除未使用的 `deferred` 替身。
+
+完整驗收對照、舊新重現結果與待 hosted `ci-full`／實機驗證項目見 [interaction-evidence.md](../../../docs/ux/unified-conversation/interaction-evidence.md)。

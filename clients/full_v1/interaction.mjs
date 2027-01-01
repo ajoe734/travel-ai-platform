@@ -926,7 +926,8 @@ export class Interaction {
     const key = remembered ? remembered.key : crypto.randomUUID();
     const command = { action, body, version, key };
     if (reusable) this.#lastAttempt.set(attemptKey, { key, resource });
-    const pending = { action, key: command.key, body };
+    // 一次性支援票只隨這次請求送出，不進入畫面狀態或可重送內容。
+    const pending = { action, key: command.key, body: action === 'inspect' ? {} : body };
     if (sourceAttempt(pending)) pending.body = sourceTarget(body);
     if (route.group === 'traveler' && action === 'accept') pending.version = version;
     const edited = this.#drafts.get(draft);

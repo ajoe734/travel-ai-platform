@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { expect, test as base } from '@playwright/test';
-import { DECISION, ID, Scenario, clientFile, startServer } from './server.mjs';
+import { DECISION, ID, Scenario, clientFile, clientFiles, startServer } from './server.mjs';
 
 const HOST = fileURLToPath(new URL('./api_server.py', import.meta.url));
 const RUN_FULL_V1 = fileURLToPath(new URL('../../scripts/run_full_v1.py', import.meta.url));
@@ -231,6 +231,76 @@ async function decisions({ open, signIn }) {
   await user.page.click('#open-decisions-btn');
   await expect(user.page.locator('#decisions-list li')).toHaveCount(2);
   return { host, user };
+}
+
+async function operationsViews(shop, { page, sent }, touch) {
+  const use = id => touch ? tap(page, id) : page.locator('#' + id).press('Enter');
+  const verifyWidth = async () => {
+    if (touch) expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  };
+  const before = sent.length;
+  const saved = await shop.facts();
+  await use('back-btn');
+  await use('open-metrics-btn');
+  await expect(page.locator('#store-heading')).toHaveText('經營總覽');
+  for (const name of ['營收', '獲利', '營運', '顧客']) {
+    await expect(page.locator('#threadApp h3').filter({ hasText: new RegExp('^' + name + '\\s') })).toHaveCount(1);
+  }
+  await expect(app(page)).toContainText('分母');
+  await expect(app(page)).toContainText('來源');
+  await verifyWidth();
+  const from = await page.locator('#report-start').inputValue();
+  const to = await page.locator('#report-end').inputValue();
+  expect(from < to).toBe(true);
+  const path = '/v1/metrics?start=' + from + '&end=' + to;
+  const previous = await page.locator('#report-period-btn').elementHandle();
+  const [report] = await Promise.all([
+    page.waitForResponse(response => response.url() === shop.url + path),
+    use('report-period-btn'),
+  ]);
+  expect(report.status()).toBe(200);
+  await previous.waitForElementState('hidden');
+  await expect(page.locator('#report-start')).toHaveValue(from);
+  await expect(page.locator('#report-end')).toHaveValue(to);
+  await use('back-btn');
+  await expect(page.locator('#open-metrics-btn')).toBeVisible();
+  if (!touch) await expect(page.locator('#open-metrics-btn')).toBeFocused();
+  expect(sent.slice(before).filter(row => row.path === '/v1/metrics').map(row => row.method)).toEqual(['GET', 'GET']);
+
+  // 兩種操作方式都查回剛核准但尚未派送的原訂位。只讀原任務，不能觸發重送。
+  const [queue] = await Promise.all([
+    page.waitForResponse(response => response.url() === shop.url + '/v1/support'),
+    use('open-support-btn'),
+  ]);
+  expect(queue.status()).toBe(200);
+  const booking = only((await queue.json()).items.filter(item =>
+    item.work_id === shop.booking && item.operation === 'booking.create'));
+  expect(booking).toMatchObject({ tenant_id: shop.tenant, status: 'NEW' });
+  await expect(page.locator('#store-heading')).toHaveText('維運與查核');
+  await verifyWidth();
+  const trace = 'trace-' + booking.task_id;
+  const [detail] = await Promise.all([
+    page.waitForResponse(response => response.url() === shop.url + '/v1/support?task_id=' + booking.task_id),
+    use(trace),
+  ]);
+  expect(detail.status()).toBe(200);
+  expect(await detail.json()).toMatchObject({ work_id: shop.booking, task_id: booking.task_id,
+    operation: 'booking.create', status: booking.status, attempts: [] });
+  await expect(app(page)).toContainText('原操作查核');
+  await expect(app(page)).toContainText('尚無可核對的執行紀錄');
+  await expect(page.locator('[data-act="reconcile"], [data-act="resend"]')).toHaveCount(0);
+  await verifyWidth();
+  await use('back-btn');
+  await expect(page.locator('#' + trace)).toBeVisible();
+  if (!touch) await expect(page.locator('#' + trace)).toBeFocused();
+  await use('back-btn');
+  await expect(page.locator('#open-support-btn')).toBeVisible();
+  if (!touch) await expect(page.locator('#open-support-btn')).toBeFocused();
+  const support = sent.slice(before).filter(row => row.path === '/v1/support');
+  expect(support.map(row => [row.method, row.status])).toEqual([['GET', 200], ['GET', 200], ['GET', 200]]);
+  expect(support.filter(row => row.request.url().includes('?task_id='))).toHaveLength(1);
+  expect(sent.slice(before).filter(row => row.method === 'POST')).toHaveLength(0);
+  expect(await shop.facts()).toEqual(saved);
 }
 
 async function openDecision({ page }, host, kind) {
@@ -652,7 +722,7 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   expect(host.address).toBe('127.0.0.1');
   expect(await host.send('database')).toEqual({ login: 'eng02_test_app_user', role: 'app_role', member: true,
     privileged: false, version: 16 });
-  for (const name of ['application.mjs', 'forms.mjs', 'interaction.mjs', 'merchant.mjs', 'onboarding.mjs', 'thread-workbench.html', 'thread-workbench.mjs']) {
+  for (const name of clientFiles) {
     const served = await page.evaluate(async path => (await fetch(path)).text(), `/${name}`);
     const sha256 = data => createHash('sha256').update(data).digest('hex');
     expect(sha256(served), name).toBe(sha256(clientFile(name)));
@@ -807,6 +877,7 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     expect(await shop.facts()).toMatchObject({ tasks: before.tasks + 1, refunds: [] });
     expect(await shop.send('finish_refund')).toBe(200);
     expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+    await operationsViews(shop, manager, false);
   });
 
   await test.step('同一案件接手前後實讀文字、AI 回覆與語音改口逐字稿及錄音、斷線接回、轉接未接、停舊 AI、交還與撤權', async () => {
@@ -2793,6 +2864,7 @@ test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決
     expect(sentBy().map(c => c.action).filter(action => action !== 'challenge')).toEqual(['decide', 'approve']);
     expect(await shop.send('finish_refund')).toBe(200);
     expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+    await operationsViews(shop, manager, true);
   });
 
   await test.step('訂位決策換成相同內容的第二版', async () => {

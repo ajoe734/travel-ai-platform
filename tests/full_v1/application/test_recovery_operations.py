@@ -99,8 +99,12 @@ def test_support_login_cannot_borrow_merchant_authority(merchant, monkeypatch):
             replace(support, **override)
     users["Bearer agent"] = support
     app = create_application(**config)
-    for method, path in (("GET", "/v1/support"), ("GET", "/v1/settings"), ("POST", "/v1/support/resend"),
-                         ("POST", "/v1/support/reconcile"), ("POST", "/v1/settings/permissions")):
+    status, ctx, _ = call(app, "GET", "/v1/context", token="agent")
+    assert status == 200 and ctx["subject_kind"] == "SUPPORT" and ctx["available_views"] == []
+    assert ctx["capabilities"] == ["support.inspect"]
+    for method, path in (("POST", "/v1/context"), ("GET", "/v1/support"), ("GET", "/v1/settings"),
+                         ("POST", "/v1/support/resend"), ("POST", "/v1/support/reconcile"),
+                         ("POST", "/v1/settings/permissions")):
         assert call(app, method, path, token="agent")[0] == 403
     with pytest.raises(_HttpError) as denied:
         app.run_worker("Bearer agent", "booking")

@@ -12,11 +12,6 @@ const merchantWrite = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERC
 const merchantReadOnly = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
-const deferred = () => {
-  let resolve, reject;
-  const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
-  return { promise, resolve, reject };
-};
 
 // 貼近 services/conversations/timeline_projection.py:project_workbench_timeline 的實際回傳形狀。
 function timelineFixture(overrides = {}) {

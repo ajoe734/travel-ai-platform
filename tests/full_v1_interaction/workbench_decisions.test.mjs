@@ -4,7 +4,7 @@ import { resolveObjectURL } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { documentEntry, documentFixture, documentRef, versionedDocument, sourceReceipt, environment, fillProposal, onboardingFixture } from './workbench_dom.mjs';
+import { documentEntry, documentFixture, documentRef, versionedDocument, sourceReceipt, environment, fillProposal, improvementFixture, onboardingFixture, reportFixture } from './workbench_dom.mjs';
 
 const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 async function flush() { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); }
@@ -4891,4 +4891,944 @@ test('受管來源文件、題庫補問與限期補充經工作台表單送出 e
   assert.match(d.html(), /onboard-SAVE_TERM-0/);
   await d.click('onboard', 'SAVE_TERM-0');
   assert.match(d.html(), /原訂單維持成交時條件/);
+});
+
+
+async function openStore(group, data, context = {}) {
+  const current = { ...TENANT_A, available_views: [group], ...context };
+  const srv = server({ context: current });
+  const d = { ...environment(), calls: [], srv, data };
+  srv.addRoute('/v1/' + group + (group === 'onboarding' ? '?channel=DIRECT' : ''), () => json(d.data));
+  d.m = mount(d.doc, (path, options) => {
+    d.calls.push({ path, ...options });
+    return srv.fetchSession(path, options);
+  });
+  d.html = () => d.e('threadApp').innerHTML;
+  d.input('login-owner', 'staff');
+  await d.click('login');
+  d.home = d.html();
+  if (d.home.includes('id="open-' + group + '-btn"')) await d.click('open-store-view', group);
+  return d;
+}
+
+test('四軸用各自的分母與涵蓋，保留零值、成本缺口及歸因限制，期間查詢只更新原頁', async () => {
+  const data = reportFixture();
+  Object.assign(data.axes.Profit.observations[0].coverage, { date_basis: 'payment', missing_costs: { fulfillment: 2 },
+    missing_refund_allocations: 1, unreconciled_order_snapshots: 1, order_cost_source_ids: ['private-cost'] });
+  Object.assign(data.axes.Customer.observations[0].coverage, { population: 3, covered: 1 });
+  data.breakdown.case = { case_denominator: 3, unknown_outcome_count: 2, topic_counts: { 接送: 2 }, channel_counts: { OTA: 3 } };
+  data.breakdown.work = { eligible_count: 2, manual_recovery_excluded_count: 1, manual_recovery_reasons: { human_reply: 1 },
+    by_status: { COMPLETED: 1, WAITING_EXTERNAL: 1 }, timings: { ai_processing_minutes: 0, human_handling_minutes: 7 },
+    timings_covered: { ai_processing_minutes: 1, human_handling_minutes: 1, external_wait_minutes: 0 } };
+  const d = await openStore('metrics', data);
+  assert.equal(d.m.ui.state.phase, 'PARTIAL');
+  for (const text of ['營收', '獲利', '營運', '顧客', '訂單 3', '符合條件的工作 2', '結果已知的案件 1',
+    '涵蓋 3 / 3', '0 / 2', '缺少成本紀錄 3 筆', '無法證明因果關係', 'source-Profit', '200 EUR', '迄日（不含當日）']) {
+    assert.ok(d.html().includes(text), text);
+  }
+  for (const text of ['依付款日', '履約成本缺漏 2 筆', '退款未分攤 1 筆', '訂單快照待核對 1 筆',
+    '人工回覆 1', '等待外部回覆 1', '人工處理 7 分鐘（涵蓋 1 / 2 件）', 'AI 處理 0 分鐘（涵蓋 1 / 2 件）',
+    '主題　接送 2 / 3', '渠道　OTA 3 / 3']) assert.ok(d.html().includes(text), text);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-cost/);
+  d.input('report-start', data.end);
+  await d.click('report-period');
+  assert.ok(d.e('store-error').focused && d.calls.length === 2);
+  d.input('report-start', '2026-12-30');
+  const path = '/v1/metrics?start=2026-12-30&end=2027-01-01';
+  const next = reportFixture('2026-12-30');
+  next.breakdown.order.missing_count = 0;
+  next.axes.Profit.observations[0].coverage.missing_costs = { fulfillment: 1 };
+  d.srv.addRoute(path, () => json(next));
+  await d.click('report-period');
+  assert.match(d.html(), /履約成本缺漏 1 筆/);
+  assert.doesNotMatch(d.html(), /缺少成本紀錄 0 筆|履約成本缺漏 2 筆/);
+  assert.equal(d.calls.at(-1).path, path);
+  assert.equal(d.e('report-start').value, '2026-12-30');
+  assert.ok(d.e('report-period-btn').focused);
+  await d.click('recheck');
+  assert.equal(d.calls.at(-1).path, path);
+  await d.click('back');
+  assert.ok(d.e('open-metrics-btn').focused);
+});
+
+test('經營期間重讀中不保留舊數字，失敗時只標示原期間與最後取得時間，撤權即清除', async () => {
+  const report = improvementFixture();
+  const d = await openStore('metrics', report);
+  let finish;
+  const path = '/v1/metrics?start=' + report.start + '&end=' + report.end;
+  d.srv.addRoute(path, () => new Promise(resolve => { finish = resolve; }));
+  const loading = d.click('report-period');
+  assert.equal(d.m.ui.state.phase, 'LOADING');
+  assert.match(d.html(), /讀取中/);
+  assert.doesNotMatch(d.html(), /200 EUR|data-act="plan"/);
+  finish(json({ code: 'UNAVAILABLE' }, 503));
+  await loading;
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.match(d.html(), /上次取得/);
+  for (const text of [report.start, report.end, report.timezone, report.as_of]) assert.ok(d.html().includes(text), text);
+  assert.doesNotMatch(d.html(), /200 EUR|data-act="plan"/);
+  d.srv.addRoute(path, () => json({ code: 'SCOPE_DENIED' }, 403));
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'DENIED');
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /上次取得|Asia\/Taipei|200 EUR/);
+  assert.ok(d.calls.every(r => r.method === 'GET'));
+});
+
+test('換算合計須有涵蓋原幣與量尺、適用於報表時間的匯率，失效只保留原幣', async () => {
+  const report = reportFixture();
+  const basis = { from_currency: 'EUR', from_scale_ref: 'iso-EUR', to_currency: 'TWD', to_scale_ref: 'iso-TWD',
+    rate: '2.5', source_ref: 'quoted:2', effective_at: report.as_of, expires_at: '2027-01-01T00:00:00Z' };
+  const converted_total = { value: 500, currency: 'TWD', currency_scale_ref: 'iso-TWD', denominator_orders: 3,
+    partial: false, fx_basis: [basis] };
+  const bucket = { metric_key: 'refund_adjusted_revenue', timezone: report.timezone, presentation_mode: 'CONVERTED',
+    converted_total };
+  Object.assign(report.currency_comparison, { target_currency: 'TWD', target_scale_ref: 'iso-TWD',
+    as_of: report.as_of, buckets: [bucket] });
+  const d = await openStore('metrics', report);
+  assert.match(d.html(), /換算合計　500 TWD/);
+  assert.match(d.html(), /quoted:2/);
+  for (const change of [
+    r => r.currency_comparison.as_of = sourceAt,
+    r => r.currency_comparison.target_scale_ref = 'other',
+    r => r.axes.Revenue.observations[0].numerator.currency_scale_ref = null,
+    (r, t) => t.denominator_orders = 1,
+    (r, t) => t.fx_basis = [],
+    (r, t) => t.fx_basis[0].expires_at = report.as_of,
+    (r, t) => t.fx_basis[0].effective_at = basis.expires_at,
+    (r, t) => t.fx_basis[0].source_ref = '',
+    (r, t) => t.fx_basis[0].from_scale_ref = 'other',
+    (r, t) => t.fx_basis[0].to_currency = 'USD',
+  ]) {
+    d.data = structuredClone(report);
+    change(d.data, d.data.currency_comparison.buckets[0].converted_total);
+    await d.click('recheck');
+    assert.match(d.html(), /200 EUR/);
+    assert.match(d.html(), /換算依據待核對/);
+    assert.doesNotMatch(d.html(), /換算合計|quoted:2/);
+  }
+  d.data = report;
+  basis.expires_at = null;
+  await d.click('recheck');
+  assert.match(d.html(), /換算合計　500 TWD/);
+  assert.doesNotMatch(d.html(), /1970|Invalid Date/);
+  assert.ok(d.calls.every(r => r.method === 'GET'));
+});
+
+test('來源中斷、讀取失敗、樣本不足與空期間分開，斷線分母或金額不當成零', async () => {
+  const data = reportFixture();
+  for (const [axis, state] of Object.entries({ Revenue: 'SOURCE_FAILED', Profit: 'DISCONNECTED',
+    Operations: 'INSUFFICIENT_SAMPLE', Customer: 'EMPTY' })) data.axes[axis].state = state;
+  data.denominator_separation.orders = 0;
+  const d = await openStore('metrics', data);
+  for (const text of ['營收　來源讀取失敗', '獲利　來源未連接', '營運　樣本不足', '顧客　期間內沒有資料']) {
+    assert.ok(d.html().includes(text), text);
+  }
+  assert.doesNotMatch(d.html(), /200 EUR|訂單 0|實收 0/);
+  assert.match(d.html(), /source-Customer/);
+  assert.doesNotMatch(d.html(), /1 \/ 1|結果已知的案件 1/);
+  data.axes.Operations = { state: 'NO_SOURCE', observations: [], gaps: [] };
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'PARTIAL');
+  assert.match(d.html(), /營運　尚無資料來源/);
+  assert.match(d.html(), /顧客　期間內沒有資料/);
+  assert.doesNotMatch(d.html(), /符合條件的工作 2/);
+});
+
+test('不接受混用分母、跨店觀測或不同期間回應，也不從舊報表保留內容', async () => {
+  const r = reportFixture();
+  Object.assign(r.axes.Revenue.observations[0], {
+    period_start: '2026-11-30T16:00:00Z', period_end: '2026-12-31T16:00:00Z' });
+  const d = await openStore('metrics', r);
+  assert.match(d.html(), /200 EUR/);
+  for (const change of [x => { x.denominator_separation.mixed_allowed = true; },
+    x => { x.axes.Operations.observations[0].denominator.unit = 'orders'; },
+    x => { x.axes.Customer.observations[0].coverage.store_id = 'B'; },
+    x => { x.axes.Profit.observations[0].tenant_id = 'B'; }, x => { delete x.axes.Profit; },
+    x => { x.axes.Customer.observations[0].evidence_refs[0].tenant_id = 'B'; },
+    x => { x.breakdown.order.tenant_id = 'B'; },
+    x => {
+      delete x.axes.Profit.observations[0].period_start;
+      delete x.axes.Profit.observations[0].period_end;
+    },
+    x => Object.assign(x.axes.Revenue.observations[0], {
+      period_start: '2026-11-01T00:00:00+08:00', period_end: '2026-12-01T00:00:00+08:00' }),
+    x => Object.assign(x.axes.Revenue.observations[0], {
+      period_start: '2026-12-01T00:00:00Z', period_end: '2027-01-01T00:00:00Z' })]) {
+    d.data = structuredClone(r);
+    change(d.data);
+    await d.click('recheck');
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.doesNotMatch(d.html(), /200 EUR|source-Profit/);
+  }
+  d.srv.addRoute('/v1/metrics?start=2026-12-02&end=2027-01-01', () => json(r));
+  await d.m.ui.open({ group: 'metrics', query: { start: '2026-12-02', end: '2027-01-01' } });
+  assert.equal(d.m.ui.state.error.code, 'INVALID_REPORT');
+});
+
+const taskId = '00000000-0000-4000-8000-000000000901';
+const originalTask = { tenant_id: 'A', task_id: taskId, work_id: 'w1', operation: 'booking.create', status: 'UNKNOWN',
+  notification: 'FAILED', refund: 'PENDING', deadline: expires, business_key: 'hidden-key' };
+const operationPath = '/v1/support?task_id=' + taskId;
+
+async function recoveryPage(overrides = {}, context = {}) {
+  const detail = { ...originalTask, attempts: [], revision: 5, available_actions: ['reconcile'], ...overrides };
+  const d = await openStore('support', { items: [detail] }, context);
+  d.srv.addRoute(operationPath, () => json(detail));
+  await d.click('trace-operation', taskId);
+  return { ...d, detail };
+}
+
+test('查核與補送皆驗證原分項、版本和命令，不能自行指定操作、付款或外部識別', async () => {
+  const attempt = { attempt_no: 1, attempt_kind: 'DISPATCH', observation_sequence: null, outcome: null,
+    observed_at: null, request_ref: 'hidden-request' };
+  const d = await recoveryPage({ attempts: [attempt] });
+  assert.match(d.html(), /第 1 次[\s\S]*尚未收到回報/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden-|未成功|已完成|data-act="resend"/);
+  const body = { task_id: taskId, expected_revision: 5 };
+  const { token } = d.m.ui.state;
+  assert.deepEqual(d.m.ui.state.actions, ['reconcile']);
+  assert.match(d.html(), /只查核原操作/);
+  await assert.rejects(d.m.ui.submit(token, 'resend', body));
+  for (const change of [{ task_id: 'other' }, { expected_revision: 4 }, { expected_revision: '5' },
+    { operation: 'aftercare.refund' }, { business_key: 'other' }, { payment: 'other' }]) {
+    await assert.rejects(d.m.ui.submit(token, 'reconcile', { ...body, ...change }));
+  }
+  d.srv.addRoute('/v1/support/reconcile', () => {
+    Object.assign(d.detail, { revision: 6, status: 'DONE', available_actions: [], attempts: [
+      attempt,
+      { attempt_no: 2, attempt_kind: 'RECONCILE', observation_sequence: 1, outcome: 'PENDING', observed_at: sourceAt },
+      { attempt_no: 2, attempt_kind: 'RECONCILE', observation_sequence: 2, outcome: 'SUCCEEDED', observed_at: expires },
+    ] });
+    return json(d.detail);
+  });
+  await d.click('reconcile', taskId);
+  const requests = d.calls.filter(row => row.method === 'POST');
+  assert.equal(requests.length, 1);
+  assert.deepEqual(JSON.parse(requests[0].body), body);
+  assert.equal(d.calls.at(-1).path, operationPath);
+  assert.match(d.html(), /已查回原操作/);
+  assert.match(d.html(), /尚未收到回報[\s\S]*等待外部回覆[\s\S]*已收到成功結果/);
+  assert.doesNotMatch(d.html(), /data-act="reconcile"|data-act="resend"/);
+  await assert.rejects(d.m.ui.submit(token, 'reconcile', body));
+});
+
+test('未知結果和非通知分項即使被標示可補送也不提交，只接受單一有效操作', async () => {
+  for (const change of [{ available_actions: ['resend'] }, { available_actions: ['reconcile', 'resend'] },
+    { available_actions: ['other'] }, { available_actions: undefined }, { revision: undefined }, { revision: 0 },
+    { status: 'DONE' }, { status: 'READY' }, { operation: 'account.refresh' },
+    { operation: 'aftercare.refund', status: 'VERIFYING' },
+    { operation: 'notification.send', status: 'UNKNOWN', available_actions: ['resend'] },
+    { operation: 'notification.send', status: 'WAITING', available_actions: ['resend'] },
+    { operation: 'notification.send', status: 'FAILED', available_actions: ['reconcile'] }]) {
+    const d = await recoveryPage(change);
+    assert.deepEqual(d.m.ui.state.actions, []);
+    assert.doesNotMatch(d.html(), /data-act="reconcile"|data-act="resend"/);
+    assert.ok(!d.calls.some(call => call.method === 'POST'));
+  }
+  const empty = { attempt_no: 1, attempt_kind: 'DISPATCH', observation_sequence: null, outcome: null, observed_at: null };
+  const known = { ...empty, observation_sequence: 1, outcome: 'UNKNOWN', observed_at: sourceAt };
+  for (const attempts of [[{ ...known, tenant_id: 'B' }], [{ ...known, work_id: 'other' }],
+    [{ ...known, task_id: 'other' }], [{ ...empty, observation_sequence: 1 }], [{ ...empty, outcome: 'FAILED' }],
+    [{ ...empty, observed_at: sourceAt }], [{ ...empty, observed_at: undefined }],
+    [{ ...known, observation_sequence: null }], [{ ...known, observation_sequence: undefined }],
+    [{ ...known, observation_sequence: 0 }], [{ ...known, outcome: 'DONE' }],
+    [empty, known], [known, empty], [known, { ...known, outcome: 'FAILED' }]]) {
+    const d = await recoveryPage({ attempts });
+    assert.equal(d.m.ui.state.error?.code, 'INVALID_ATTEMPT');
+    assert.deepEqual(d.m.ui.state.actions, []);
+    assert.ok(d.calls.every(row => row.method === 'GET'));
+  }
+  const read = await recoveryPage({}, { capabilities: ['workbench:read'] });
+  assert.deepEqual(read.m.ui.state.actions, []);
+  assert.doesNotMatch(read.html(), /data-act="reconcile"/);
+});
+
+test('已知失敗通知補送中斷後綁定原分項，切到其他操作不得重送，回到同版只可原鍵查回', async () => {
+  const d = await recoveryPage({ operation: 'notification.send', status: 'FAILED', available_actions: ['resend'] });
+  const other = { ...originalTask, task_id: taskId.slice(0, -1) + '2', revision: 4,
+    operation: 'publication.update', attempts: [], available_actions: ['reconcile'] };
+  d.data.items.push(other);
+  d.srv.addRoute('/v1/support?task_id=' + other.task_id, () => json(other));
+  assert.match(d.html(), /仍須查核送達結果/);
+  d.srv.addRoute('/v1/support/resend', () => { throw new Error('中斷'); });
+  await d.click('resend', taskId);
+  assert.equal(d.calls.at(-1).path, operationPath);
+  assert.match(d.html(), /結果未知/);
+  assert.doesNotMatch(d.html(), /data-act="resend"/);
+  await d.click('back');
+  await d.click('trace-operation', other.task_id);
+  assert.deepEqual(d.m.ui.state.actions, ['reconcile']);
+  assert.doesNotMatch(d.html(), /resend-store/);
+  await assert.rejects(d.m.ui.resend(d.m.ui.state.token));
+  await d.click('back');
+  await d.click('trace-operation', taskId);
+  d.srv.addRoute('/v1/support/resend', () => {
+    Object.assign(d.detail, { status: 'WAITING', revision: 6, available_actions: [] });
+    return json(d.detail);
+  });
+  await d.click('resend-store');
+  const calls = d.calls.filter(row => row.method === 'POST');
+  assert.equal(calls.length, 2);
+  assert.deepEqual(calls[0], calls[1]);
+  assert.ok(calls[0].headers['Idempotency-Key']);
+  assert.match(d.html(), /等待處理/);
+  assert.doesNotMatch(d.html(), /已送達|resend-store|data-act="resend"/);
+});
+
+test('通知補送後查回較舊的失敗版本時，不得再次補送或宣稱已查回', async () => {
+  const d = await recoveryPage({ operation: 'notification.send', status: 'FAILED', available_actions: ['resend'] });
+  const accepted = { ...d.detail, revision: 6, status: 'WAITING', available_actions: [] };
+  d.srv.addRoute('/v1/support/resend', () => json(accepted));
+  await d.click('resend', taskId);
+  for (let count = 0; count < 2; ++count) {
+    assert.equal(d.calls.at(-1).path, operationPath);
+    assert.deepEqual(d.m.ui.state.actions, []);
+    assert.doesNotMatch(d.html(), /已查回原操作|data-act="resend"|resend-store|已送達/);
+    await d.click('recheck');
+  }
+  Object.assign(d.detail, accepted);
+  await d.click('recheck');
+  assert.match(d.html(), /等待處理/);
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+});
+
+test('錯工作的復原回覆不可用來判定成功，撤權後不再保有操作資料', async () => {
+  const d = await recoveryPage();
+  d.srv.addRoute('/v1/support/reconcile', () => json({ ...d.detail, status: 'DONE', work_id: 'another' }));
+  await d.click('reconcile', taskId);
+  assert.doesNotMatch(d.html(), /已查回原操作|已完成/);
+  assert.equal(d.calls.at(-1).path, operationPath);
+  d.srv.addRoute(operationPath, () => json({ code: 'SCOPE_DENIED' }, 403));
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'DENIED');
+  assert.ok(!JSON.stringify(d.m.ui.state).includes(taskId));
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+});
+
+test('維運從待處理清單追到原操作，退款處理與通知失敗不混用，重新查核不會重做操作', async () => {
+  const d = await openStore('support', { items: [originalTask] });
+  assert.ok(d.html().includes('退款　處理中') && d.html().includes('通知　派送失敗'));
+  d.srv.addRoute(operationPath, () => json({ ...originalTask, attempts: [
+    { attempt_no: 2, attempt_kind: 'RECONCILE', observation_sequence: 1, outcome: 'UNKNOWN', observed_at: sourceAt,
+      payload: 'hidden-payload' },
+  ] }));
+  await d.m.handle('trace-operation', 'unlisted');
+  assert.equal(d.calls.length, 2);
+  await d.click('trace-operation', taskId);
+  assert.equal(d.calls.at(-1).path, operationPath);
+  assert.match(d.html(), /第 2 次/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden-|data-act="inspect"/);
+  await d.click('recheck');
+  assert.equal(d.calls.at(-1).path, operationPath);
+  await d.click('open-work', 'w1');
+  assert.equal(d.calls.at(-1).path, '/v1/workbench/works/w1/status');
+  await d.click('back');
+  assert.ok(d.e('open-work-w1').focused);
+  await d.click('back');
+  assert.ok(d.e('trace-' + taskId).focused);
+  assert.ok(d.calls.every(request => request.method === 'GET'));
+});
+
+test('追查回應不符原租戶、工作、分項或操作時不呈現其他案件', async () => {
+  for (const changes of [{ tenant_id: 'B' }, { work_id: 'w2' }, { task_id: 'other' }, { operation: 'other' }]) {
+    const d = await openStore('support', { items: [originalTask] });
+    d.srv.addRoute(operationPath, () => json({ ...originalTask, ...changes, attempts: [] }));
+    await d.click('trace-operation', taskId);
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.doesNotMatch(d.html(), /w1|w2|other|booking.create|hidden-key/);
+  }
+  const bad = await openStore('support', { items: [{ ...originalTask, tenant_id: 'B' }] });
+  assert.equal(bad.m.ui.state.phase, 'ERROR');
+});
+
+const technician = { subject_kind: 'SUPPORT', capabilities: ['support.inspect'], actor_id: 'service' };
+const inspect = '/v1/support/inspect';
+
+test('單次支援只核對本人票券，未授權、格式不符或額外欄位不能查閱', async () => {
+  for (const capabilities of [[], ['workbench:read'], ['support.inspect', 'workbench:read']]) {
+    const bad = await openStore('support', {}, { ...technician, capabilities });
+    assert.doesNotMatch(bad.html(), /inspect-btn|open-store-view|open-thread/);
+    await bad.m.handle('inspect');
+    assert.equal(bad.calls.length, 1);
+  }
+  const d = await openStore('support', {}, technician);
+  const { token } = d.m.ui.state;
+  await d.click('inspect');
+  assert.ok(d.e('store-error').focused);
+  await assert.rejects(d.m.ui.submit(token, 'inspect', { approval_id: taskId, account_id: 'other' }));
+  assert.throws(() => d.m.ui.edit(token, 'inspect', { approval_id: taskId }));
+  assert.equal(d.calls.length, 1);
+  d.srv.addRoute(inspect, () => json({ channel: '<OTA>', checked_at: sourceAt, internal: 'hidden' }));
+  d.input('approval-id', taskId);
+  await d.click('inspect');
+  assert.equal(d.e('approval-id').value, '');
+  assert.match(d.html(), /&lt;OTA&gt;/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden|approval-id|inspect-btn|000000000901/);
+  await d.m.handle('inspect');
+  assert.deepEqual(d.calls.map(r => r.path), ['/v1/context', inspect]);
+});
+
+test('單次查閱不得呈現其他店的查核結果，也不能改送其他核准', async () => {
+  const d = await openStore('support', {}, technician);
+  d.srv.addRoute(inspect, () => json({ tenant_id: 'B', channel: '別店渠道', checked_at: sourceAt }));
+  d.input('approval-id', taskId);
+  await d.click('inspect');
+  assert.match(d.html(), /勿重送票券/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /別店渠道|查閱已結束|000000000901|inspect-btn/);
+  assert.deepEqual(d.calls.map(r => r.path), ['/v1/context', inspect]);
+});
+
+test('一次性支援票回覆中斷不重發、不保留票券或假定查閱成功', async () => {
+  const d = await openStore('support', {}, technician);
+  d.srv.addRoute(inspect, () => { throw new Error('中斷'); });
+  d.input('approval-id', taskId);
+  await d.click('inspect');
+  assert.match(d.html(), /勿重送票券/);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /000000000901|inspect-btn|查閱已結束/);
+  await d.m.handle('inspect');
+  await assert.rejects(d.m.ui.resend(d.m.ui.state.token));
+  assert.deepEqual(d.calls.map(r => r.path), ['/v1/context', inspect]);
+});
+
+
+const improvementId = '10000000-0000-4000-8000-000000000001';
+const improvementPath = '/v1/workbench/works/' + improvementId;
+
+const serviceVersion = '10000000-0000-4000-8000-000000000002';
+const otaAccount = '10000000-0000-4000-8000-000000000003';
+const directAccount = '10000000-0000-4000-8000-000000000004';
+
+test('改善交辦已受理但重讀中斷時只查同一工作，直到清單列出最新狀態', async () => {
+  const report = improvementFixture();
+  const d = await openStore('metrics', report);
+  d.srv.addRoute('/v1/metrics/plan', () => json({ work_id: improvementId, proposal_id: serviceVersion,
+    mode: 'POLICY_AUTHORIZED', status: 'RUNNING', replayed: false }));
+  d.srv.addRoute('/v1/metrics', () => json({ code: 'UNAVAILABLE' }, 503));
+  await d.click('plan', 'clarify');
+  for (let i = 0; i < 2; i++) {
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.match(d.html(), /已交辦改善工作/);
+    assert.ok(d.html().includes(improvementId));
+    assert.match(d.html(), /尚未查到最新狀態/);
+    assert.doesNotMatch(d.html(), /data-act="plan"|resend-store|已完成/);
+    await d.click('recheck');
+  }
+  d.srv.addRoute('/v1/metrics', () => json(report));
+  await d.click('recheck');
+  assert.match(d.html(), /清單尚未查到這筆工作/);
+  report.improvements = [{ work_id: improvementId, status: 'CANCELLED', objective: '核對接送時間' }];
+  await d.click('recheck');
+  assert.match(d.html(), /最新狀態為已取消/);
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+  assert.ok(d.calls.slice(3).every(row => row.method === 'GET' && row.path === '/v1/metrics'));
+});
+
+test('改善交辦已有收據但清單尚未更新，切換期間只查原工作並保留其他草稿', async () => {
+  const report = improvementFixture();
+  const d = await openStore('metrics', report);
+  d.srv.addRoute('/v1/metrics/plan', () => json({ work_id: improvementId, proposal_id: serviceVersion,
+    mode: 'POLICY_AUTHORIZED', status: 'RUNNING', replayed: true }));
+  await d.click('plan', 'clarify');
+  assert.match(d.html(), /清單尚未查到這筆工作/);
+  const path = '/v1/metrics?start=' + report.start + '&end=' + report.end;
+  d.srv.addRoute(path, () => json(report));
+  d.input('goal-clarify', '下一次交辦的草稿');
+  await d.click('report-period');
+  assert.equal(d.calls.at(-1).path, path);
+  assert.ok(d.html().includes(improvementId));
+  assert.doesNotMatch(d.html(), /data-act="plan"|resend-store/);
+  const { option_id, option_version } = report.plans.options[0];
+  await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'plan',
+    { option_id, option_version, objective: '下一次交辦的草稿' }));
+  assert.equal(d.calls.at(-1).path, path);
+  report.improvements = [{ work_id: improvementId, status: 'COMPLETED', objective: '核對接送時間' }];
+  await d.click('recheck');
+  assert.match(d.html(), /最新狀態為已完成/);
+  assert.match(d.html(), /data-act="plan"/);
+  assert.equal(d.e('goal-clarify').value, '下一次交辦的草稿');
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+});
+
+test('查回原改善工作後重讀失敗，撤權或離開原頁均清除收據', async () => {
+  for (const end of ['recheck', 'back', 'logout']) {
+    const report = improvementFixture();
+    const d = await openStore('metrics', report);
+    d.srv.addRoute('/v1/metrics/plan', () => json({ work_id: improvementId, proposal_id: serviceVersion,
+      mode: 'POLICY_AUTHORIZED', status: 'RUNNING', replayed: true }));
+    d.srv.addRoute('/v1/metrics', () => { throw new Error('讀取中斷'); });
+    await d.click('plan', 'clarify');
+    assert.match(d.html(), /已查回原工作/);
+    assert.ok(d.html().includes(improvementId));
+    d.srv.addRoute('/v1/metrics', () => json({ code: 'SCOPE_DENIED' }, 403));
+    await d.click(end);
+    assert.ok(!d.html().includes(improvementId));
+    if (end === 'recheck') assert.equal(d.m.ui.state.phase, 'DENIED');
+    if (end === 'back') {
+      d.srv.addRoute('/v1/metrics', () => json(report));
+      await d.click('open-store-view', 'metrics');
+      assert.equal(d.m.ui.state.phase, 'PARTIAL');
+      assert.ok(!d.html().includes(improvementId));
+    }
+    assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+  }
+});
+
+function improvementWork({ direct = false } = {}) {
+  const report = improvementFixture();
+  const option = report.plans.options[0];
+  const work = { work_id: improvementId, objective: option.title, status: 'WAITING_DECISION' };
+  report.improvements = [work];
+  const work_id = { tenant_id: 'A', id: improvementId };
+  const target_id = { tenant_id: 'A', id: '10000000-0000-4000-8000-000000000005' };
+  const item = (channel, account) => ({
+    item_id: `publish:${serviceVersion}:${channel}:${account}:1`, channel, account, resource_ref: target_id,
+    resource_revision: 2, operation: option.operation, purpose: option.purpose, expires_at: expires,
+  });
+  const manifest_items = [item('OTA', otaAccount)];
+  if (direct) manifest_items.unshift(item('DIRECT', directAccount));
+  const waiting_decision = { decision_ref: { tenant_id: 'A', id: 'adjust' } };
+  const decision = { id: 'adjust', revision: 1, work_id, tenant_id: 'A', status: 'PENDING',
+    decision_type: 'IMPROVEMENT_COMMERCIAL_DECISION', expires_at: expires, payload_hash: 'b'.repeat(64),
+    options: [{ option_id: 'approve', description: '批准這份改善內容' }, { option_id: 'defer', description: '維持現況' }],
+    display_payload: { tenant_id: 'A', work_id, work_revision: 3, owner_revision: 9, target_id, target_type: 'SERVICE',
+      target_revision: 2, operation: option.operation, purpose: option.purpose, service_or_policy_version: 'pickup-v2',
+      expires_at: expires, customer_impact: option.customer_impact, cost_impact: option.cost_impact,
+      content_diff: option.content_diff, shared_resource_impact: option.shared_resource_impact,
+      required_consent_refs: [], approval_option_id: 'approve', manifest_items } };
+  const detail = { ...work, work_type: 'IMPROVEMENT', case_id: 'case-1', revision: 2, can_review_improvement: true,
+    waiting_decision, decision_card: { ...decision, decision_id: decision.id }, improvements: [] };
+  const preview = structuredClone({ work: { ...work_id, status: work.status, waiting_decision }, decision,
+    approval_nonce_id: 'private-once' });
+  return { report, detail, preview };
+}
+
+async function openImprovement(scenario, context = {}) {
+  const { report, detail, preview } = scenario;
+  const d = await openStore('metrics', report, context);
+  d.srv.addRoute(improvementPath + '/status', () => json(detail));
+  d.srv.addRoute(improvementPath + '/request-decision', () => json(preview));
+  await d.click('open-work', improvementId);
+  return d;
+}
+
+test('方案交辦只接受目前授權和工作目標，回覆後從同一份清單開啟原工作', async () => {
+  const { report, detail } = improvementWork();
+  report.improvements = [];
+  const d = await openStore('metrics', report);
+  for (const phrase of ['新增 &lt;接送說明&gt;', '營收可能增加', '不代表現金節省', '共用工時', '尚無來電量',
+    '工作量 增加', '最低樣本 5']) assert.ok(d.html().includes(phrase), phrase);
+  d.input('goal-clarify', ' ');
+  await d.click('plan', 'clarify');
+  assert.match(d.e('store-error').textContent, /工作目標/);
+  d.input('goal-clarify', '改善接送說明');
+  d.srv.addRoute('/v1/metrics/plan', () => {
+    report.improvements.push({ work_id: improvementId, status: 'RUNNING', objective: '改善接送說明' });
+    return json({ work_id: improvementId, proposal_id: '10000000-0000-4000-8000-000000000002',
+      mode: 'POLICY_AUTHORIZED', status: 'RUNNING', replayed: false, decision_id: null });
+  });
+  await d.click('plan', 'clarify');
+  assert.match(d.html(), /已依既有授權受理，執行結果待查核/);
+  assert.equal(d.calls.at(-1).path, '/v1/metrics');
+  assert.equal(d.calls.filter(call => call.method === 'POST').length, 1);
+  d.srv.addRoute(improvementPath + '/status', () => json(detail));
+  await d.click('open-work', improvementId);
+  assert.equal(d.calls.at(-1).path, improvementPath + '/status');
+  assert.match(d.html(), /返回經營總覽/);
+  await d.click('back');
+  assert.ok(d.e('open-work-' + improvementId).focused);
+});
+
+test('改善目標只在仍有權交辦的同版方案續填，送出與換版不影響其他草稿', async () => {
+  const report = improvementFixture();
+  const first = report.plans.options[0];
+  const second = { ...first, option_id: 'pickup', option_version: 'b'.repeat(64), title: '整理接送資訊' };
+  report.plans.options.push(second);
+  const d = await openStore('metrics', report);
+  assert.match(d.html(), /工作目標.*合作渠道.*內部/);
+  d.input('goal-clarify', '減少集合地點誤解');
+  d.input('goal-pickup', '減少來電');
+  await d.click('back');
+  await d.click('open-store-view', 'metrics');
+  assert.equal(d.e('goal-clarify').value, '減少集合地點誤解');
+  assert.equal(d.e('goal-pickup').value, '減少來電');
+  first.option_version = 'c'.repeat(64);
+  await d.click('recheck');
+  assert.equal(d.e('goal-clarify').value, first.title);
+  assert.equal(d.e('goal-pickup').value, '減少來電');
+  d.input('goal-clarify', '縮短集合時間');
+  d.srv.addRoute('/v1/metrics/plan', () => json({ work_id: improvementId,
+    proposal_id: '10000000-0000-4000-8000-000000000002', mode: 'POLICY_AUTHORIZED', status: 'RUNNING', replayed: false }));
+  await d.click('plan', 'clarify');
+  assert.deepEqual(d.calls.filter(call => call.method === 'POST').map(call => JSON.parse(call.body)), [{
+    option_id: first.option_id, option_version: first.option_version, objective: '縮短集合時間',
+  }]);
+  assert.equal(d.e('goal-clarify').value, first.title);
+  assert.equal(d.e('goal-pickup').value, '減少來電');
+  report.can_plan = false;
+  await d.click('recheck');
+  assert.equal(d.doc.getElementById('goal-pickup'), undefined);
+  report.can_plan = true;
+  await d.click('recheck');
+  assert.equal(d.e('goal-pickup').value, second.title);
+});
+
+test('跨店、不完整或把預測當實績的方案不可交辦，過期或唯讀仍可檢視原方案', async () => {
+  for (const change of [p => p.projections.Revenue.is_estimate = false, p => delete p.projections.Customer,
+    p => p.observation.sources = [],
+    p => p.target_scope.tenant_id = 'B', p => p.causality = 'proven', p => delete p.observation.start,
+    p => p.commercial_commitment_change = true, p => p.shared_resource_impact.access_token = 'hidden']) {
+    const report = improvementFixture();
+    change(report.plans.options[0]);
+    const d = await openStore('metrics', report);
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden|data-act="plan"/);
+    assert.equal(d.calls.length, 2);
+  }
+  for (const reason of ['revoked', 'expired', 'reader']) {
+    const report = improvementFixture();
+    if (reason === 'revoked') report.can_plan = false;
+    if (reason === 'expired') report.plans.options[0].expires_at = sourceAt;
+    const d = await openStore('metrics', report, reason === 'reader' ? { capabilities: ['workbench:read'] } : {});
+    assert.match(d.html(), /標示集合處/);
+    assert.doesNotMatch(d.html(), /data-act="plan"/);
+    assert.deepEqual(d.m.ui.state.actions, []);
+  }
+});
+
+test('錯店交辦收據不可當成已受理，只回讀原清單，不保留錯店工作識別', async () => {
+  const d = await openStore('metrics', improvementFixture());
+  d.srv.addRoute('/v1/metrics/plan', () => json({ tenant_id: 'B', work_id: improvementId,
+    proposal_id: serviceVersion, status: 'RUNNING', mode: 'POLICY_AUTHORIZED', replayed: false }));
+  await d.click('plan', 'clarify');
+  assert.match(d.html(), /結果未知/);
+  assert.doesNotMatch(d.html(), /已交辦改善工作|已查回原工作|data-act="plan"/);
+  assert.ok(!JSON.stringify(d.m.ui.state).includes(improvementId));
+  assert.deepEqual(d.calls.map(r => r.path), ['/v1/context', '/v1/metrics', '/v1/metrics/plan', '/v1/metrics']);
+});
+
+test('交辦回覆中斷後換版只能核對原清單，不能用舊目標重送', async () => {
+  const report = improvementFixture();
+  const d = await openStore('metrics', report);
+  d.srv.addRoute('/v1/metrics/plan', () => {
+    report.plans.options[0].option_version = 'new';
+    throw new Error('回覆中斷');
+  });
+  await d.click('plan', 'clarify');
+  assert.equal(d.calls.at(-1).path, '/v1/metrics');
+  assert.match(d.html(), /無法從最新狀態判定上次操作是否生效/);
+  assert.doesNotMatch(d.html(), /resend-store|已交辦改善工作/);
+  await assert.rejects(d.m.ui.resend(d.m.ui.state.token));
+  assert.equal(d.calls.filter(row => row.method === 'POST').length, 1);
+});
+
+for (const choice of ['approve', 'defer']) test('改善決定沿用目前工作版本、完整內容和單次確認 ' + choice, async () => {
+  const current = improvementWork();
+  const d = await openImprovement(current);
+  for (const text of ['營運改善決定', '新增 &lt;接送說明&gt;', '共用工時', '成本仍待確認', otaAccount, 'pickup-v2']) {
+    assert.ok(d.html().includes(text), text);
+  }
+  assert.doesNotMatch(d.html(), /data-act="submit"|本次不使用素材/);
+  await d.click('request-decision');
+  assert.deepEqual(JSON.parse(d.calls.at(-1).body), { expires_at: expires, decision_id: 'adjust',
+    if_match_revision: 1, if_match_payload_hash: 'b'.repeat(64) });
+  assert.deepEqual(d.m.ui.state.actions, ['submit']);
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-once/);
+  await d.click('submit');
+  assert.match(d.e('work-error').textContent, /先選擇/);
+  d.srv.addRoute('/v1/workbench/decisions/adjust/submit', () => {
+    current.detail.status = choice === 'defer' ? 'CANCELLED' : 'RUNNING';
+    delete current.detail.decision_card;
+    return json({ status: current.detail.status });
+  });
+  d.e('decision-option-' + Number(choice === 'defer')).checked = true;
+  await Promise.all([d.click('submit'), d.click('submit')]);
+  const selected = d.calls.filter(r => r.path.endsWith('/submit'));
+  assert.equal(selected.length, 1);
+  assert.deepEqual(JSON.parse(selected[0].body), { selected_option_id: choice, if_match_revision: 1,
+    if_match_payload_hash: 'b'.repeat(64) });
+  assert.equal(selected[0].headers['X-Approval-Nonce'], 'private-once');
+  assert.equal(d.calls.at(-1).path, improvementPath + '/status');
+  assert.equal(d.m.ui.state.data.status, current.detail.status);
+});
+
+test('雙渠道改善須逐項列出完整帳號，核對後只送一份綁定原版的決定', async () => {
+  const current = improvementWork({ direct: true });
+  const d = await openImprovement(current);
+  const bothChannels = () => {
+    for (const token of ['DIRECT', directAccount, 'OTA', otaAccount]) assert.ok(d.html().includes(token), token);
+  };
+  bothChannels();
+  await d.click('request-decision');
+  bothChannels();
+  assert.deepEqual(d.m.ui.state.actions, ['submit']);
+  d.srv.addRoute('/v1/workbench/decisions/adjust/submit', () => {
+    current.detail.status = 'RUNNING';
+    delete current.detail.decision_card;
+    return json({ status: current.detail.status });
+  });
+  d.e('decision-option-0').checked = true;
+  await Promise.all([d.click('submit'), d.click('submit')]);
+  const submitted = d.calls.filter(r => r.path.endsWith('/submit'));
+  assert.equal(submitted.length, 1);
+  assert.equal(submitted[0].headers['X-Approval-Nonce'], 'private-once');
+  assert.deepEqual(JSON.parse(submitted[0].body), { selected_option_id: 'approve',
+    if_match_revision: 1, if_match_payload_hash: 'b'.repeat(64) });
+  assert.equal(d.calls.at(-1).path, improvementPath + '/status');
+  assert.equal(d.m.ui.state.data.status, 'RUNNING');
+});
+
+test('改善分項缺漏、重複、錯序、異店或版次不符時不能核准，核對後少一個渠道也不能送出', async () => {
+  for (const change of [
+    rows => rows.reverse(),
+    rows => rows.push({ ...rows[1], item_id: rows[1].item_id.slice(0, -1) + '2' }),
+    rows => rows[1].resource_ref = { ...rows[1].resource_ref, tenant_id: 'B' },
+    rows => rows[1].resource_revision++,
+    rows => rows[1].item_id = rows[1].item_id.replace(serviceVersion, improvementId),
+    rows => rows[1].item_id = rows[1].item_id.replace('OTA', 'DIRECT'),
+    rows => rows[1].item_id = rows[1].item_id.replace(otaAccount, directAccount),
+    rows => rows[1].item_id = rows[1].item_id.slice(0, -1) + '0',
+    rows => delete rows[1].item_id,
+  ]) {
+    const current = improvementWork({ direct: true });
+    change(current.detail.decision_card.display_payload.manifest_items);
+    const d = await openImprovement(current);
+    assert.doesNotMatch(d.html(), /data-act="request-decision"|data-act="submit"/);
+    assert.ok(!d.calls.some(r => r.method === 'POST'));
+  }
+  const current = improvementWork({ direct: true });
+  current.preview.decision.display_payload.manifest_items.pop();
+  const d = await openImprovement(current);
+  await d.click('request-decision');
+  assert.ok(!d.m.ui.state.actions.includes('submit'));
+  assert.ok(!d.calls.some(r => r.path.endsWith('/submit')));
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-once/);
+});
+
+test('非主管、異店、異版、錯工作和過期改善不提供核准，預覽換內容不得沿用原決定', async () => {
+  for (const change of [d => d.can_review_improvement = false, d => delete d.waiting_decision,
+    d => d.waiting_decision.decision_ref.id = 'other', d => d.decision_card.display_payload.target_id.tenant_id = 'B',
+    d => d.decision_card.display_payload.manifest_items[0].resource_revision++,
+    d => d.decision_card.display_payload.work_id.id = 'other', d => d.decision_card.expires_at = sourceAt,
+    d => d.decision_card.tenant_id = 'B', d => d.decision_card.display_payload.work_revision++,
+    d => d.owner_revision = 10]) {
+    const current = improvementWork();
+    change(current.detail);
+    const d = await openImprovement(current);
+    assert.doesNotMatch(d.html(), /data-act="request-decision"|data-act="submit"/);
+    assert.ok(!d.calls.some(row => row.method === 'POST'));
+  }
+  for (const change of [r => r.decision.display_payload.cost_impact.estimate = '已免費',
+    r => r.decision.display_payload.manifest_items[0].account = 'different',
+    r => r.decision.options[1].description = '改成核准', r => delete r.approval_nonce_id]) {
+    const current = improvementWork();
+    change(current.preview);
+    const d = await openImprovement(current);
+    await d.click('request-decision');
+    assert.ok(!d.m.ui.state.actions.includes('submit'));
+    assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /private-once|已免費|改成核准/);
+  }
+});
+
+const observedProposal = '10000000-0000-4000-8000-000000000017';
+function observedImprovement() {
+  const scenario = improvementWork();
+  const { report, detail } = scenario;
+  const [option] = report.plans.options;
+  const pair = { metric_key: 'refund_adjusted_revenue', timezone: report.timezone, currency: 'TWD',
+    currency_scale_ref: 'twd-v2', comparable: true, caveats: ['concurrent_promotion', 'partial_execution'],
+    baseline: { value: 0, denominator: 5, period_start: '2026-12-26T00:00:00+08:00', period_end: '2027-01-02T00:00:00+08:00' },
+    observation: { value: 150, denominator: 6, period_start: '2027-01-02T00:00:00+08:00', period_end: '2027-01-09T00:00:00+08:00' },
+    delta: 150, delta_unit: 'minor_units', causality: 'not_established' };
+  detail.status = 'PARTIAL';
+  detail.fees = [{ id: 'fee-1', usage_kind: 'WORK_COMPLETED', amount_minor_units: '9007199254740993',
+    currency: 'EUR', currency_scale_ref: 'euro-v1' }];
+  detail.improvements = [{ id: observedProposal, revision: 1, work_id: improvementId, status: 'APPLIED',
+    cost_impact: option.cost_impact, shared_resource_impact: option.shared_resource_impact,
+    effect: { proposal_id: observedProposal, proposal_revision: 1, proposal_status: 'APPLIED',
+      summary_state: 'OBSERVED_NOT_COMPARABLE', causality: 'not_established',
+      attribution_limit: 'OBSERVED_CHANGE_ONLY_NO_CAUSAL_CLAIM',
+      execution: { work_id: improvementId, work_status: detail.status, work_revision: detail.revision,
+        authorization_mode: 'COMMERCIAL_DECISION', effective_at: sourceAt, live_channels: ['DIRECT'],
+        unfinished_channels: ['OTA'], partial_execution: true, evidence_refs: [{ external_ref: 'hidden' }] },
+      observation: { state: 'RECORDED', evaluated_at: expires, plan: {
+        ...option.observation, schema: 'improvement-window-v1', decision: 'OBSERVE', tenant_id: 'A',
+        case_id: detail.case_id, work_id: improvementId, proposal_id: observedProposal, revision: 1 },
+        comparisons: [pair, { ...pair, metric_key: 'known_cost_contribution', currency: 'USD',
+          currency_scale_ref: 'usd-v1', baseline: null, observation: { ...pair.observation, value: 0, denominator: 2 },
+          delta: null, comparable: false, caveats: ['insufficient_sample', 'missing_baseline', 'partial_execution'] }] } } }];
+  return scenario;
+}
+
+function trackingWork() {
+  const current = observedImprovement();
+  const row = current.detail.improvements[0];
+  row.effect.summary_state = 'UPDATED_AWAITING_OBSERVATION';
+  Object.assign(row.effect.observation, { state: 'OBSERVING', comparisons: [], evaluated_at: null });
+  current.detail.can_track = true;
+  return current;
+}
+
+test('觀察計畫必須對應同店同案、原工作和提案版本，不能換用其他時區的結果', async () => {
+  for (const patch of [{ tenant_id: 'B' }, { case_id: 'other' }, { work_id: serviceVersion },
+    { proposal_id: serviceVersion }, { revision: 2 }, { timezone: 'Pacific/Auckland' },
+    { original_end: '2026-01-01', sequence: 1, control: 'EXTEND' }]) {
+    const current = observedImprovement();
+    Object.assign(current.detail.improvements[0].effect.observation.plan, patch);
+    const d = await openImprovement(current);
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.doesNotMatch(d.html(), /差額 150|已上線　DIRECT/);
+  }
+});
+
+test('觀察比較沿用當地日界與原基準，延長後只列兩期數據，不能沿用舊差額', async () => {
+  const current = observedImprovement();
+  const { observation } = current.detail.improvements[0].effect;
+  const [pair] = observation.comparisons;
+  Object.assign(pair.baseline, { period_start: '2026-12-25T16:00:00Z', period_end: '2027-01-01T16:00:00Z' });
+  Object.assign(pair.observation, { period_start: '2027-01-02T00:00:00+08:00', period_end: '2027-01-08T16:00:00Z' });
+  const d = await openImprovement(current);
+  assert.match(d.html(), /差額 150/);
+  Object.assign(observation.plan, { original_end: observation.plan.end, end: '2027-01-14', sequence: 1, control: 'EXTEND' });
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.doesNotMatch(d.html(), /差額 150/);
+  for (const row of observation.comparisons) {
+    row.observation.period_end = '2027-01-13T16:00:00Z';
+    row.comparable = false;
+    row.delta = null;
+    row.caveats = ['period_length_changed'];
+  }
+  await d.click('recheck');
+  assert.match(d.html(), /0（分母 2）/);
+  assert.match(d.html(), /0（分母 5）/);
+  assert.match(d.html(), /目前不可直接比較/);
+  assert.doesNotMatch(d.html(), /差額 150/);
+  pair.baseline.period_start = '2026-12-20T16:00:00Z';
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.ok(d.calls.every(row => row.method === 'GET'));
+});
+
+test('原工作區分尚未開始、觀察中和已到期未結算，不用裝置時間推定成果', async () => {
+  const current = trackingWork();
+  const observation = current.detail.improvements[0].effect.observation;
+  const d = await openImprovement(current);
+  for (const [state, label] of [['SCHEDULED', '尚未開始觀察'], ['OBSERVING', '觀察中'], ['DUE', '觀察期已到，待結算']]) {
+    observation.state = state;
+    await d.click('recheck');
+    assert.ok(d.html().includes(label), state);
+    assert.doesNotMatch(d.html(), /差額 150|已有觀察，另有干擾因素/);
+  }
+  observation.plan.control = 'STOP';
+  await d.click('recheck');
+  assert.equal(d.m.ui.state.phase, 'ERROR');
+  assert.doesNotMatch(d.html(), /確認調整追蹤/);
+});
+
+test('店長在原工作延長或停止觀察，版本獨立且不停止渠道', async () => {
+  const current = trackingWork();
+  const d = await openImprovement(current);
+  const row = current.detail.improvements[0].effect;
+  const option = { work_id: improvementId, proposal_id: observedProposal, expected_revision: 1, sequence: 0,
+    control: 'EXTEND', end: '2027-01-14' };
+  assert.match(d.html(), /確認調整追蹤/);
+  for (const data of [{ proposal_id: improvementId }, { sequence: 2 }, { end: '2027-01-09' },
+    { start: '2027-01-01' }, { control: 'STOP' }, { expected_revision: 3 }]) {
+    await assert.rejects(d.m.ui.submit(d.m.ui.state.token, 'observe', { ...option, ...data }));
+  }
+  const path = '/v1/metrics/observe';
+  d.srv.addRoute(path, () => {
+    Object.assign(row.observation.plan, { original_end: '2027-01-09', end: option.end, sequence: 1, control: 'EXTEND' });
+    return json({ ...option, revision: 1, sequence: 1 });
+  });
+  d.input('observe-action-' + observedProposal, 'EXTEND');
+  d.input('observe-end-' + observedProposal, option.end);
+  await Promise.all([d.click('observe', observedProposal), d.click('observe', observedProposal)]);
+  const posts = () => d.calls.filter(call => call.method === 'POST');
+  assert.equal(posts().length, 1);
+  assert.equal(posts()[0].path, path);
+  assert.deepEqual(JSON.parse(posts()[0].body), option);
+  assert.ok(posts()[0].headers['Idempotency-Key']);
+  assert.match(d.html(), /基準期維持原設定/);
+  d.srv.addRoute(path, () => json({}, 504));
+  d.input('observe-action-' + observedProposal, 'STOP');
+  await d.click('observe', observedProposal);
+  assert.equal(d.calls.at(-1).path, improvementPath + '/status');
+  assert.deepEqual(JSON.parse(posts()[1].body), { work_id: improvementId, proposal_id: observedProposal,
+    expected_revision: 1, sequence: 1, control: 'STOP' });
+  assert.ok(d.m.ui.state.pending.unknown && !d.m.ui.state.actions.length);
+  row.summary_state = 'OBSERVATION_STOPPED';
+  row.observation.state = 'STOPPED';
+  Object.assign(row.observation.plan, { control: 'STOP', sequence: 2 });
+  await d.click('recheck');
+  assert.equal(posts().length, 2);
+  assert.ok(!d.m.ui.state.pending);
+  assert.match(d.html(), /追蹤已停止/);
+  assert.doesNotMatch(d.html(), /確認調整追蹤/);
+});
+
+test('無追蹤授權與已結算觀察不顯示異動', async () => {
+  const current = trackingWork();
+  current.detail.can_track = false;
+  const d = await openImprovement(current);
+  assert.doesNotMatch(d.html(), /確認調整追蹤/);
+  current.detail.can_track = true;
+  current.detail.improvements[0].effect.observation.state = 'RECORDED';
+  await d.click('recheck');
+  assert.ok(!d.m.ui.state.actions.includes('observe'));
+  assert.doesNotMatch(d.html(), /確認調整追蹤/);
+});
+
+test('原工作區分核准、部分生效、觀察和歸因限制，保留零與缺值，分列原計費幣別及量尺', async () => {
+  const current = observedImprovement();
+  const d = await openImprovement(current);
+  for (const part of ['部分完成', '已上線　DIRECT', '尚未上線　OTA', '逐案核准', '最低樣本 5',
+    '成本仍待確認', '共用工時', '0（分母 2）', '0（分母 5）', '150（分母 6）', '差額 150 最小單位', 'TWD twd-v2', '同期有促銷',
+    '已有觀察，兩期不可直接比較', '樣本不足、缺少前期資料',
+    '前期　缺資料', '目前不可直接比較', '無法據此判定改善工作造成了這些結果', '9007199254740993 EUR', 'euro-v1']) {
+    assert.ok(d.html().includes(part), part);
+  }
+  assert.doesNotMatch(d.html() + JSON.stringify(d.m.ui.state), /hidden/);
+  assert.deepEqual(d.calls.map(row => row.path), ['/v1/context', '/v1/metrics', improvementPath + '/status']);
+  const { effect } = current.detail.improvements[0];
+  const pair = effect.observation.comparisons[0];
+  pair.baseline.denominator = 4;
+  Object.assign(pair, { comparable: false, caveats: ['partial_data', 'source_failed', 'insufficient_sample'] });
+  await d.click('recheck');
+  assert.match(d.html(), /資料不完整、來源讀取失敗、樣本不足/);
+  assert.doesNotMatch(d.html(), /差額 150|partial_data|source_failed/);
+  // 真實的空幣別分組保留零分母和缺值，沒有金額或可比較的差額。
+  effect.observation.comparisons = [pair];
+  Object.assign(pair, { currency: null, currency_scale_ref: null, delta: null, delta_unit: 'count',
+    caveats: ['empty_data', 'insufficient_sample', 'partial_execution', 'zero_denominator'] });
+  for (const sample of [pair.baseline, pair.observation]) Object.assign(sample, { value: null, denominator: 0 });
+  await d.click('recheck');
+  assert.match(d.html(), /缺資料（分母 0）/);
+  assert.match(d.html(), /期間內沒有資料、樣本不足/);
+  assert.doesNotMatch(d.html(), /差額 |TWD twd-v2/);
+  current.detail.fees[0].amount_minor_units = Number.MAX_SAFE_INTEGER + 1;
+  effect.summary_state = 'UPDATED_AWAITING_OBSERVATION';
+  Object.assign(effect.observation, { state: 'SCHEDULED', comparisons: [], evaluated_at: null });
+  await d.click('recheck');
+  assert.match(d.html(), /已更新，尚待觀察/);
+  assert.match(d.html(), /金額待查核/);
+  assert.doesNotMatch(d.html(), /差額 150|同期有促銷/);
+});
+
+test('異店、異工作、異版或將觀察當因果的成果不得呈現', async () => {
+  for (const change of [r => r.tenant_id = 'B', r => r.work_id = 'other', r => r.effect.execution.work_id = 'other',
+    r => r.effect.execution.work_revision++, r => r.effect.proposal_revision++, r => r.effect.causality = 'proven',
+    r => r.effect.observation.comparisons[0].currency_scale_ref = null,
+    r => r.effect.execution.tenant_id = 'B', r => r.effect.observation.comparisons[0].baseline.tenant_id = 'B',
+    r => r.effect.observation.comparisons[0].baseline.period_end = '2027-01-02',
+    r => r.effect.observation.comparisons[0].baseline.denominator = 4,
+    r => r.effect.observation.comparisons[0].observation.denominator = 4,
+    r => r.effect.observation.comparisons[0].observation.period_start = '2027-01-02T00:00:00Z',
+    r => r.effect.observation.comparisons[0].caveats = ['insufficient_sample']]) {
+    const current = observedImprovement();
+    change(current.detail.improvements[0]);
+    const d = await openImprovement(current);
+    assert.equal(d.m.ui.state.phase, 'ERROR');
+    assert.doesNotMatch(d.html(), /差額 150|共用工時|已上線　DIRECT/);
+  }
 });

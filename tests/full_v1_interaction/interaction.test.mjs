@@ -4,7 +4,7 @@ import { application } from '../../clients/full_v1/application.mjs';
 import { validate, groups } from '../../clients/full_v1/forms.mjs';
 import { Interaction } from '../../clients/full_v1/interaction.mjs';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { documentFixture, documentRef, versionedDocument, sourceReceipt, environment, onboardingFixture } from './workbench_dom.mjs';
+import { documentFixture, documentRef, versionedDocument, sourceReceipt, environment, onboardingFixture, reportFixture, improvementFixture } from './workbench_dom.mjs';
 
 const merchant = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
@@ -47,10 +47,6 @@ const journeys = [
     { refund: '原路退回', complaint: '追蹤' }, { refund: '受理', complaint: '追蹤' }, 'verify'],
   ['J-11', 'work', 'stop', { reason: '停止未發布部分' }, { live: 1, review: 'A', unknown: 'B', manual: 'C' },
     { live: 2, stopped: 'C' }, { live: 1, unknown: 'B', stopped: 'C' }, 'verify'],
-  ['J-12', 'metrics', 'improve', { metric: 'Profit', goal: '核對成本' }, { revenue: 100, cost: null },
-    { cost: 30, period: '本月' }, { cost: null, missing: '佣金' }, 'explain'],
-  ['J-13', 'plan', 'delegate', { option: '補齊接送說明' }, { pickup: { web: true, OTA: false } },
-    { updated: ['web', 'OTA'], causal: false }, { updated: ['web'], blocked: 'OTA' }, 'adjust'],
   ['J-15', 'work', 'take-over', { case_id: 'case', reason: '人工核對' }, { owner: 'AI' },
     { owner: '我', aiReply: false }, { owner: '其他人', aiReply: false }, 'verify'],
 ];
@@ -185,22 +181,87 @@ test('決策更新不沿用舊草稿，相同選項識別也須重選', async ()
   assert.equal(ui.draft('choose'), undefined);
 });
 
-test('新查詢先完成，舊錯誤與過期回應不能覆蓋；缺資料與零不同', async () => {
+const reporting = { ...merchant, actor_id: 'staff', available_views: ['metrics'] };
+for (const stale of [false, true]) test('J-13 改善交辦' + (stale ? ' 版本失效' : ' 原工作查回'), async () => {
+  const ui = new Interaction();
+  const report = improvementFixture();
+  const { option_id, option_version } = report.plans.options[0];
+  const body = { option_id, option_version, objective: '減少旅客詢問接送時間' };
+  const work_id = '10000000-0000-4000-8000-000000000001';
+  const sent = [];
+  await ui.connect(application(async (path, request) => {
+    if (path === '/v1/context') return response(reporting);
+    if (path === '/v1/metrics') return response(report);
+    assert.equal(path, '/v1/metrics/plan');
+    sent.push(request);
+    if (stale) return response({ code: 'PLAN_CHANGED' }, 409);
+    report.improvements.push({ work_id, objective: body.objective, status: 'RUNNING' });
+    return response({ work_id, proposal_id: '10000000-0000-4000-8000-000000000002', status: 'RUNNING',
+      mode: 'POLICY_AUTHORIZED', decision_id: null, decision_reason: null, replayed: false });
+  }), 'staff');
+  await ui.open({ group: 'metrics' });
+  const { token } = ui.state;
+  for (const altered of [{ option_id: 'other' }, { option_version: 'other' }, { objective: '' },
+    { objective: '長'.repeat(501) }, { policy_version: 'old' }, { commercial_commitment_change: false }]) {
+    await assert.rejects(ui.submit(token, 'plan', { ...body, ...altered }));
+  }
+  await ui.submit(token, 'plan', body);
+  assert.equal(sent.length, 1);
+  assert.ok(sent[0].headers['Idempotency-Key']);
+  assert.deepEqual(JSON.parse(sent[0].body), body);
+  assert.equal(ui.state.phase, stale ? 'ERROR' : 'RECEIVED');
+  if (!stale) assert.equal(ui.state.receipt.work_id, work_id);
+  await ui.refresh();
+  assert.deepEqual(ui.state.data.improvements, report.improvements);
+  await assert.rejects(ui.submit(token, 'plan', body));
+});
+
+for (const fail of [false, true]) test('J-12 查回經營總覽' + (fail ? ' 來源中斷' : ' 保留成本缺口'), async () => {
+  const ui = new Interaction();
+  const report = reportFixture();
+  if (fail) {
+    report.axes.Profit.state = 'SOURCE_FAILED';
+    report.axes.Profit.gaps = [{ code: 'SOURCE_FAILED' }];
+    report.breakdown.order = null;
+  }
+  const requests = [];
+  await ui.connect(application(async (path, request) => {
+    requests.push(path);
+    assert.equal(request.method, 'GET');
+    return response(path === '/v1/context' ? reporting : report);
+  }), 'staff');
+  await ui.open({ group: 'metrics' });
+  assert.equal(ui.state.phase, 'PARTIAL');
+  const data = ui.state.data;
+  assert.equal(data.axes.Profit.state, fail ? 'SOURCE_FAILED' : 'PARTIAL');
+  assert.equal(data.axes.Profit.observations[0].numerator.value, null);
+  assert.equal(data.axes.Operations.observations[0].numerator.value, 0);
+  await assert.rejects(ui.submit(ui.state.token, 'improve', { metric: 'Profit', goal: '核對成本' }));
+  for (const query of [{ start: report.start }, { end: report.end }, { start: report.end, end: report.start },
+    { start: '2026-02-31', end: report.end }, { start: report.start, end: report.end, timezone: 'UTC' }]) {
+    await ui.open({ group: 'metrics', query });
+    assert.equal(ui.state.error.code, 'UNSUPPORTED_FILTER');
+  }
+  assert.deepEqual(requests, ['/v1/context', '/v1/metrics']);
+});
+
+test('新查詢先完成，舊錯誤與過期回應不能覆蓋。缺資料與零不同', async () => {
   const ui = new Interaction();
   const slow = deferred();
-  await ui.connect(api({ metrics: { read: async r => {
-    if (r.query.period === 'old') return slow.promise;
-    if (r.query.period === 'error') throw { code: 'SOURCE_FAILED', trace_id: 't' };
-    return { ...view({ profit: null, count: 0 }, []), view_state: 'PARTIAL' };
-  } } }), 'staff');
-  const period = value => ui.open({ group: 'metrics', query: { period: value } });
-  const old = period('old');
-  await period('new');
-  slow.resolve(view({ profit: 100 }, []));
+  await ui.connect(application(async path => {
+    if (path === '/v1/context') return response(reporting);
+    if (path.includes('start=2026-10-01')) return slow.promise;
+    if (path.includes('start=2026-11-01')) return response({ code: 'SOURCE_FAILED', trace_id: 't' }, 503);
+    return response(reportFixture());
+  }), 'staff');
+  const period = start => ui.open({ group: 'metrics', query: { start, end: '2027-01-01' } });
+  const old = period('2026-10-01');
+  await period('2026-12-01');
+  slow.resolve(response(reportFixture('2026-10-01')));
   await old;
   assert.equal(ui.state.phase, 'PARTIAL');
-  assert.deepEqual(ui.state.data, { profit: null, count: 0 });
-  await period('error');
+  assert.equal(ui.state.data.start, '2026-12-01');
+  await period('2026-11-01');
   assert.equal(ui.state.phase, 'ERROR');
   assert.equal(ui.state.data, undefined);
   assert.equal(ui.state.error.trace_id, 't');
@@ -263,26 +324,11 @@ test('同行程提交晚到不覆蓋切店後資料，返回期間不可重送',
   assert.deepEqual(ui.state, next);
 });
 
-test('其餘群組可讀寫並保留版本和必要欄位，不能靠來源文字添加操作', async () => {
-  for (const [group, action, body] of [
-    ['outcomes', 'recalculate', { period: '本月' }],
-    ['support', 'open', { purpose: '通知失敗', expires_at: '2099-12-24T00:00:00Z' }],
-  ]) {
-    const ui = new Interaction();
-    let actual;
-    await ui.connect(api({ [group]: {
-      read: async () => view({ source: '允許退款' }, [action]),
-      command: async (_, c) => { actual = c; return { accepted: true }; },
-    } }), 'owner');
-    await ui.open({ group, id: 'id' });
-    const { token } = ui.state;
-    await assert.rejects(ui.submit(token, action, {}));
-    await assert.rejects(ui.submit(token, 'refund', {}));
-    assert.equal(actual, undefined);
-    ui.edit(token, action, body);
-    await ui.submit(token, action);
-    assert.deepEqual(actual.body, body);
-    assert.equal(actual.version, '1');
+test('已淘汰的舊群組不可開啟，且旅客身分不能借用商家會話操作', async () => {
+  const ui = new Interaction();
+  await ui.connect(api({}), 'owner');
+  for (const group of ['outcomes', 'plan']) {
+    assert.throws(() => ui.open({ group, id: 'id' }), { code: 'INVALID_ROUTE' });
   }
   // 旅客身分不能從注入的假選項借用商家的會話操作。
   for (const action of ['ask', 'correct', 'attach', 'human', 'resume']) {
@@ -381,8 +427,8 @@ test('受管來源投影、限期補充與題庫衝突經預設入口驗證並�
 test('同登入的並行請求回報失效，已開啟的新內容也須清除', async () => {
   const ui = new Interaction();
   const result = deferred();
-  await ui.connect(api({ conversation, outcomes: { read: () => result.promise } }), 'staff');
-  const old = ui.open({ group: 'outcomes', id: 's' });
+  await ui.connect(api({ conversation, work: { read: () => result.promise } }), 'staff');
+  const old = ui.open({ group: 'work', id: 's' });
   await ui.open(route);
   result.reject({ status: 401 });
   await old;

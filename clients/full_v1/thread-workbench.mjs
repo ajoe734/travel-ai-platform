@@ -1017,7 +1017,8 @@ function renderWork({ actions, context, data, pending, route, canRetry }, notice
   ${!context.capabilities.includes('workbench:write') ? '<p>目前身分只能查看工作。</p>' : ''}
   ${preview ? '<p class="muted">離開後需重新核對這一版。</p>' : '<button data-act="recheck" id="recheck-btn">重新查核</button>'}
   <button data-act="back" id="back-btn">${route.source === 'notification' ? '返回工作通知' :
-    route.source === 'thread' ? '返回原對話' : '返回工作清單'}</button>
+    route.source === 'thread' ? '返回原對話' :
+    route.source === 'support' ? '返回操作查核' : route.source === 'metrics' ? '返回經營總覽' : '返回工作清單'}</button>
   <button data-act="logout" id="logout-btn">登出</button>`;
 }
 
@@ -2403,7 +2404,7 @@ export function mount(doc, fetchSession) {
 
   async function refreshStore(receipt, { preference, permission } = {}) {
     const { route, token } = ui.state;
-    if (!receipt) return ui.refresh();
+    if (route.group === 'metrics' || !receipt) return ui.refresh();
     await ui.refresh();
     const current = ui.state;
     if (current.token !== token + 1 || current.route?.group !== route.group) return;

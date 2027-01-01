@@ -587,7 +587,9 @@ class Application:
             return 200, {"status": "ok"}
         context = self._context(environ)
         scope["tenant_id"] = context.tenant_id
-        if context.subject_kind == "SUPPORT" and (method, parts) != ("POST", ("v1", "support", "inspect")):
+        if context.subject_kind == "SUPPORT" and (method, parts) not in {
+            ("GET", ("v1", "context")), ("POST", ("v1", "support", "inspect")),
+        }:
             raise PermissionError
         query = self._query(environ, unique=parts[:2] in {
             ("v1", "metrics"), ("v1", "support"), ("v1", "search"), ("v1", "works"),
