@@ -11,7 +11,7 @@ from contextlib import nullcontext
 from dataclasses import replace
 from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from uuid import uuid4
 
 import psycopg
@@ -21,6 +21,7 @@ from connectors.errors import CapabilityUnavailableError
 from connectors.mocks.experience_reservation import ExperienceReservationMock
 from connectors.types import AuthorizationState
 from services.application import booking as booking_mod
+from services.application import refunds as refunds_mod, runtime
 from services.application.booking import Booking
 from services.application.http import AuthenticatedContext, _HttpError
 from services.authorization.errors import AuthorizationError
@@ -36,6 +37,69 @@ TENANT = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
 ME = "00000000-0000-4000-8000-000000000002"
 SESSION_ID = "77777777-7777-4777-8777-111111111111"
 NOW = datetime(2026, 12, 27, 10, 0, 0, tzinfo=timezone.utc)
+
+
+
+SOUTH = "bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"
+
+
+@pytest.mark.parametrize("module", [booking_mod, refunds_mod], ids=["dispatch", "consume"])
+@pytest.mark.parametrize("tenant,other", [(TENANT, SOUTH), (SOUTH, TENANT)], ids=["north", "south"])
+def test_offline_background_identity_and_revocation(module, tenant, other):
+    """兩個入口共用同一組據點檢查，保留正式 session 與即時在職判斷。"""
+    role = "OPERATOR"
+
+    def execute(sql, params=()):
+        if "FROM tenant" in sql:
+            return SimpleNamespace(fetchone=lambda: (tenant, "MOCK"))
+        assert "FROM store_membership" in sql
+        assert params[:2] == (tenant, runtime.ACTOR)
+        if "SELECT store_role" in sql:
+            return SimpleNamespace(fetchall=lambda: [(role,)] if role else [])
+        return SimpleNamespace(fetchone=lambda: (1,) if role in params[2] else None)
+
+    conn = SimpleNamespace(execute=execute)
+    repo = SimpleNamespace(
+        _actor_id=runtime.ACTOR, short_tx=Mock(return_value=nullcontext(conn)),
+        _connection_factory=Mock(side_effect=AssertionError("不得開啟退款連線")),
+    )
+    store = {"store": tenant}
+    if module is booking_mod:
+        service = Booking.development(repo, None, store, "TWD")
+        invoke = service.dispatch
+        service._dispatch_task = Mock(side_effect=AssertionError("不得派送訂位"))
+    else:
+        service = refunds_mod.Refunds.development(repo, None, store)
+        invoke = service.consume
+    service._pending = Mock(return_value=[])
+
+    with pytest.raises(PermissionError):
+        invoke(other)
+    repo.short_tx.assert_not_called()
+    service._pending.assert_not_called()
+
+    with patch.object(module, "require_store_session", wraps=module.require_store_session) as check:
+        assert invoke(tenant) == 0
+        first = check.call_args.args[1]
+        expected = AuthenticatedContext(
+            tenant, {"actor_kind": "EMPLOYEE", "actor_id": runtime.ACTOR}, "MERCHANT_USER",
+            frozenset({"workbench:read", "workbench:write", "journeys:offline"}),
+        )
+        assert first == expected
+        assert first.actor is not runtime.EMPLOYEE
+        first.actor["actor_id"] = "changed"
+        assert invoke(tenant) == 0
+        second = check.call_args.args[1]
+        assert second == expected
+        assert second.actor is not first.actor
+        assert runtime.EMPLOYEE == expected.actor
+        assert service._pending.call_count == 2
+        service._pending.reset_mock()
+        role = None
+        with pytest.raises(PermissionError):
+            invoke(tenant)
+        service._pending.assert_not_called()
+        assert check.call_count == 3
 
 
 def _merchant_ctx():

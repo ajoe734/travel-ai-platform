@@ -102,6 +102,8 @@ _FAILURE_CONCLUSIONS = frozenset(
 _UNPASSABLE_COMPLETED_WORKFLOW_STATUSES = frozenset(
     {"skipped", "incomplete", "missing_jobs"}
 )
+# 比 observe_candidate_drift 的線索比對嚴格。大小寫、縮排或重複列都算一筆，才能確認唯一。
+_TASK_ID_LINE_RE = re.compile(r"(?im)^[ \t]*task-id[ \t]*:[ \t]*(.*?)[ \t\r]*$")
 _FULL_CI_GATE_TERMINAL_TRIGGER_STATES = frozenset(
     {"reused_existing", "run_observed", "unobserved_timeout"}
 )
@@ -2010,16 +2012,147 @@ def evaluate_full_ci_gate(
     }
 
 
+def _is_owned_successor(config: dict[str, Any], repo: str, identity: dict[str, Any], head: str) -> bool:
+    """head 須由候選沿第一父提交直系延伸，期間只有本卡提交與同步目標分支的合併。"""
+    candidate, task_id = identity["candidate_sha"], identity.get("task_id")
+    if not task_id or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return False
+    pages = gh_json(["api", f"repos/{repo}/compare/{candidate}...{head}?per_page=100", "--paginate", "--slurp"])
+    if not isinstance(pages, list) or not pages or not all(isinstance(page, dict) for page in pages):
+        return False
+    rows: list[Any] = []
+    for page in pages:
+        if (page.get("status") != "ahead" or page.get("behind_by") != 0
+                or any((page.get(key) or {}).get("sha") != candidate for key in ("base_commit", "merge_base_commit"))
+                or page.get("total_commits") != pages[0].get("total_commits")
+                or not isinstance(page.get("commits"), list)):
+            return False
+        rows.extend(page["commits"])
+    try:
+        commits = {row["sha"]: ([parent["sha"] for parent in row["parents"]], row["commit"]["message"]) for row in rows}
+        ids = {sha: _TASK_ID_LINE_RE.findall(message) for sha, (_, message) in commits.items()}
+    except (KeyError, TypeError):
+        return False
+    if (not rows or rows[-1]["sha"] != head or not len(commits) == len(rows) == pages[0].get("total_commits")
+            or not all(isinstance(sha, str) and re.fullmatch(r"[0-9a-f]{40}", sha)
+                       for key, (parents, _) in commits.items() for sha in (key, *parents))):
+        return False
+
+    # git 預設的同步訊息沒有 Task-ID。其他合併一律要標明本卡，不能只憑「merge」字樣放行。
+    default_sync = re.compile(
+        r"Merge (?:remote-tracking )?branch '(?:origin/)?{0}'(?: of \S+)? into '?{1}'?".format(
+            re.escape(default_branch(config)), re.escape(identity["candidate_branch"])))
+    own: set[str] = set()
+    sync_tips: list[str] = []
+    sha = head
+    while sha != candidate:
+        if sha not in commits or sha in own:
+            return False
+        own.add(sha)
+        parents, message = commits[sha]
+        is_merge = len(parents) == 2
+        if ids[sha] != [task_id] and not (
+                is_merge and not ids[sha] and default_sync.fullmatch(message.split("\n", 1)[0].rstrip())):
+            return False
+        if is_merge:
+            sync_tips.append(parents[1])
+        elif len(parents) != 1:
+            return False
+        sha = parents[0]
+
+    # 合併帶入的提交可以屬於別卡，但每個同步點都須已在目標分支的歷史內。
+    synced: set[str] = set()
+    pending = list(sync_tips)
+    while pending:
+        sha = pending.pop()
+        if sha in commits and sha not in synced:
+            synced.add(sha)
+            pending.extend(commits[sha][0])
+    if own | synced != commits.keys():
+        return False
+    for tip in sync_tips:
+        landed = gh_json(["api", f"repos/{repo}/compare/{tip}...{default_branch(config)}?per_page=1"])
+        if (not isinstance(landed, dict) or landed.get("status") not in ("ahead", "identical")
+                or landed.get("behind_by") != 0
+                or any((landed.get(key) or {}).get("sha") != tip for key in ("base_commit", "merge_base_commit"))):
+            return False
+    return True
+
+
+def _candidate_jobs_as_checks(repo: str, run: dict[str, Any], workflow: str) -> list[dict[str, Any]]:
+    """把這次執行最新一輪的 REST 工作轉成 rollup 欄位。缺頁、換輪或版本不符時拋錯。"""
+    pages = gh_json([
+        "api", f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=latest&per_page=100", "--paginate", "--slurp",
+    ])
+    if (not isinstance(pages, list) or not pages
+            or any(not isinstance(page, dict) or not isinstance(page.get("jobs"), list) for page in pages)):
+        raise GitHubBusError(f"GitHub did not return jobs for workflow run {run['id']}")
+    jobs = [job for page in pages for job in page["jobs"]]
+    if (any(page.get("total_count") != len(jobs) for page in pages)
+            or not isinstance(run.get("run_attempt"), int)
+            or any(not isinstance(job, dict) or job.get("run_id") != run["id"]
+                   or any(job.get(key) != run.get(key) for key in ("head_sha", "run_attempt")) for job in jobs)):
+        raise GitHubBusError(f"Incomplete or mismatched jobs for workflow run {run['id']}")
+    return [{
+        # REST 的 workflow_name 可能是 run-name，工作流身分已由執行的路徑與名稱核對。
+        "workflowName": workflow if job.get("workflow_name") == run.get("name") else job.get("workflow_name"),
+        "name": job.get("name"),
+        "status": str(job.get("status") or "").upper(),
+        "conclusion": str(job.get("conclusion") or "").upper(),
+        "startedAt": job.get("started_at"),
+        "detailsUrl": job.get("html_url"),
+    } for job in jobs]
+
+
+def _superseded_candidate_observation(
+    config: dict[str, Any], repo: str, identity: dict[str, Any], observation: dict[str, Any],
+) -> dict[str, Any] | None:
+    """PR 已推進到同卡後繼提交時，依候選 SHA 重建該版的觀測。
+
+    目前 head 的 rollup、執行與合併狀態都不是舊候選的證據，一律不帶入。
+    """
+    candidate = identity["candidate_sha"]
+    if not _is_owned_successor(config, repo, identity, str(observation.get("headRefOid") or "")):
+        return None
+    runs = fetch_head_workflow_runs(repo, candidate)
+    checks: list[dict[str, Any]] = []
+    for spec in full_ci_gate_settings(config)["workflows"]:
+        for run in runs:
+            if (isinstance(run, dict) and run.get("head_sha") == candidate
+                    and _workflow_matches_spec(run, spec) and not _non_full_run(run)):
+                checks.extend(_candidate_jobs_as_checks(repo, run, spec["workflow"]))
+    # 必要工作流依該版自己的差異判定。compare 最多列 300 檔，達上限就無法確認完整。
+    diff = gh_json(["api", f"repos/{repo}/compare/{default_branch(config)}...{candidate}?per_page=1"])
+    files = diff.get("files") if isinstance(diff, dict) else None
+    if (not isinstance(files, list) or not 0 < len(files) < 300
+            or not all(isinstance(row, dict) and row.get("filename") for row in files)):
+        return None
+    return {
+        **{key: observation[key] for key in (
+            "url", "state", "isDraft", "isCrossRepository", "baseRefName", "headRefName")},
+        "headRefOid": candidate,
+        "statusCheckRollup": checks,
+        "workflowRuns": runs,
+        "changedFiles": [row[key] for row in files for key in ("filename", "previous_filename") if row.get(key)],
+    }
+
+
 def confirmed_candidate_failure(config: dict[str, Any], identity: dict[str, Any]) -> str | None:
-    """只讀最新同 PR 完整檢查。一般 rollup 的 failure 也涵蓋取消和逾時，不能據此退修。"""
+    """只讀最新同 PR 完整檢查。一般 rollup 的 failure 也涵蓋取消和逾時，不能據此退修。
+
+    負責人已推送同卡後繼提交時，仍以候選自己的完整檢查為準。
+    """
     repo = infer_repo_slug(config, {})
     number = parse_number_from_url(identity["pr_url"])
     if (not repo or not number or identity["pr_url"] != f"https://github.com/{repo}/pull/{number}"
             or not full_ci_gate_settings(config)["enabled"]):
         return None
     observation = candidate_pr_observation(repo, number)
-    if (not verified_candidate_source(config, identity, observation) or observation.get("mergeCommit")
-            or observation.get("headRefOid") != identity["candidate_sha"] or not observation.get("workflowRuns")):
+    if not verified_candidate_source(config, identity, observation) or observation.get("mergeCommit"):
+        return None
+    if observation.get("headRefOid") != identity["candidate_sha"]:
+        observation = _superseded_candidate_observation(config, repo, identity, observation)
+    if not observation or not observation.get("workflowRuns"):
         return None
     gate = evaluate_full_ci_gate(config, repo, number, identity["candidate_sha"], observation,
                                  candidate_branch=identity["candidate_branch"])

@@ -1,7 +1,8 @@
 import { memberSettings, channelConnections, rulesView, overlappingRules } from './merchant.mjs';
+import { onboardingView } from './onboarding.mjs';
 import {
   ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
-  currentQuote, fields, identifier, instant, object, scheduleCommands, storeChange, text,
+  currentQuote, fields, identifier, instant, object, reviewable, scheduleCommands, storeChange, text,
   travelerMessageAction, validate,
 } from './forms.mjs';
 
@@ -392,8 +393,8 @@ function verifiedStore(context) {
 
 // fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
 export function application(fetchSession, domains = {}) {
-  // 旅客動作與商家三組受管功能只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
-  const domainFor = group => ['traveler', 'travelerWork', 'travelerContent', 'settings', 'connection', 'rules'].includes(group)
+  // 旅客動作與商家受管功能（含導入）只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
+  const domainFor = group => ['traveler', 'travelerWork', 'travelerContent', 'settings', 'connection', 'rules', 'onboarding'].includes(group)
     ? undefined : domains[group];
   async function send(path, body, headers = {}, { signal, verify, audio } = {}) {
     const activeSignal = signal || AbortSignal.timeout(15_000);
@@ -658,8 +659,10 @@ export function application(fetchSession, domains = {}) {
           break;
         }
         case 'onboarding': {
-          check(Object.keys(query).every(k => k === 'channel'), 'UNSUPPORTED_FILTER');
+          check(id === undefined && Object.keys(query).every(k => k === 'channel'), 'UNSUPPORTED_FILTER');
           const channel = query.channel ?? 'DIRECT';
+          check(text(channel) && channel !== '*', 'UNSUPPORTED_FILTER');
+          check(availableView(context, group), 'CAPABILITY_UNAVAILABLE');
           try {
             data = await request('onboarding?channel=' + segment(channel));
           } catch (error) {
@@ -668,10 +671,7 @@ export function application(fetchSession, domains = {}) {
               code: error.code ?? 'CAPABILITY_UNAVAILABLE', detail: error.detail ?? '目前無法使用導入服務。',
             } };
           }
-          check(Number.isSafeInteger(data.revision) && data.revision >= 0 &&
-            (data.channel === undefined || data.channel === channel), 'INVALID_RESPONSE');
-          return { data, version: String(data.revision), view_state: data.state === 'EMPTY' ? 'EMPTY' : 'READY',
-            actions: canWrite ? ['onboard'] : [] };
+          return onboardingView(context, data, channel, canWrite);
         }
         default: throw { code: 'CAPABILITY_UNAVAILABLE' };
       }
@@ -850,7 +850,17 @@ export function application(fetchSession, domains = {}) {
           ['inquire', 'book', 'text', 'call', 'end', 'complain', 'refund'].includes(action)) {
         return request('journeys/' + segment(route.id) + '/' + action, body, headers);
       }
-      if (action === 'onboard') return request('onboarding/commands', body, headers);
+      if (route.group === 'onboarding' && action === 'onboard') {
+        requireAccess(context, 'MERCHANT_USER', 'workbench:read');
+        check(availableView(context, route.group), 'CAPABILITY_UNAVAILABLE');
+        validate(route.group, action, body);
+        check(text(key) && command.version === String(body.expected_revision) &&
+          (route.query?.channel ?? 'DIRECT') === body.channel, 'STALE_FORM');
+        const result = await request('onboarding/commands', body, headers);
+        check(result.revision === body.expected_revision + 1 && object(result.detail) &&
+          reviewable(result.detail, context.tenant_id), 'INVALID_RESPONSE');
+        return result;
+      }
       if (action === 'propose') {
         validate(route.group, action, body);
         const work = await request('workbench/works', body, headers);

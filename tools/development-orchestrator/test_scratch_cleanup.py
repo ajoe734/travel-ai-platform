@@ -585,6 +585,159 @@ class SupervisorTests(ScratchCase):
         (self.repo / ".orchestrator/state.json").write_text("{}", encoding="utf-8")
         (self.repo / "ai-status.json").write_text("{}", encoding="utf-8")
 
+    def test_reference_decisions(self) -> None:
+        """SCRATCH_BENCH=1 使用 3 MB 合成看板，計時包含建立索引與刪除前複查。"""
+        large = os.getenv("SCRATCH_BENCH") == "1"
+        paths = {name: self.entry(name) for name in (
+            "open", "alias", "closed", "lease", "busy", "unused", "open-2",
+        )}
+        paths["dirty"] = self.dirty_clone()
+        (self.repo / "link").symlink_to(paths["alias"])
+        (self.proc / "1234").mkdir()
+        (self.proc / "1234/cwd").symlink_to(paths["busy"])
+        board = {"tasks": [
+            {"id": "A", "status": "review", "artifacts": [
+                f"附件在 {paths['open']}/file。", "link/file",
+            ]},
+            {"id": "B", "status": "done", "next": str(paths["closed"])},
+        ]}
+        board["tasks"].extend(
+            {"id": f"T-{i}", "status": "review" if i % 10 == 0 else "done",
+             "artifacts": [f"docs/group-{i}/evidence"], "summary": "offline test. " * 94}
+            for i in range(2000 if large else 10)
+        )
+        state = {"leases": {str(paths["lease"]): {}}}
+        status_text = json.dumps(board, indent=2)
+        if large:
+            self.assertLessEqual(len(status_text), 3_000_000)
+            status_text = status_text.ljust(3_000_000)
+        state_text = json.dumps(state)
+        status_file = self.repo / "ai-status.json"
+        state_file = self.repo / ".orchestrator/state.json"
+        status_file.write_text(status_text)
+        state_file.write_text(state_text)
+        self.offset = 30 * 3600.0
+        start = time.perf_counter()
+        sweep = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config), repo_root=self.repo, state=state,
+            state_file=state_file, status_file=status_file, documents=(state_text, status_text),
+            open_documents=scratch.open_task_texts(board), apply=True, proc=self.proc,
+        )
+        report = sweep.run()
+        elapsed = time.perf_counter() - start
+        results = {name: path.exists() for name, path in paths.items()}
+        if large:
+            print(status_file.stat().st_size, len(paths), elapsed, elapsed / len(paths), results, report)
+        self.assertEqual(report["errors"], [])
+        self.assertEqual(report["kept"], {
+            "open_task": 2, "mentioned": 1, "active_run": 1, "in_use": 1, "unsaved_git": 1,
+        })
+        self.assertEqual(results, {name: name not in {"unused", "open-2"} for name in paths})
+        self.assertEqual({e["name"] for e in sweep.entries}, {"unused", "open-2"})
+
+    def test_cli_resumes_after_timeout_and_revisits_kept_entries(self) -> None:
+        # 每次跑一個完整項目後才耗盡時間，跨程序驗證續掃及繞回。
+        first, second, last = (self.entry(name) for name in ("old", "middle", "last"))
+        for index, path in enumerate((first, second, last), 1):
+            os.utime(path, (index, index))
+        board = {"tasks": [{"id": "A", "status": "review", "next": str(first)}]}
+        (self.repo / "ai-status.json").write_text(json.dumps(board))
+        settings = scratch.scratch_cleanup_settings(self.config)
+        settings.update(idle_hours=0, protected_idle_hours=0)
+        code = """
+import runpy, sys
+from control_plane.infra import scratch_cleanup as sc
+consider = sc.Sweep.consider
+def one(self, path, name, idle_hours):
+    print(name)
+    consider(self, path, name, idle_hours)
+    self.deadline = 0
+sc.Sweep.consider = one
+sys.argv = [str(sc.LAUNCHER), *sys.argv[1:]]
+runpy.run_path(sys.argv[0], run_name="__main__")
+"""
+        def run(*flags):
+            result = subprocess.run(
+                [sys.executable, "-c", code, "--settings", json.dumps(settings),
+                 "--repo-root", str(self.repo), "--state-file", str(self.repo / ".orchestrator/state.json"),
+                 "--status-file", str(self.repo / "ai-status.json"),
+                 "--report-dir", str(self.repo / ".orchestrator/scratch-cleanup"), *flags],
+                cwd=scratch.LAUNCHER.parents[1], capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            name, report = result.stdout.splitlines()
+            self.assertEqual(json.loads(report)["errors"], [])
+            return name
+
+        self.assertEqual(run("--apply"), "old")
+        run()  # 預覽不能消耗進度。
+        self.assertEqual(run("--apply"), "middle")
+        self.assertFalse(second.exists())
+        self.assertEqual(run("--apply"), "last")
+        self.assertFalse(last.exists())
+        self.assertTrue(first.exists())
+        (self.repo / "ai-status.json").write_text("{}")
+        self.assertEqual(run("--apply"), "old")
+        self.assertFalse(first.exists())
+
+    def test_unchanged_inputs_are_parsed_once_but_retargeted_alias_is_live(self) -> None:
+        target = self.entry("target")
+        os.utime(target, (1, 1))
+        for name in ("unused-1", "unused-2"):
+            self.entry(name)
+        link = self.repo / "evidence"
+        link.symlink_to(self.repo)
+        board = self.repo / "ai-status.json"
+        board.write_text(json.dumps({"tasks": [{"id": "live", "next": "evidence/file"}]}))
+        state = self.repo / ".orchestrator/state.json"
+        self.offset = 30 * 3600.0
+        with mock.patch.object(scratch.json, "loads", wraps=json.loads) as loads, \
+                mock.patch.object(scratch, "_reference_tokens", wraps=scratch._reference_tokens) as tokenize:
+            sweep = scratch.Sweep(
+                scratch.scratch_cleanup_settings(self.config), repo_root=self.repo,
+                status_file=board, state_file=state, proc=self.proc, apply=True,
+            )
+            process_texts = sweep._process_texts
+            def scan():
+                if scan_count.call_count == 2:
+                    link.unlink()
+                    link.symlink_to(target)
+                return process_texts()
+
+            with mock.patch.object(sweep, "_process_texts", side_effect=scan) as scan_count:
+                report = sweep.run()
+            self.assertEqual(loads.call_count, 2)
+            groups = [call.args[0] for call in tokenize.call_args_list]
+            self.assertEqual(len(groups), len(set(groups)))
+        self.assertTrue(target.exists())
+        self.assertEqual(report["kept"], {"open_task": 1})
+        self.assertEqual(report["removed"], 2)
+        self.assertEqual(report["errors"], [])
+
+    def test_cursor_resumes_inside_pytest_base_and_ignores_untrusted_paths(self) -> None:
+        base = f"pytest-of-{getpass.getuser()}"
+        oldest, kept, latest = [self.entry(f"{base}/pytest-{n}") for n in (1, 2, 3)]
+        cursor = self.repo / "cursor.json"
+        outside = self.repo / "outside"
+        outside.mkdir()
+        cursor.write_text(json.dumps({"root": str(self.root), "next": str(outside), "mtime_ns": 0}))
+        settings = scratch.scratch_cleanup_settings(self.config)
+        settings["pytest_keep_runs"] = 1
+        self.offset = 30 * 3600.0
+        for expected in (kept, oldest):
+            sweep = scratch.Sweep(settings, repo_root=self.repo, state={}, proc=self.proc, apply=True,
+                                  cursor_file=cursor, open_documents=(str(kept),))
+            consider = sweep.consider
+            def expire(path, *args):
+                self.assertEqual(path, expected)
+                consider(path, *args)
+                sweep.deadline = 0
+
+            with mock.patch.object(sweep, "consider", side_effect=expire):
+                self.assertTrue(sweep.run()["truncated"])
+        self.assertFalse(oldest.exists())
+        self.assertTrue(kept.exists() and latest.exists() and outside.exists())
+
     def test_unconfigured_supervisor_never_sweeps(self) -> None:
         state: dict = {}
         with mock.patch.object(scratch.subprocess, "Popen") as popen:
@@ -850,6 +1003,121 @@ class PytestFixtureAndArchiveSpaceTests(ScratchCase):
         self.assertEqual((report["removed"], report["archived"]), (1, 0), report)
         self.assertFalse(run_dir.exists())
         self.assertEqual(self.archived(), [])
+
+    def test_interrupted_and_shared_fixture_proofs_survive(self) -> None:
+        import shutil
+
+        suite = self.repo.parent / "suite/tests"
+        suite.mkdir(parents=True)
+        shutil.copy2(Path(__file__).resolve().parents[2] / "tests/conftest.py", suite / "conftest.py")
+        test_file = suite / "test_gen.py"
+        test_file.write_text("""
+import os, pytest, subprocess
+
+@pytest.fixture(scope="module")
+def shared(tmp_path_factory):
+    return tmp_path_factory.mktemp("hidden") / "nested"
+
+def test_create(tmp_path, shared, tmp_path_factory):
+    for path in (tmp_path / "repo", shared, tmp_path_factory.mktemp("candidate")):
+        subprocess.run(["git", "init", "-q", str(path)], check=True)
+        (path / "data").write_text("fixture")
+        subprocess.run(["git", "-C", str(path), "add", "data"], check=True)
+
+def test_later(shared):
+    if os.environ["MODE"] == "interrupt":
+        os._exit(17)
+    if os.environ["MODE"] == "changed":
+        (shared / "data").write_text("only copy")
+""")
+        for mode in ("interrupt", "normal", "changed"):
+            with self.subTest(mode=mode):
+                run, state = self._ended_run(mode)
+                env = {**GIT_ENV, "TMPDIR": str(run), "MODE": mode}
+                env.pop("PYTEST_DEBUG_TEMPROOT", None)
+                result = subprocess.run(
+                    [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", str(test_file)],
+                    capture_output=True, text=True, env=env, timeout=60,
+                )
+                self.assertEqual(result.returncode, 17 if mode == "interrupt" else 0, result.stdout + result.stderr)
+                base = run / f"pytest-of-{getpass.getuser()}/pytest-0"
+                self.assertEqual((base / ".lock").exists(), mode == "interrupt")
+                manifest = base / scratch.PYTEST_PROVENANCE_FILENAME
+                self.assertTrue(manifest.is_file(), mode)
+                self.assertEqual(set(json.loads(manifest.read_text())["repos"]),
+                                 {"test_create0/repo", "hidden0/nested", "candidate0"})
+                report = self.sweep(hours=7, state=state, protected_idle_hours=720)
+                self.assertEqual(report["archived"], 0)
+                if mode == "changed":
+                    self.assertEqual((base / "hidden0/nested/data").read_text(), "only copy")
+                    self.assertEqual(report["kept"], {"unsaved_git": 1})
+                else:
+                    self.assertFalse(run.exists(), report)
+
+    def test_mixed_worker_reclaims_only_proven_pytest_run(self) -> None:
+        run, state = self._ended_run()
+        good = self._make_pytest_case_dir(run, "test_ok", pytest_num=1)
+        self._init_fixture_repo(good / "repo")
+        self.assertIsNotNone(scratch.write_pytest_fixture_git_provenance(good.parent))
+        other = self._make_pytest_case_dir(run, "test_other", pytest_num=2)
+        draft = self._init_fixture_repo(other / "manual", untracked=True) / "local.txt"
+        for apply in (False, True):
+            report = self.sweep(hours=7, state=state, protected_idle_hours=720, apply=apply)
+            self.assertEqual((report["removed"], report["archived"]), (1, 0), report)
+            self.assertEqual(good.parent.exists(), not apply)
+            self.assertEqual(draft.read_text(), "temp output")
+        self.assertTrue((other.parent.parent / "pytest-current").samefile(other.parent))
+        self.assertEqual(self.sweep(hours=719, state=state)["kept"], {"unsaved_git": 1})
+        self.assertEqual(draft.read_text(), "temp output")
+        self.assertEqual(self.sweep(hours=721, state=state)["archived"], 1)
+        with tarfile.open(self.archived()[0]) as archive:
+            self.assertEqual(archive.extractfile(str(draft.relative_to(self.root))).read(), b"temp output")
+
+    def test_pytest_current_remains_valid_until_older_runs_are_verified(self) -> None:
+        run, state = self._ended_run("two-digit")
+        other = self._make_pytest_case_dir(run, "test_other", pytest_num=8)
+        draft = self._init_fixture_repo(other / "private", untracked=True) / "local.txt"
+        proven = []
+        for number in (9, 10):
+            case = self._make_pytest_case_dir(run, "test_case", pytest_num=number)
+            self._init_fixture_repo(case / "repo")
+            self.assertIsNotNone(scratch.write_pytest_fixture_git_provenance(case.parent))
+            proven.append(case.parent)
+        for apply in (False, True):
+            report = self.sweep(hours=7, state=state, protected_idle_hours=720, apply=apply)
+            self.assertEqual((report["removed"], report["archived"]), (2, 0), report)
+            self.assertEqual([path.exists() for path in proven], [not apply, not apply])
+            self.assertEqual(draft.read_text(), "temp output")
+
+    def test_mixed_worker_rechecks_parent_claim_and_live_pytest_lock(self) -> None:
+        run, state = self._ended_run("mixed-guard")
+        good = self._make_pytest_case_dir(run, "test_ok", pytest_num=1)
+        self._init_fixture_repo(good / "repo")
+        self.assertIsNotNone(scratch.write_pytest_fixture_git_provenance(good.parent))
+        self._init_fixture_repo(run / "private", untracked=True)
+        lock = good.parent / ".lock"
+        lock.write_text(str(os.getpid()))
+        self.assertEqual(self.sweep(hours=7, state=state)["removed"], 0)
+        self.assertTrue(good.exists())
+        lock.unlink()
+        state_file = self.repo / ".orchestrator/state.json"
+        state_file.write_text(json.dumps(state))
+        sweep = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config), repo_root=self.repo, state=state,
+            state_file=state_file, apply=True, proc=self.proc,
+        )
+        process_texts = sweep._process_texts
+        def activate():
+            if scan.call_count == 2:
+                state_file.write_text(json.dumps({"workers": {"mixed-guard": {"status": "running"}}}))
+            return process_texts()
+
+        with mock.patch.object(sweep, "_process_texts", side_effect=activate) as scan:
+            report = sweep.run()
+        self.assertEqual(report["removed"], 0, report)
+        self.assertEqual(report["kept"]["active_run"], 1)
+        self.assertTrue(good.exists())
+        self.assertEqual(report["errors"], [])
 
     def test_top_level_pytest_run_with_self_created_repo_is_removed_after_pytest_idle_hours(self) -> None:
         pytest_base = f"pytest-of-{getpass.getuser()}"

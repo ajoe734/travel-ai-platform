@@ -652,7 +652,7 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   expect(host.address).toBe('127.0.0.1');
   expect(await host.send('database')).toEqual({ login: 'eng02_test_app_user', role: 'app_role', member: true,
     privileged: false, version: 16 });
-  for (const name of ['application.mjs', 'forms.mjs', 'interaction.mjs', 'merchant.mjs', 'thread-workbench.html', 'thread-workbench.mjs']) {
+  for (const name of ['application.mjs', 'forms.mjs', 'interaction.mjs', 'merchant.mjs', 'onboarding.mjs', 'thread-workbench.html', 'thread-workbench.mjs']) {
     const served = await page.evaluate(async path => (await fetch(path)).text(), `/${name}`);
     const sha256 = data => createHash('sha256').update(data).digest('hex');
     expect(sha256(served), name).toBe(sha256(clientFile(name)));
@@ -1029,37 +1029,52 @@ async function merchantControls({ open, signIn }, touch) {
     [method, path, snapshot, body, key],
   );
 
-  // 1) 無權成員（VIEWER）：不顯示三組入口，直呼三組 GET 皆回 403。
+  // 1) 無權成員（VIEWER）：不顯示四組入口，直呼四組 GET 皆回 403。
   const viewer = await signIn(host, 'viewer');
   if (touch) await watchTouch(viewer.page);
   await input(viewer.page, 'login-owner', 'viewer');
   await press(viewer, 'login-btn');
   await expect(viewer.page.locator('#home-heading')).toHaveText('工作台');
-  await expect(viewer.page.locator('#open-settings-btn, #open-connection-btn, #open-rules-btn')).toHaveCount(0);
+  await expect(viewer.page.locator('#open-onboarding-btn, #open-settings-btn, #open-connection-btn, #open-rules-btn')).toHaveCount(0);
   const viewerSnap = await latestSnapshot(viewer.sent);
-  for (const path of ['/v1/settings', '/v1/connection', '/v1/rules']) {
+  for (const path of ['/v1/onboarding', '/v1/settings', '/v1/connection', '/v1/rules']) {
     expect((await apiCall(viewer.page, 'GET', path, viewerSnap)).status, path).toBe(403);
   }
 
-  // 2) 唯讀管理者（MANAGER，無 workbench:write）：可檢視但零寫入按鈕，直呼 POST 皆回 403。
+  // 2) 營運人員（OPERATOR，降權前）：可見渠道連線但不可見導入，直呼導入 GET／POST 皆回 403。
+  const operator = await signIn(host, 'operator');
+  if (touch) await watchTouch(operator.page);
+  await input(operator.page, 'login-owner', 'operator');
+  await press(operator, 'login-btn');
+  await expect(operator.page.locator('#open-connection-btn')).toBeVisible();
+  await expect(operator.page.locator('#open-onboarding-btn')).toHaveCount(0);
+  const operatorSnap = await latestSnapshot(operator.sent);
+  expect((await apiCall(operator.page, 'GET', '/v1/onboarding', operatorSnap)).status).toBe(403);
+  expect((await apiCall(operator.page, 'POST', '/v1/onboarding/commands', operatorSnap,
+    { action: 'START', channel: 'DIRECT', expected_revision: 0, args: { services: ['lodging'], work: ['faq'] } },
+    randomUUID())).status).toBe(403);
+
+  // 3) 唯讀管理者（MANAGER，無 workbench:write）：可檢視但零寫入按鈕，直呼 POST 皆回 403。
   const reader = await signIn(host, 'reader');
   if (touch) await watchTouch(reader.page);
   await input(reader.page, 'login-owner', 'reader');
   await press(reader, 'login-btn');
+  await expect(reader.page.locator('#open-onboarding-btn')).toBeVisible();
   await expect(reader.page.locator('#open-settings-btn')).toBeVisible();
   await expect(reader.page.locator('#open-connection-btn')).toBeVisible();
   await expect(reader.page.locator('#open-rules-btn')).toBeVisible();
-  for (const group of ['settings', 'connection', 'rules']) {
+  for (const group of ['onboarding', 'settings', 'connection', 'rules']) {
     await press(reader, `open-${group}-btn`);
     await expect(reader.page.locator('#store-heading')).toBeVisible();
     await expect(reader.page.locator(
-      `#permissions-${host.operator}, #recover-btn, [data-act="export"], [data-act="notifications"], #pause-${host.account}, #renew-${host.account}, #preview-${host.rule}`,
+      `[data-act="onboard"], #permissions-${host.operator}, #recover-btn, [data-act="export"], [data-act="notifications"], #pause-${host.account}, #renew-${host.account}, #preview-${host.rule}`,
     )).toHaveCount(0);
     await press(reader, 'back-btn');
     await expect(reader.page.locator('#home-heading')).toHaveText('工作台');
   }
   const readerSnap = await latestSnapshot(reader.sent);
   for (const [path, body] of [
+    ['/v1/onboarding/commands', { action: 'START', channel: 'DIRECT', expected_revision: 0, args: { services: ['lodging'], work: ['faq'] } }],
     ['/v1/settings/permissions', { member: host.operator, change: 'VIEWER', expected_version: 'v0' }],
     ['/v1/connection/pause', { account_id: host.account, operation: 'publication.update', expected_version: 'v0' }],
     ['/v1/rules/preview', { rule: host.rule, expected_version: 'v0' }],
@@ -1085,7 +1100,7 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).not.toContainText('private:proof');
   await expect(app(page)).not.toContainText('fixture:terms');
   const settingsBefore = await latestJson(sent, 'GET', '/v1/settings');
-  const sourceVer = settingsBefore.sources[0].version;
+  const sourceVer = settingsBefore.sources.find(s => s.source_id === host.source && s.purpose === 'QUOTE').version;
   await page.selectOption(`#member-role-${host.operator}`, 'VIEWER');
   await press(merchant, `permissions-${host.operator}`);
   await expect(app(page)).toContainText('已套用變更，已交接 1 件工作');
@@ -1165,7 +1180,154 @@ async function merchantControls({ open, signIn }, touch) {
   await press(merchant, 'back-btn');
   await expect(page.locator('#home-heading')).toHaveText('工作台');
 
-  // -- A→B→A 切店：B 店查無 A 店規則且攜帶新快照，切回 A 店產生第三個快照 --
+  // -- onboarding：多業態建立、責任關係與衝突、跨渠道業態確認與同步、查核與店內設定、中斷與反例 --
+  await press(merchant, 'open-onboarding-btn');
+  await expect(page.locator('#store-heading')).toHaveText('商家導入');
+  await assertNarrow(page);
+  await expect(app(page)).toContainText('直營 · 第 0 版');
+  await check(page, 'service-lodging');
+  await check(page, 'service-agency');
+  await input(page, 'custom-service', 'dive');
+  await input(page, 'service-description', '潛水安全須知與裝備、證照、桌位');
+  await check(page, 'work-faq');
+  await check(page, 'work-booking');
+  await check(page, 'work-policy');
+  await check(page, 'work-room_availability');
+  await check(page, 'work-quote');
+  await check(page, 'work-collection');
+  await check(page, 'work-fulfillment');
+  await press(merchant, 'onboard-START');
+  await expect(app(page)).toContainText('直營 · 第 1 版');
+  await assertNarrow(page);
+  const started = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(started.channel).toBe('DIRECT');
+  for (const field of ['room_availability', 'quote', 'collection', 'fulfillment',
+    'equipment', 'certification', 'table_availability', 'seller']) {
+    expect(started.work).toContain(field);
+  }
+  for (const unselected of ['payment', 'refund']) {
+    expect(started.work).not.toContain(unselected);
+  }
+  // G2b：單渠道 START 即帶入 seller 責任欄位，且不得出現文字確認表單。
+  await expect(page.locator('details:has(input[id^="setting-"]) > summary', {
+    hasText: /訂位|可售房晚|報價|桌位|銷售|履約|收款|出票|通知/,
+  })).toHaveCount(0);
+  const startedQuestions = started.questions_to_ask.map(q => q.field);
+  for (const field of ['room_availability', 'equipment', 'certification', 'table_availability']) {
+    expect(startedQuestions).toContain(field);
+  }
+  await expect(app(page)).toContainText('業態草稿');
+  await expect(app(page)).toContainText('可售房晚');
+  await expect(app(page)).toContainText('報價');
+  await expect(app(page)).toContainText('裝備');
+  await expect(app(page)).toContainText('證照');
+  await expect(app(page)).toContainText('桌位');
+  await expect(app(page)).toContainText('尚未組裝受管來源與題庫');
+  await expect(app(page)).toContainText('銷售　海風旅行社');
+  await expect(app(page)).toContainText('履約　珊瑚潛水社');
+  await expect(app(page)).toContainText('收款　海風旅行社');
+  await expect(app(page)).toContainText('機場接送');
+  await expect(app(page)).toContainText('收款　來源衝突，待核對');
+  // G3：補問列須顯示服務名稱與項目。
+  await expect(app(page)).toContainText('一般詢問 · 機場接送 · 收款 · 衝突');
+  // 切至 LINE 渠道（dive 為草稿、說明無關鍵詞、僅勾 faq），驗證 G2a 與不擅加未選共通項。
+  await page.locator('#onboard-channel').fill('');
+  await input(page, 'onboard-channel', 'LINE');
+  await press(merchant, 'load-channel-btn');
+  await expect(app(page)).toContainText('LINE · 第 0 版');
+  await input(page, 'custom-service', 'dive');
+  await input(page, 'service-description', '潛水活動');
+  await check(page, 'work-faq');
+  await press(merchant, 'onboard-START');
+  await expect(app(page)).toContainText('LINE · 第 1 版');
+  const lineStarted = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(lineStarted.channel).toBe('LINE');
+  for (const field of ['faq', 'equipment', 'certification', 'table_availability', 'seller']) {
+    expect(lineStarted.work).toContain(field);
+  }
+  for (const unselected of ['policy', 'booking', 'payment', 'refund']) {
+    expect(lineStarted.work).not.toContain(unselected);
+  }
+  expect(lineStarted.questions_to_ask.map(q => q.field)).toContain('equipment');
+  await page.selectOption('#capacity-0', 'TIMESLOT');
+  await check(page, 'vertical-ok-0');
+  await press(merchant, 'onboard-CONFIRM_VERTICAL-0');
+  await expect(app(page)).toContainText('已確認業態');
+  await expect(app(page)).toContainText('活動場次');
+  await assertNarrow(page);
+  // G1：已確認 dive 在第二渠道 WEB 遇新關鍵詞「教練」(instructor)，仍可建立且不新增未確認欄位。
+  await page.locator('#onboard-channel').fill('');
+  await input(page, 'onboard-channel', 'WEB');
+  await press(merchant, 'load-channel-btn');
+  await expect(app(page)).toContainText('網站 · 第 0 版');
+  await input(page, 'custom-service', 'dive');
+  await input(page, 'service-description', '潛水裝備與教練');
+  await check(page, 'work-faq');
+  await press(merchant, 'onboard-START');
+  await expect(app(page)).toContainText('網站 · 第 1 版');
+  await assertNarrow(page);
+  const webStarted = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(webStarted.channel).toBe('WEB');
+  expect(webStarted.verticals.dive.status).toBe('CONFIRMED');
+  expect(webStarted.verticals.dive.clarification_fields).not.toContain('instructor');
+  expect(webStarted.work).toContain('faq');
+  expect(webStarted.work).toContain('equipment');
+  for (const absent of ['instructor', 'policy', 'booking', 'payment', 'refund']) {
+    expect(webStarted.work).not.toContain(absent);
+  }
+  expect(webStarted.questions_to_ask.map(q => q.field)).toContain('equipment');
+  expect(webStarted.questions_to_ask.map(q => q.field)).not.toContain('instructor');
+  await page.locator('#onboard-channel').fill('');
+  await input(page, 'onboard-channel', 'DIRECT');
+  await press(merchant, 'load-channel-btn');
+  await expect(app(page)).toContainText('直營 · 第 1 版');
+  await expect(app(page)).toContainText('其他渠道已修改業態');
+  await expect(page.locator('#onboard-CONFIRM_VERTICAL-0')).toHaveCount(0);
+  await press(merchant, 'onboard-SYNC_VERTICAL-0');
+  await expect(app(page)).toContainText('已確認業態');
+  await expect(app(page)).toContainText('活動場次');
+  await assertNarrow(page);
+  const synced = await latestJson(sent, 'GET', '/v1/onboarding');
+  expect(synced.channel).toBe('DIRECT');
+  expect(synced.work).toContain('seller');
+  // 責任、對客條件與即時交易欄位均不得出現文字確認表單。
+  await expect(page.locator('details:has(input[id^="setting-"]) > summary', {
+    hasText: /訂位|可售房晚|報價|桌位|銷售|履約|收款|出票|通知/,
+  })).toHaveCount(0);
+  // 查核項目與店內設定確認。
+  await input(page, 'understand-service', '外海潛水');
+  await page.selectOption('#understand-subject', 'issuer');
+  await press(merchant, 'onboard-UNDERSTAND');
+  await expect(app(page)).toContainText('出票　待確認');
+  await expect(app(page)).toContainText('一般詢問 · 外海潛水 · 出票 · 缺漏');
+  await expect(page.locator('#setting-0')).toBeVisible();
+  await input(page, 'setting-0', '店內規範第一版');
+  await press(merchant, 'onboard-CONFIRM-0');
+  await expect(app(page)).toContainText('店內規範第一版');
+  // F6 反例：由畫面送出舊版命令，須顯示「導入版本已變更」並可重新查核續辦。
+  expect((await apiCall(page, 'POST', '/v1/onboarding/commands', snap1,
+    { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 4, args: {} }, randomUUID())).status).toBe(200);
+  await press(merchant, 'onboard-ADVANCE');
+  await expect(app(page)).toContainText('導入版本已變更');
+  await press(merchant, 'recheck-btn');
+  await expect(app(page)).toContainText('直營 · 第 5 版');
+  await expect(app(page)).toContainText('已儲存至來源');
+  // 反例：舊版號回 400、未配置受管來源與對帳回 422。
+  expect((await apiCall(page, 'POST', '/v1/onboarding/commands', snap1,
+    { action: 'ADVANCE', channel: 'DIRECT', expected_revision: 0, args: {} }, randomUUID())).status).toBe(400);
+  for (const action of ['SOURCE', 'RECONCILE_SOURCE']) {
+    expect((await apiCall(page, 'POST', '/v1/onboarding/commands', snap1,
+      { action, channel: 'DIRECT', expected_revision: 5, args: {} }, randomUUID())).status, action).toBe(422);
+  }
+  // 回應中斷但伺服器已進版：重讀後不得顯示重試按鈕。
+  await host.send('cut', { action: 'commands' });
+  await press(merchant, 'onboard-ADVANCE');
+  await expect(app(page)).toContainText('無法從最新狀態判定上次操作是否生效');
+  await expect(page.locator('#resend-store-btn')).toHaveCount(0);
+  await press(merchant, 'back-btn');
+  await expect(page.locator('#home-heading')).toHaveText('工作台');
+
+  // -- A→B→A 切店：B 店查無 A 店規則與導入資料且攜帶新快照，切回 A 店產生第三個快照 --
   await page.selectOption('#store-choice', { label: '南店' });
   await press(merchant, 'switch-store-btn');
   await expect(app(page)).toContainText('南店');
@@ -1176,12 +1338,22 @@ async function merchantControls({ open, signIn }, touch) {
   const southRulesReq = sent.filter(c => c.method === 'GET' && c.path === '/v1/rules').at(-1);
   expect(southRulesReq.request.headers()['x-store-snapshot']).toBe(snapB);
   await press(merchant, 'back-btn');
+  await press(merchant, 'open-onboarding-btn');
+  await expect(app(page)).toContainText('直營 · 第 0 版');
+  await expect(app(page)).not.toContainText('外海潛水');
+  const southOnboardReq = sent.filter(c => c.method === 'GET' && c.path.startsWith('/v1/onboarding')).at(-1);
+  expect(southOnboardReq.request.headers()['x-store-snapshot']).toBe(snapB);
+  await press(merchant, 'back-btn');
   await page.selectOption('#store-choice', { label: '北店' });
   await press(merchant, 'switch-store-btn');
   await expect(app(page)).toContainText('北店');
   const snapA2 = await latestSnapshot(sent);
   expect(snapA2).not.toBe(snap1);
   expect(snapA2).not.toBe(snapB);
+  await press(merchant, 'open-onboarding-btn');
+  await expect(app(page)).toContainText('外海潛水');
+  await expect(app(page)).toContainText('直營 · 第 6 版');
+  await press(merchant, 'back-btn');
 
   // -- 核對真實 PG 資料表並登出清理 --
   const facts = await host.facts();
@@ -1196,8 +1368,23 @@ async function merchantControls({ open, signIn }, touch) {
   expect(facts.approvals).toHaveLength(1);
   expect(facts.rule_controls).toEqual([[1, 'PAUSE'], [2, 'RESUME']]);
   expect(facts.rule_decisions).toEqual([[host.rule, 'APPROVED', true]]);
+  expect(facts.onboarding_revisions).toEqual([
+    ['DIRECT', 1, 'START'],
+    ['DIRECT', 2, 'SYNC_VERTICAL'],
+    ['DIRECT', 3, 'UNDERSTAND'],
+    ['DIRECT', 4, 'CONFIRM'],
+    ['DIRECT', 5, 'ADVANCE'],
+    ['DIRECT', 6, 'ADVANCE'],
+    ['LINE', 1, 'START'],
+    ['LINE', 2, 'CONFIRM_VERTICAL'],
+    ['WEB', 1, 'START'],
+  ]);
+  expect(facts.onboarding_verticals.at(-1)).toEqual(['dive', expect.any(Number), 'CONFIRMED']);
+  expect(facts.onboarding_verticals[0][0]).toBe('dive');
+  expect(facts.onboarding_verticals[0][2]).toBe('DRAFT');
   await press(merchant, 'logout-btn');
-  await cleared(page, host, ['fixture:terms', 'provider-a', 'provider-b', 'doc-a', 'doc-b']);
+  await cleared(page, host, ['fixture:terms', 'provider-a', 'provider-b', 'doc-a', 'doc-b',
+    '海風旅行社', '珊瑚潛水社', '甲車行', '乙車行', '店內規範第一版']);
 }
 
 test('CUT-REPLY 回覆或決定提交後中斷，只查核原操作', async ({ open, signIn }) => {

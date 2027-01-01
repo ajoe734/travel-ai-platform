@@ -41,10 +41,14 @@ AFTERCARE_READ = "traveler:aftercare:read"
 TRAVELER_CONTENT_PURPOSE = "TRAVELER_SELF_REVIEW"
 MESSAGE_ACTIONS = frozenset({"ask", "correct", "attach", "resume"})
 ATTACHMENT_PURPOSES = frozenset({"INQUIRY_ATTACHMENT", "BOOKING_DOCUMENT", "COMPLAINT_EVIDENCE"})
-ATTACHMENT_MEDIA_KINDS = frozenset({"IMAGE", "DOCUMENT", "AUDIO", "VIDEO"})
 _TRAVELER_EVENT_TYPES = frozenset({"INBOUND_MESSAGE", "AI_RESPONSE", "HUMAN_RESPONSE"})
 _VERIFY_STATUSES = frozenset({"VERIFIED", "FAILED", "EXPIRED", "MISMATCH"})
 _SESSION_ORDER = {"CLOSED": 0, "DISCONNECTED": 0, "CONNECTING": 1, "TRANSFERRING": 1, "ACTIVE": 2}
+
+
+def _is_traveler_attachment_purpose(value: Any) -> bool:
+    """先驗嚴格字串型別再查旅客三種補件用途白名單，避免 JSON 容器拋出 TypeError 或誤開連接器其他用途。"""
+    return type(value) is str and value in ATTACHMENT_PURPOSES
 
 
 @dataclass(frozen=True)
@@ -679,12 +683,15 @@ class TravelerWork:
                 or item.work_id != work_id or item.subject_id != subject_id):
             return None
         if (att.scope_id != tenant_id or att.usage != "ACTIVE"
-                or att.purpose not in ATTACHMENT_PURPOSES
-                or att.visibility not in ALLOWED_ATTACHMENT_VISIBILITIES[att.purpose]):
+                or not _is_traveler_attachment_purpose(att.purpose)
+                or type(att.visibility) is not str
+                or att.visibility not in ALLOWED_ATTACHMENT_VISIBILITIES[att.purpose]
+                or type(att.attachment_id) is not str
+                or not att.attachment_id):
             return None
         if attachment_id is not None and att.attachment_id != attachment_id:
             return None
-        if purpose is not None and att.purpose != purpose:
+        if purpose is not None and (not _is_traveler_attachment_purpose(purpose) or att.purpose != purpose):
             return None
         return item
 
@@ -764,7 +771,7 @@ class TravelerWork:
 
     @staticmethod
     def _validate_message_body(action, body):
-        if action not in MESSAGE_ACTIONS or not isinstance(body, Mapping):
+        if type(action) is not str or action not in MESSAGE_ACTIONS or not isinstance(body, Mapping):
             raise InvalidApplicationRequest("不支援的旅客訊息操作")
 
         def nonblank(field, max_len):
@@ -790,7 +797,7 @@ class TravelerWork:
                 raise InvalidApplicationRequest("補件須包含 attachment_id、purpose 與 note")
             purpose = body.get("purpose")
             attachment_id = body.get("attachment_id")
-            if purpose not in ATTACHMENT_PURPOSES:
+            if not _is_traveler_attachment_purpose(purpose):
                 raise InvalidApplicationRequest("補件用途無效")
             try:
                 if type(attachment_id) is not str or str(UUID(attachment_id)) != attachment_id:

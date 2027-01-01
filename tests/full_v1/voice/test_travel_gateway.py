@@ -2,6 +2,7 @@
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+import gc
 import threading
 import time
 from types import SimpleNamespace
@@ -1157,6 +1158,49 @@ def test_model_arguments_cannot_change_the_deadline(spoken):
     assert spoken.transport.requests == []
 
 
+@contextmanager
+def _without_cyclic_gc():
+    """計時前先整理完整收集累積的垃圾，僅在必要計時區間暫停循環 GC，例外時仍還原原狀。"""
+    enabled = gc.isenabled()
+    gc.collect()
+    if enabled:
+        gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def test_without_cyclic_gc_restores_state_on_exception():
+    was_enabled = gc.isenabled()
+    try:
+        gc.enable()
+        with _without_cyclic_gc():
+            assert not gc.isenabled()
+        assert gc.isenabled()
+        with pytest.raises(RuntimeError, match="boom"):
+            with _without_cyclic_gc():
+                assert not gc.isenabled()
+                raise RuntimeError("boom")
+        assert gc.isenabled()
+
+        gc.disable()
+        with _without_cyclic_gc():
+            assert not gc.isenabled()
+        assert not gc.isenabled()
+        with pytest.raises(RuntimeError, match="boom"):
+            with _without_cyclic_gc():
+                assert not gc.isenabled()
+                raise RuntimeError("boom")
+        assert not gc.isenabled()
+    finally:
+        if was_enabled:
+            gc.enable()
+        else:
+            gc.disable()
+
+
 @pytest.mark.parametrize("behavior", ["silent", "headers", "body"])
 def test_slow_engine_returns_within_deadline_and_call_continues(spoken, behavior):
     from tests.full_v1.source_context.test_ragflow_retrieval import SlowRagflow
@@ -1164,12 +1208,14 @@ def test_slow_engine_returns_within_deadline_and_call_continues(spoken, behavior
     threads = threading.active_count()
     with SlowRagflow(behavior, "ok", body=spoken.answer.body.encode()) as server:
         gateway = spoken.connect(server.url, UrllibRagflowTransport())
-        started = time.monotonic()
-        result = ask(gateway, spoken.route, 2, deadline_ms=300)
-        elapsed = time.monotonic() - started
+        with _without_cyclic_gc():
+            started = time.monotonic()
+            result = ask(gateway, spoken.route, 2, deadline_ms=300)
+            elapsed = time.monotonic() - started
         assert (result["status"], result["citations"]) == ("UNKNOWN", [])
         assert 0.3 <= elapsed < 0.7
         # 沒有自動重送。下一個問題才會產生第二次請求，並正常取得答案。
+        assert server.wait_for_complete_request(1, timeout=1.0)
         assert len(server.requests) == 1
         assert ask(gateway, spoken.route, 3, deadline_ms=5000)["status"] == "FOUND"
     assert len(server.requests) == 2 and server.closed_by_client == [True]

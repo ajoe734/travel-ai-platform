@@ -16,6 +16,15 @@ TRAVELER = dict(actor_kind="CUSTOMER", actor_id=CUSTOMER)
 VERIFIED = "session:" + ACTOR
 
 
+def offline_merchant(store, tenant):
+    """隔離背景作業各自取得合成店員身分，執行時仍須核對在職權限。"""
+    from .http import AuthenticatedContext
+    if tenant != store["store"]:
+        raise PermissionError
+    return AuthenticatedContext(tenant, dict(EMPLOYEE), "MERCHANT_USER",
+                                frozenset({"workbench:read", "workbench:write", "journeys:offline"}))
+
+
 def identity(store):
     def ref(name):
         return str(uuid5(UUID(store["store"]), name))
