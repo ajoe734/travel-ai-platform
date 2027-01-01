@@ -23,21 +23,39 @@ class EvidenceVerdict:
     """整組引文的判定。supports 是本輪引用序號，從 1 起算，FOUND 與 CONFLICT 必附，其他狀態不得附。
 
     FOUND 列出支持答案的引用。CONFLICT 列出互相矛盾的引用，只供核對判定，不對外回傳。
+    quotes 依 supports 的順序列出各筆引用中寫出答案的原句，只有 FOUND 附上。
     """
 
     status: str
     supports: tuple[int, ...] = ()
+    quotes: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True)
+class PendingVerdict:
+    """判定尚未完成，還要再送出請求。search 重驗授權後，以 evidence["pending"] 原樣交回同一個判定器。"""
+
+    steps: object
+
+
+def _quoted(quote, chunk):
+    """原句去除空白後，須逐字出自同一筆片段。"""
+    text = "".join(quote.split()) if type(quote) is str else ""
+    return bool(text) and text in "".join(chunk.split())
 
 
 def _apply_verdict(verdict, citations):
-    """判定只能從本輪已核對的引用中挑選，不符格式即拒絕。只有 FOUND 保留引用。"""
+    """判定只能從本輪已核對的引用中挑選，FOUND 的每一筆引用都須有出自該片段的原句，不符即拒絕。只有 FOUND 保留引用。"""
     numbered = dict(enumerate(citations, 1))
     if (not isinstance(verdict, EvidenceVerdict)
             or verdict.status not in ("FOUND", "NO_ANSWER", "CONFLICT", "UNKNOWN")
             or type(verdict.supports) is not tuple
             or any(type(n) is not int or n not in numbered for n in verdict.supports)
             or len(set(verdict.supports)) != len(verdict.supports)
-            or bool(verdict.supports) != (verdict.status in ("FOUND", "CONFLICT"))):
+            or bool(verdict.supports) != (verdict.status in ("FOUND", "CONFLICT"))
+            or type(verdict.quotes) is not tuple
+            or len(verdict.quotes) != (len(verdict.supports) if verdict.status == "FOUND" else 0)
+            or not all(_quoted(quote, numbered[n]["chunk"]) for n, quote in zip(verdict.supports, verdict.quotes))):
         raise ValueError("evidence verdict")
     kept = verdict.supports if verdict.status == "FOUND" else ()
     return dict(status=verdict.status, citations=[c for n, c in numbered.items() if n in kept])
@@ -49,10 +67,38 @@ def check_chunks(result):
             raise ValueError("chunk hash")
 
 
+def _check_access(access, tenant_id, environment, before=None):
+    """回傳授權範圍。檢索前、每次送出判定前與回傳結果前都須通過，後來的快照只有時間可以不同。"""
+    scope = access.scope(tenant_id, environment)
+    if access.predicate not in STATIC or not access.mappings:
+        raise PermissionError("knowledge access")
+    if before is not None and (_time(access.now) < _time(before.now) or access != replace(before, now=access.now)):
+        raise PermissionError("stale knowledge access")
+    for mapping in access.mappings:
+        _validate("DatasetMapping", mapping, tenant_id)
+        if (any(mapping[k] != v for k, v in scope.items()) or mapping["revoked_at"]
+                or not max(_time(mapping["approved_at"]), _time(mapping["effective_from"]))
+                <= _time(access.now) < _time(mapping["effective_until"])):
+            raise PermissionError("knowledge mapping")
+    return scope
+
+
+def _judged(judge_evidence, query, result, confirm):
+    """judge_evidence 每次呼叫最多送出一個請求，每次呼叫前都重驗授權，撤回後不再外送。"""
+    pending = None
+    while True:
+        confirm()
+        verdict = judge_evidence(query, dict(deepcopy(result), pending=pending))
+        if not isinstance(verdict, PendingVerdict):
+            return verdict
+        pending = verdict
+
+
 def search(request, *, tenant_id, environment, current, scope_factory, retrieve, judge_evidence):
     """同一輪的兩次快照須一致。外部結果只可作引用，不能改寫授權或觸發操作。
 
-    judge_evidence(query, result) 是外部 I/O，在兩次快照的交易之間執行，回傳 EvidenceVerdict。
+    judge_evidence(query, evidence) 是外部 I/O，在快照的交易之間執行，回傳 EvidenceVerdict，
+    還要再送出請求時回傳 PendingVerdict。
     """
     check_agent_output(request)
     if request.get("tool") != "knowledge.search":
@@ -61,15 +107,7 @@ def search(request, *, tenant_id, environment, current, scope_factory, retrieve,
     unknown = dict(schema_version="1.1", tenant_id=tenant_id, status="UNKNOWN", citations=[])
     try:
         before = deepcopy(current())
-        scope = before.scope(tenant_id, environment)
-        if before.predicate not in STATIC or not before.mappings:
-            return unknown
-        for mapping in before.mappings:
-            _validate("DatasetMapping", mapping, tenant_id)
-            if (any(mapping[k] != v for k, v in scope.items()) or mapping["revoked_at"]
-                    or not max(_time(mapping["approved_at"]), _time(mapping["effective_from"]))
-                    <= _time(before.now) < _time(mapping["effective_until"])):
-                return unknown
+        scope = _check_access(before, tenant_id, environment)
         target = scope_factory(**deepcopy(scope), actor_role=before.actor_role,
                                predicate=before.predicate)
         if isinstance(target, ServerRetrievalScope):
@@ -87,13 +125,13 @@ def search(request, *, tenant_id, environment, current, scope_factory, retrieve,
             return unknown
         if result["status"] == "FOUND":
             try:
-                result.update(_apply_verdict(judge_evidence(query, deepcopy(result)), result["citations"]))
+                verdict = _judged(judge_evidence, query, result,
+                                  lambda: _check_access(current(), tenant_id, environment, before))
+                result.update(_apply_verdict(verdict, result["citations"]))
             except Exception:  # 模型 SDK 的例外型別不固定，任何失敗都不能當成有答案。
                 result = deepcopy(unknown)
         after = current()
-        if (after.scope(tenant_id, environment) != scope or _time(after.now) < _time(before.now)
-                or after != replace(before, now=after.now)):
-            return unknown
+        _check_access(after, tenant_id, environment, before)
         check_knowledge(result, mapping=after.mappings, now=after.now, **scope)
         return result
     except (CapabilityUnavailableError, ProviderNotConfiguredError, RagflowError,
