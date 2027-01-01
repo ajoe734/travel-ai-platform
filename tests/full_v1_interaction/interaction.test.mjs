@@ -1675,6 +1675,42 @@ async function documentContract() {
   assert.equal(requests.some(([, method]) => method === 'POST'), false);
 }
 
+async function checkLostIndexResponse() {
+  const route = { group: 'onboarding', query: { channel: 'LINE' } };
+  const replay = { action: 'REPLAY_SOURCE', channel: 'LINE', expected_revision: 3, args: documentRef };
+  for (const action of ['RECONCILE_SOURCE', 'REPLAY_SOURCE']) {
+    for (const index_state of ['PENDING', 'LAGGING', 'FAILED']) {
+      const ui = new Interaction(), posts = [];
+      const client = application(async (path, { method, body }) => {
+        if (path === '/v1/context') return response(onboardingManager);
+        if (method === 'GET') return response(documentFixture());
+        posts.push(JSON.parse(body));
+        if (posts.length === 1) {
+          if (action === 'RECONCILE_SOURCE') throw new Error('對帳回應遺失');
+          return response({}, 503);
+        }
+        return response({ revision: 3, source: { ...documentRef, index_state,
+          status: 'NOT_ELIGIBLE', retryable: false, index_change: null } });
+      });
+      await ui.connect(client, 'merchant');
+      await ui.open(route);
+      const original = { ...replay, action };
+      await ui.submit(ui.state.token, 'onboard', original);
+      assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+      await ui.refresh();
+      assert.ok(ui.state.canCheckSource);
+      assert.deepEqual(ui.state.actions, []);
+      await assert.rejects(ui.resend(ui.state.token), { code: 'STALE_FORM' });
+      await ui.checkSource(ui.state.token);
+      assert.equal(ui.state.receipt.source.status, 'NOT_ELIGIBLE');
+      await ui.refresh();
+      assert.deepEqual(posts, [original, replay]);
+      assert.equal(ui.state.pending, undefined, `${action} / ${index_state}`);
+      assert.deepEqual(ui.state.actions, ['onboard']);
+    }
+  }
+}
+
 async function documentSelection() {
   const ui = new Interaction();
   const route = { group: 'onboarding', query: { channel: 'LINE' } };
@@ -1746,6 +1782,7 @@ async function documentSelection() {
 test('導入收據驗遞增版與 detail，文件收據驗原版、來源、渠道及分項量測，拒絕跨店和敏感欄位', async () => {
   await documentContract();
   await documentSelection();
+  await checkLostIndexResponse();
   for (const badReceipt of [
     { revision: 9, detail: {} }, { revision: 4 }, { revision: 4, detail: {}, source: {} },
     { revision: 4, detail: {}, question_bank_refresh: [sourceReceipt().source, {}] },

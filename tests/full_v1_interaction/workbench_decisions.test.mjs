@@ -4353,11 +4353,14 @@ async function checkLostDocument() {
   await assert.rejects(ui.checkSource(ui.state.token), { code: 'STALE_FORM' });
   d.input('onboard-channel', 'LINE');
   await d.click('load-channel');
-  for (const receipt of [sourceReceipt('INDEXED'), { ...sourceReceipt('DELETED'), revision: 4 }]) {
+  const ineligible = { revision: 3, source: { ...documentRef, index_state: 'LAGGING',
+    status: 'NOT_ELIGIBLE', retryable: false, index_change: null } };
+  for (const receipt of [sourceReceipt('INDEXED'), ineligible, { ...sourceReceipt('DELETED'), revision: 4 }]) {
     d.srv.addRoute(onboardingPath, () => json(receipt));
     await d.click('check-source');
     if (ui.state.phase === 'ERROR') await d.click('recheck');
     assert.match(d.html(), /check-source-btn/);
+    assert.doesNotMatch(d.html(), /onboard-WITHDRAW_SOURCE|resend-store-btn/);
     assert.equal(ui.state.pending.body.action, 'WITHDRAW_SOURCE');
   }
   d.srv.addRoute(onboardingPath, () => json(sourceReceipt('DELETED', 'UNCHANGED')));
@@ -4365,7 +4368,7 @@ async function checkLostDocument() {
   assert.equal(ui.state.pending, undefined);
   assert.match(d.html(), /已撤回/);
   assert.doesNotMatch(d.html(), /check-source-btn|onboard-WITHDRAW_SOURCE|resend-store-btn/);
-  assert.equal(onboardingPosts(d).length, 4);
+  assert.equal(onboardingPosts(d).length, 5);
   for (const req of onboardingPosts(d).slice(1)) {
     assert.deepEqual(JSON.parse(req.body), { action: 'REPLAY_SOURCE', args: documentRef, channel: 'LINE', expected_revision: 3 });
   }
@@ -4373,17 +4376,25 @@ async function checkLostDocument() {
   lag.srv.addRoute(onboardingPath, () => json({ revision: 3, source: { ...documentRef,
     index_state: 'LAGGING', status: 'UNKNOWN', retryable: true } }));
   await lag.click('onboard', 'RECONCILE_SOURCE-0');
-  assert.match(lag.html(), /對帳結果未知/);
-  assert.doesNotMatch(lag.html(), /resend-store-btn|onboard-RECONCILE_SOURCE/);
-  lag.srv.addRoute(onboardingPath, () => json({ revision: 3, source: { ...documentRef,
-    index_state: 'PENDING', status: 'NOT_ELIGIBLE', retryable: false, index_change: null } }));
+  assert.match(lag.html(), /對帳結果未知 · 可再查核/);
+  assert.match(lag.html(), /onboard-ADVANCE/);
+  assert.doesNotMatch(lag.html(), /check-source-btn|resend-store-btn|操作結果未知/);
+  assert.equal(onboardingPosts(lag).length, 1);
+  lag.srv.addRoute(onboardingPath, () => json({}, 503));
+  await lag.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.match(lag.html(), /check-source-btn/);
+  assert.doesNotMatch(lag.html(), /onboard-RECONCILE_SOURCE|resend-store-btn/);
+  lag.srv.addRoute(onboardingPath, () => json(ineligible));
   await lag.click('check-source');
   assert.match(lag.html(), /目前沒有可重播的事件/);
-  assert.match(lag.html(), /check-source-btn/);
-  lag.data.revision++;
-  await lag.click('recheck');
-  assert.doesNotMatch(lag.html(), /check-source-btn|resend-store-btn/);
-  assert.ok(lag.m.ui.state.pending.unknown);
+  assert.doesNotMatch(lag.html(), /check-source-btn|resend-store-btn|操作結果未知/);
+  const indexed = sourceReceipt();
+  Object.assign(indexed.source, { status: 'SUCCEEDED', retryable: false });
+  lag.srv.addRoute(onboardingPath, () => json(indexed));
+  await lag.click('onboard', 'RECONCILE_SOURCE-0');
+  assert.match(lag.html(), /已索引/);
+  assert.deepEqual(onboardingPosts(lag).map(req => JSON.parse(req.body).action),
+    ['RECONCILE_SOURCE', 'RECONCILE_SOURCE', 'REPLAY_SOURCE', 'RECONCILE_SOURCE']);
 }
 
 test('導入送出後遺失回覆或收據版本錯誤，查回新版不可當成成功，撤回只能查核原事件', async () => {

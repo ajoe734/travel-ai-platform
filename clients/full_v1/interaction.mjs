@@ -510,9 +510,10 @@ export class Interaction {
       const receipt = await api.command(context, copy(route), { action: 'onboard', body, version, key: crypto.randomUUID() },
         undefined, () => current === this.#serial && this.#pending.get(resource) === pending);
       if (current !== this.#serial || this.#pending.get(resource) !== pending) return;
-      const state = receipt.source.index_state;
+      const { index_state: state, status } = receipt.source;
       const withdrawn = ['WITHDRAW_PENDING', 'DELETED'].includes(state);
-      if (withdrawn || (pending.body.action !== 'WITHDRAW_SOURCE' && state === 'INDEXED')) {
+      // 沒有可重播事件時可再對帳，但無法據此判定先前的撤回已生效。
+      if (withdrawn || (pending.body.action !== 'WITHDRAW_SOURCE' && (state === 'INDEXED' || status === 'NOT_ELIGIBLE'))) {
         this.#pending.delete(resource);
       }
       ++this.#serial;
@@ -861,13 +862,10 @@ export class Interaction {
       check(object(receipt), 'INVALID_RESPONSE');
       if (this.#pending.get(resource) !== pending) return;
       if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);
-      else if (sourceAttempt(pending) && receipt.source.status === 'UNKNOWN') {
-        this.#pending.set(resource, { ...pending, unknown: true });
-      } else if (route.group === 'work' && data.work_id === route.id && ['schedule', 'stop'].includes(action)) {
+      else if (route.group === 'work' && data.work_id === route.id && ['schedule', 'stop'].includes(action)) {
         // 一律查回原工作。若緊接的讀取仍是舊版，不能再用它發起同一項異動。
         this.#pending.set(resource, { ...pending, unknown: true });
-      }
-      else this.#pending.delete(resource);
+      } else this.#pending.delete(resource);
       // 這次送出直接成功、完全沒有經過 CHECK_ORIGINAL——確定發生過，淘汰這把鍵（見 #lastAttempt
       // 宣告處的說明），下一次送出同樣內容是全新的意圖。
       this.#lastAttempt.delete(attemptKey);
