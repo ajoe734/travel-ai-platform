@@ -1638,6 +1638,13 @@ async function documentContract() {
   const send = () => client.command(onboardingManager, route, command);
   assert.deepEqual(await send(), result);
   assert.deepEqual(requests, [['/v1/onboarding?channel=LINE', 'GET'], ['/v1/onboarding/commands', 'POST']]);
+  const skipped = { ...documentRef, index_state: 'WITHDRAW_PENDING', status: 'SKIPPED_WITHDRAWN', retryable: false };
+  result = { revision: 3, source: skipped };
+  assert.deepEqual(await send(), result);
+  for (const patch of [{ revision: 8 }, { retryable: true }, { index_change: source.index_change }]) {
+    result = { revision: 3, source: { ...skipped, ...patch } };
+    await assert.rejects(send(), { code: 'INVALID_RESPONSE' });
+  }
   for (const patch of [{ revision: 4 }, { detail: {} }, { source: null }, { channel: 'WEB' }]) {
     result = { revision: 3, source, ...patch };
     await assert.rejects(send(), { code: 'INVALID_RESPONSE' });

@@ -262,11 +262,11 @@ function receiptNote(receipt, data, esc) {
     const source = receipt.source;
     const cited = data.answers.some(answer => answer.sources.some(row =>
       row.ref === source.source_id && row.version === source.revision));
-    if (!data.documentTargets.some(row => sameDocument(row, source)) ||
-        (cited && ['WITHDRAW_PENDING', 'DELETED'].includes(source.index_state))) {
-      return '<p role="alert">最新來源與收據不符，請重新查核。</p>';
-    }
-    return documentResult(source, esc);
+    // 他處已撤回時，本分頁沒有撤回紀錄。重讀後應已不再引用該修訂。
+    const matches = source.status === 'SKIPPED_WITHDRAWN' ? !cited :
+      data.documentTargets.some(row => sameDocument(row, source)) &&
+      !(cited && ['WITHDRAW_PENDING', 'DELETED'].includes(source.index_state));
+    return matches ? documentResult(source, esc) : '<p role="alert">最新來源與收據不符，請重新查核。</p>';
   }
   return `<p role="status">已儲存第 ${esc(receipt.revision)} 版導入紀錄，請核對下方最新狀態。</p>
     ${(receipt.question_bank_refresh ?? []).map(row => documentResult(row, esc)).join('')}`;

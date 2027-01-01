@@ -4149,6 +4149,28 @@ async function openDocuments(context) {
   return d;
 }
 
+async function checkConcurrentWithdrawal() {
+  for (const cited of [false, true]) {
+    const d = await openDocuments();
+    d.srv.addRoute(onboardingPath, () => {
+      if (!cited) d.data.answers = [];
+      return json({ revision: 3, source: { ...documentRef, index_state: 'WITHDRAW_PENDING',
+        status: 'SKIPPED_WITHDRAWN', retryable: false } });
+    });
+    await d.click('onboard', 'RECONCILE_SOURCE-0');
+    assert.equal(d.calls.at(-1).path, '/v1/onboarding?channel=LINE');
+    assert.deepEqual(onboardingPosts(d).map(req => JSON.parse(req.body).action), ['RECONCILE_SOURCE']);
+    if (cited) {
+      assert.match(d.html(), /最新來源與收據不符/);
+      assert.doesNotMatch(d.html(), /略過對帳|已停止檢索/);
+    } else {
+      assert.match(d.html(), /來源已停用，略過對帳/);
+      assert.match(d.html(), /題庫事件　尚無事件結果/);
+      assert.doesNotMatch(d.html(), /最新來源與收據不符|onboard-\w+_SOURCE|check-source-btn|已量測/);
+    }
+  }
+}
+
 async function documentControls() {
   for (const capabilities of [['workbench:read'], [...TENANT_A.capabilities, 'journeys:offline']]) {
     const limited = await openDocuments({ capabilities });
@@ -4241,6 +4263,7 @@ async function documentControls() {
 
 test('讀取失敗與缺少授權分開，依渠道呈現文件能力，責任衝突須主動指定來源', async () => {
   await documentControls();
+  await checkConcurrentWithdrawal();
   const base = { version: 'v1', observed_at: observedAt, applies_to: 'DIRECT',
     scope: onboardingFixture().scope, fields: [], operations: ['booking'] };
   const d = await openOnboarding({ ...onboardingFixture(),
