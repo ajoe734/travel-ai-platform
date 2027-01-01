@@ -1,51 +1,106 @@
 # 母卡 `VOICE-E2E-TRAVEL-01` 更換驗收候選準備報告
 
-任務 `VOICE-E2E-TRAVEL-01-DEV-69`，母卡 `VOICE-E2E-TRAVEL-01`。本報告整理現行 `dev` 基準（`a4ef2b2bacd9196437f546ce1ab361eee94d44e3`）的缺陷複驗、可重跑 72 列收證流程與預演收據、手機實測包、隔離連線方案，以及母卡審查者 `reopen` 與母卡 owner 重建候選／七項重新收證清單。
+任務 `VOICE-E2E-TRAVEL-01-DEV-69`（歷史基準 `a4ef2b2bacd9196437f546ce1ab361eee94d44e3`）與 `VOICE-E2E-TRAVEL-01-DEV-72`（現行 `dev` 基準 `7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673`，PR #669），母卡 `VOICE-E2E-TRAVEL-01`。本報告核對 6 項直接前置依賴與 8 項上游依賴（共 14 項）均已合併入 `origin/dev`，整理新基準同版 `push/dev` 完整 CI（`repository-validation.yml` + `workbench-browser.yml`）、DEV-69 缺陷群組在新基準的複驗結果、同一受管入口雙角色流程與舊路徑刪改證據、**修正兩個驗證器誤用同檔的清單契約**、手機實測包現況，以及母卡審查者 `Claude2` 本人決定是否 `reopen` 與母卡 owner `Claude` 重建候選／七項重新收證清單。
 
 > [!IMPORTANT]
 > **授權與驗收界線**
-> - 使用者 2026-12-26 看過待決清單後回覆「我都同意」，清單第 1 項同意將 `VOICE-E2E-TRAVEL-01` 的固定候選由 `867d35bb051211f51088048266e9557c6a30ea83` 更換為現行 `dev` 版本，並重收七項正式驗收。
+> - 使用者 2026-12-26 看過待決清單後回覆「我都同意」，清單第 1 項同意將 `VOICE-E2E-TRAVEL-01` 的固定候選由 `867d35bb051211f51088048266e9557c6a30ea83` 更換為現行 `dev` 版本，並重收七項正式驗收。2026-12-27 使用者進一步要求同一路徑完成工作，先核對全部依賴已合併及新基準 CI，只更新現有 `candidate-refresh` 說明，不加腳本、第二份流程或替代驗收器。
 > - 這項同意**不包含**任何一項驗收通過、門檻數值核定、正式發布、公開部署或付費。
-> - **新的正式驗收版本是母卡新 PR 的 merge SHA（`NEW_MERGE_SHA`）**，不是 `a4ef2b2b` 也不是任何預演 SHA。
-> - 本任務作者**沒有**對母卡 `VOICE-E2E-TRAVEL-01` 執行 `reopen`、`start` 或 `record-acceptance`；`reopen` 僅得由母卡審查者 `Claude2` 依審查結論執行。
-> - 本頁所引用的 CI 與資料庫測試皆為合成資料／拋棄式 PostgreSQL 16／瀏覽器模擬，**不是**真實電話、真實渠道、實機或正式環境證據。
+> - **新的正式驗收版本是母卡新 PR 的 merge SHA（`NEW_MERGE_SHA`）**，不是 `7cbc4c32`、`a4ef2b2b` 也不是任何預演 SHA。
+> - `DEV-69` 與 `DEV-72` 作者（`Antigravity`）**沒有**對母卡 `VOICE-E2E-TRAVEL-01` 執行 `reopen`、`start` 或 `record-acceptance`，也沒有切換身分代簽；`reopen` 僅得由母卡當時指派的審查者本人（目前 `Claude2`）依 DEV-69 §5 決定並以原生紀錄執行。
+> - **沒有登錄任何正式驗收**；本頁所引用的 CI、資料庫與 Playwright 測試皆為合成資料／拋棄式 PostgreSQL 16／瀏覽器引擎模擬，**不是**真實電話、真實渠道、實機或正式環境證據。
 
 ---
 
-## 1. 基準版本與同版 CI
+## 1. 基準版本、前置依賴合併與同版 CI
+
+### 1.1 版本基準與同版 `push/dev` 完整 CI（不拿分支結果替代）
 
 | 角色 | 完整 SHA / 來源 |
 | --- | --- |
 | 原母卡固定候選（`candidate_sha`） | `8bef10d9a4e75c0fb0530051f141673f3eb0b48b`（PR #471，branch `claude/voice-e2e-travel-01`） |
 | 原母卡固定驗收版（`merge_sha`） | `867d35bb051211f51088048266e9557c6a30ea83` |
-| 本次新基準 `origin/dev` HEAD | `a4ef2b2bacd9196437f546ce1ab361eee94d44e3`（PR #527） |
-| 新基準同版 `repository-validation.yml` | [push run 51956741896](https://github.com/ajoe734/travel-ai-platform/actions/runs/51956741896) attempt 1（三項皆成功） |
+| DEV-69 歷史 `dev` 基準 | `a4ef2b2bacd9196437f546ce1ab361eee94d44e3`（PR #527，[push run 51956741896](https://github.com/ajoe734/travel-ai-platform/actions/runs/51956741896) attempt 1：`validate` `160640675928` = `7507 passed`、`db-repository-tests` `160640676304` = `1509 passed`、`db-migration-lifecycle` `160640676183` = `success`） |
+| **DEV-72 新基準 `origin/dev` HEAD** | **`7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673`**（PR #669 `FV1-RETIRE-DUPLICATES`） |
+| **新基準同版 `repository-validation.yml`** | **[push run 53183567874](https://github.com/ajoe734/travel-ai-platform/actions/runs/53183567874) attempt 1**（`event: push`、`head_branch: dev`、`head_sha: 7cbc4c32...`，三項皆 `success`） |
+| **新基準同版 `workbench-browser.yml`** | **[push run 53183567899](https://github.com/ajoe734/travel-ai-platform/actions/runs/53183567899) attempt 1**（`event: push`、`head_branch: dev`、`head_sha: 7cbc4c32...`，兩項皆 `success`） |
 
-| Job | Job ID | 結果 | 原始日誌 SHA-256 |
-| --- | --- | --- | --- |
-| `validate` | `160640675928` | `7507 passed`（無失敗／略過） | `b79f5bc1064475f0b8ac57da41f5ffdb9224029aa895afbca3cb30e8eac8eaf8` |
-| `db-repository-tests` | `160640676304` | `1509 passed`（無失敗／略過） | `38cbdabab5627625ea177278e1d6434df788f6f9f71adf20240ba05e587a2ca8` |
-| `db-migration-lifecycle` | `160640676183` | `success` | `6fb336de59518c4bd7ba6a9dc2bd15ea462c06c32b0e0a12578105ddc95ea45a` |
+| Workflow / Run | Job | Job ID | 結果 | 原始日誌 SHA-256 |
+| --- | --- | --- | --- | --- |
+| `repository-validation.yml` (`53183567874`/1) | `validate` | `164692578471` | `10728 passed, 1916 warnings`（1016.93s，無失敗／略過） | `3629c299fe4fb35307b528d1c64e73140b19594c735a0551dabc17f281413833` |
+| `repository-validation.yml` (`53183567874`/1) | `db-repository-tests` | `164692578494` | `1881 passed, 742 warnings`（1108.13s，無失敗／略過） | `08de8e17970ad94a61cc3a41eb1ad9004a4514f07ad101e0396614bd5b2a1959` |
+| `repository-validation.yml` (`53183567874`/1) | `db-migration-lifecycle` | `164692578108` | `success` | `6f8269fbdb1f261821f46ed60b45e8c4aa8ceeddc9fc62ad2c784d53ddf8a0d0` |
+| `workbench-browser.yml` (`53183567899`/1) | `workbench-browser` | `164692578923` | `必要 63，通過 63，失敗 0，不穩定 0，略過 0`（三引擎各 21 例） | `7d1e5f8bb792fb7d45a2e8d875f0afdafec353145e3bd1d43623873ddda4f983` |
+| `workbench-browser.yml` (`53183567899`/1) | `workbench-api-browser` | `164692578619` | `必要 102，通過 102，失敗 0，不穩定 0，略過 0`（三引擎桌面＋觸控） | `c98cd069d71f64a2bf460093e15e766cfeea412d5aedf233a5ea02d25573df2f` |
+
+> 上述結果均取自 `dev` push 觸發之同版 run，未使用 PR #669 或其他分支 CI 結果替代。
+
+### 1.2 前置依賴與所有上游合併核對（對準 `origin/dev@7cbc4c32`）
+
+以 `ai-status.sh show` 遞迴展開 DEV-72 的 6 項直接依賴與所有上游，並逐筆執行 `git merge-base --is-ancestor <merge_sha> 7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673`（14/14 退出碼皆為 `0`）：
+
+| 層級 | 任務 ID | 狀態 | PR | `merge_sha` | `is-ancestor 7cbc4c32` |
+| --- | --- | --- | --- | --- | --- |
+| 直接依賴 | `VOICE-E2E-TRAVEL-01-DEV-70` | `done` | [#539](https://github.com/ajoe734/travel-ai-platform/pull/539) | `01b07f6a52da7f982734ffcf96174f8f77b684fc` | `True`（exit 0） |
+| 直接依賴 | `VOICE-E2E-TRAVEL-01-DEV-71` | `done` | [#544](https://github.com/ajoe734/travel-ai-platform/pull/544) | `288ae60eb2a359e6c080bb766a22302fbf2acdcf` | `True`（exit 0） |
+| 直接依賴 | `FV1-ONBOARD-DYNAMIC-VERTICAL-20261226` | `done` | [#538](https://github.com/ajoe734/travel-ai-platform/pull/538) | `8f7fbffade90bc0c053c2eb570c1b0ef26b586ca` | `True`（exit 0） |
+| 直接依賴 | `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` | `done` | [#650](https://github.com/ajoe734/travel-ai-platform/pull/650) | `af662799028ecb242c923e4c7868bc9f2d4e5fc7` | `True`（exit 0） |
+| 直接依賴 | `FV1-RAG-ANSWER-QUALITY` | `done` | [#645](https://github.com/ajoe734/travel-ai-platform/pull/645) | `6d7694bb2e937943adb13406221efd7109516439` | `True`（exit 0） |
+| 直接依賴 | `FV1-RETIRE-DUPLICATES` | `done` | [#669](https://github.com/ajoe734/travel-ai-platform/pull/669) | `7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673` | `True`（exit 0） |
+| 上游（題庫） | `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226-DEV-2` | `done` | [#541](https://github.com/ajoe734/travel-ai-platform/pull/541) | `3990ad2bfe92309fa078cab3aaa0bf1f3f6446d0` | `True`（exit 0） |
+| 上游（RAG） | `VOICE-E2E-TRAVEL-01-DEV-59` | `done` | [#516](https://github.com/ajoe734/travel-ai-platform/pull/516) | `29c31f5e4da2ae1ee18c871fd405d738ac15eb76` | `True`（exit 0） |
+| 上游（單一入口） | `FV1-APP-SINGLE-ENTRY` | `done` | [#572](https://github.com/ajoe734/travel-ai-platform/pull/572) | `f1ac416961687d97493a1a465eb4fb414e779b3c` | `True`（exit 0） |
+| 上游（工作台） | `FV1-UI-WORKSPACE` | `done` | [#598](https://github.com/ajoe734/travel-ai-platform/pull/598) | `ff356dc5d52c628bb60c3764359da076b8148916` | `True`（exit 0） |
+| 上游（內容） | `FV1-UI-THREAD-CONTENT` | `done` | [#603](https://github.com/ajoe734/travel-ai-platform/pull/603) | `a1fc3386ee4cc5bc6ccedbbd7be777eedd6a4581` | `True`（exit 0） |
+| 上游（旅客） | `FV1-UI-TRAVELER` | `done` | [#612](https://github.com/ajoe734/travel-ai-platform/pull/612) | `6cff4f823baeb42827cf780171e77cc8839a7ba9` | `True`（exit 0） |
+| 上游（商家） | `FV1-UI-MERCHANT` | `done` | [#667](https://github.com/ajoe734/travel-ai-platform/pull/667) | `0b5cb68c312113194c2b42d1f6dd64eed54b30b5` | `True`（exit 0） |
+| 上游（營運） | `FV1-UI-OPERATIONS` | `done` | [#668](https://github.com/ajoe734/travel-ai-platform/pull/668) | `9ffb51b84dd112402f21757bab71b68cac963153` | `True`（exit 0） |
+
+> 注：`FV1-RAG-ANSWER-QUALITY` 在看板上 `merge_reachability` 為 `unknown`，但本機實跑 `git merge-base --is-ancestor 6d7694bb2e937943adb13406221efd7109516439 7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673` 退出碼為 `0`，已確實併入 `origin/dev@7cbc4c32`；舊開啟草稿 PR #565（`claude/fv1-rag-answer-quality`）非已合併基準，合併版為 #645。
 
 另外：`scripts/verify_travel_voice.py` 讀取候選基準已確認：
 - `voice_gate_in("867d35bb051211f51088048266e9557c6a30ea83") == False`
 - `voice_gate_in("a4ef2b2bacd9196437f546ce1ab361eee94d44e3") == True`
-- `candidate_baseline("a4ef2b2bacd9196437f546ce1ab361eee94d44e3")`：`migration='0017_conversation_content'`、`engine_release='v1.1.0'`、`engine_image_digest='sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc'`
+- `voice_gate_in("7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673") == True`
+- `candidate_baseline("a4ef2b2bacd9196437f546ce1ab361eee94d44e3")`（DEV-69 歷史基準）：`migration='0017_conversation_content'`、`engine_release='v1.1.0'`、`engine_image_digest='sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc'`
+- `candidate_baseline("7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673")`（DEV-72 新基準）：`migration='0018_conversation_consent_issuer'`、`engine_release='v1.1.0'`、`engine_image_digest='sha256:98de5858713e8194747a555876b4eaceb66af961f21926fe510948bcb325e1fc'`
 
 ---
 
-## 2. 固定版缺陷在新基準 `a4ef2b2b` 的修正 Commit 與通過回歸測試
+## 2. 固定版缺陷在新基準 `7cbc4c32` 的複驗與單一受管入口核對
 
-對照[固定版 `867d35bb` 逐列證據與缺陷清單](../release-867d35bb/README.md)，所有四組缺陷的修正均已合併於 `a4ef2b2bacd9196437f546ce1ab361eee94d44e3` 歷史內，並在同一 push run `51956741896` 通過對應回歸測試：
+### 2.1 DEV-69 缺陷群組在新基準 `7cbc4c32` 的修正 Commit 與通過回歸測試
 
-| 缺陷群組（`867d35bb` 反例） | 修正 Commit（皆在 `a4ef2b2b` 內） | `a4ef2b2b`（run `51956741896`）通過的回歸測試 |
+對照[固定版 `867d35bb` 逐列證據與缺陷清單](../release-867d35bb/README.md)，所有四組缺陷的修正均已合併於 `a4ef2b2b`（歷史 push run `51956741896`）及現行 `7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673` 歷史內，並在新基準同版 `push/dev` run `53183567874` 與 `53183567899` 全數通過對應回歸測試：
+
+| 缺陷群組（`867d35bb` 反例） | 修正 Commit（皆在 `a4ef2b2b` 與 `7cbc4c32` 內） | `7cbc4c32`（run `53183567874`／`53183567899`）通過的回歸測試 |
 | --- | --- | --- |
-| **語音停寫無效**（停寫期間仍受理新提案並送達供應商 1 次） | `bd37b5c6bde510d9ca4c3f64fe642fdae83daa0e`（#475 `DEV-FIX-2F105EA692F92339`）<br>另含驗收檢核 `b9bc53bd48ea5fc6c3e932079746aea151a9383d`（#476 DEV-29）、`7c0584c64af9895b80c423395ebb897d883a8de8`（#478 DEV-30） | `test_travel_voice_candidate_regressions.py::probe_stopped_voice_refuses_new_proposal`（`stopped=CanaryClosed`, `sent_while_stopped=0`, `sent=1`, `receipt=SUCCEEDED`）<br>`tests/db/full_v1_voice/test_travel_gateway_pg.py`（21/21 passed）<br>`voice_gate_in(a4ef2b2b) == True` |
-| **先掛斷後收到轉接失敗無法入帳、回退長期 `BLOCKED`** | `07c1b2011f652182ba7fb414c7783ba3a1d70a41`（#479 `DEV-FIX-DE5EEA8BEB3D1F41`）<br>另含再啟用演練 `7400d4e29477fc6509509f825a20bbef73f1c1f3`（#514 DEV-58） | `test_travel_voice_candidate_regressions.py::probe_transfer_failure_after_hangup`（`reports=['FAILED','FAILED']`, `transfer=FAILED`, `followups=1`, `unresolved=0`, `rollback=ROLLBACK_READY`）<br>`tests/db/full_v1_voice/test_transfer_after_close.py`（16/16 passed）<br>`tests/db/full_v1_recovery/test_canary_thread_gate.py`（9/9 passed） |
-| **改需求後舊報價仍可確認、核准、詢價與派送**（訂位／旅行社組合／語音） | `10a28bf6ab9186890a0600bef825e055356f8643`（#505 DEV-53，訂位）<br>`541bb21d7ce5d81001b1071ba74e2a5a0144d1ca`（#506 DEV-54，組合與語音） | `test_travel_voice_candidate_regressions.py` 的 3 項 `probe_*`（`probe_old_booking_quote_never_reaches_supplier`: `confirm=409, consents=0, supplier_writes=0`；`probe_package_requested_before_revision`: `work=CANCELLED, inquiries=0`；`probe_package_confirmed_before_revision`: `inquiries=0`；`probe_old_quote_confirmed_by_new_voice_turn`: `confirmed=False, booked=0`；`probe_gateway_proposal_with_old_quote`: `accepted=False`）<br>`tests/db/full_v1_booking/test_demand_revision.py`（27/27 passed）<br>`tests/db/full_v1_agency/test_package_demand_revision.py`（27/27 passed）<br>`tests/db/full_v1_voice/test_booking_confirmation.py`（16/16 passed） |
-| **工作台中斷、誤登出、租約衝突、鍵盤焦點與窄螢幕觸控缺陷**（7 項反例） | `560fec9f817102568168ac6cd94e6e1ad9c0b742`（#504 DEV-52）<br>`3f1ff14d37a08605046ae3b3f09ade5a238012db`（#517 DEV-60）<br>`8b1da152784dc50cc722f85ad99254063d0dad46`（#518 DEV-61）<br>`f0be4d99666a7e1fe8ea3f2c9ce23877144c2836`（#519 DEV-62）<br>`4ed354e3f727a912db01eee615df98748397363e`（#520 DEV-63）<br>`32bdeb0fe8e3dd71d085df2a8d73ca75feaa1fb2`（#521 DEV-64）<br>`18d894d3606e757fefe86289748ccd96cdf9c959`（#522 DEV-65）<br>`de08e28341cf79f6bce8951ed937b5c4ecc16d34`（#523 DEV-66）<br>另含回歸工具強化 `9d8a74d0eaaca2919129d7888ace513ac899575a`（#524 DEV-67）、`4c0d28759ec45d5d6263bcd661a65cd63ac8b222`（#525 DEV-68） | `tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`（`test_workbench_counterexamples[current]`：Node DOM `89/89`、timeline `31/31` 全數通過，7 項反例全數消除）<br>`tests/db/full_v1_acceptance/test_transfer_attempt_http.py`（21/21 passed）<br>`clients/full_v1/` 與 `de08e283` 逐位元組相同（`git diff de08e283..a4ef2b2b -- clients/full_v1/` 為空）；該版瀏覽器模擬 `workbench-browser.yml` [run 51901869939](https://github.com/ajoe734/travel-ai-platform/actions/runs/51901869939) 為正式 API `96/96`＋合成 API `63/63`（僅模擬，母卡新候選 PR 仍須重跑同版瀏覽器工作流程） |
+| **語音停寫無效**（停寫期間仍受理新提案並送達供應商 1 次） | `bd37b5c6bde510d9ca4c3f64fe642fdae83daa0e`（#475 `DEV-FIX-2F105EA692F92339`）<br>另含驗收檢核 `b9bc53bd48ea5fc6c3e932079746aea151a9383d`（#476 DEV-29）、`7c0584c64af9895b80c423395ebb897d883a8de8`（#478 DEV-30） | `test_travel_voice_candidate_regressions.py::probe_stopped_voice_refuses_new_proposal`（`stopped='CanaryClosed'`, `sent_while_stopped=0`, `sent=1`, `receipt='SUCCEEDED'`, `lookups=1`, `rows=[1, 1]`）<br>`tests/db/full_v1_voice/test_travel_gateway_pg.py`（**22/22 passed**；`a4ef2b2b` 時為 21/21）<br>`voice_gate_in(7cbc4c32) == True` |
+| **先掛斷後收到轉接失敗無法入帳、回退長期 `BLOCKED`** | `07c1b2011f652182ba7fb414c7783ba3a1d70a41`（#479 `DEV-FIX-DE5EEA8BEB3D1F41`）<br>另含再啟用演練 `7400d4e29477fc6509509f825a20bbef73f1c1f3`（#514 DEV-58） | `test_travel_voice_candidate_regressions.py::probe_transfer_failure_after_hangup`（`reports=['FAILED', 'FAILED']`, `transfer='FAILED'`, `followups=1`, `unresolved=0`, `rollback='ROLLBACK_READY'`）<br>`tests/db/full_v1_voice/test_transfer_after_close.py`（**16/16 passed**）<br>`tests/db/full_v1_recovery/test_canary_thread_gate.py`（**9/9 passed**） |
+| **改需求後舊報價仍可確認、核准、詢價與派送**（訂位／旅行社組合／語音） | `10a28bf6ab9186890a0600bef825e055356f8643`（#505 DEV-53，訂位）<br>`541bb21d7ce5d81001b1071ba74e2a5a0144d1ca`（#506 DEV-54，組合與語音） | `test_travel_voice_candidate_regressions.py` 的 `probe_*` 全過（`probe_old_booking_quote_never_reaches_supplier`: `confirm=409, consents=0, supplier_writes=0`；`probe_package_requested_before_revision`: `work='CANCELLED', decisions=[], confirm=None, inquiries=0`；`probe_package_confirmed_before_revision`: `inquiries=0`；`probe_old_quote_confirmed_by_new_voice_turn`: `confirmed=False, consents=0, booked=0`；`probe_gateway_proposal_with_old_quote`: `accepted=False, refusal='unverified booking confirmation'`）<br>`tests/db/full_v1_booking/test_demand_revision.py`（**27/27 passed**）<br>`tests/db/full_v1_agency/test_package_demand_revision.py`（**30/30 passed**；`a4ef2b2b` 時為 27/27）<br>`tests/db/full_v1_voice/test_booking_confirmation.py`（**16/16 passed**） |
+| **工作台中斷、誤登出、租約衝突、鍵盤焦點與窄螢幕觸控缺陷**（7 項反例） | `560fec9f817102568168ac6cd94e6e1ad9c0b742`（#504 DEV-52）<br>`3f1ff14d37a08605046ae3b3f09ade5a238012db`（#517 DEV-60）<br>`8b1da152784dc50cc722f85ad99254063d0dad46`（#518 DEV-61）<br>`f0be4d99666a7e1fe8ea3f2c9ce23877144c2836`（#519 DEV-62）<br>`4ed354e3f727a912db01eee615df98748397363e`（#520 DEV-63）<br>`32bdeb0fe8e3dd71d085df2a8d73ca75feaa1fb2`（#521 DEV-64）<br>`18d894d3606e757fefe86289748ccd96cdf9c959`（#522 DEV-65）<br>`de08e28341cf79f6bce8951ed937b5c4ecc16d34`（#523 DEV-66）<br>另含回歸工具強化 `9d8a74d0eaaca2919129d7888ace513ac899575a`（#524 DEV-67）、`4c0d28759ec45d5d6263bcd661a65cd63ac8b222`（#525 DEV-68） | `tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`（`test_workbench_counterexamples[fixed]` 在 `867d35bb` 重現 Node DOM `65/89` 失敗 24 項與 timeline `20/31` 失敗 11 項；`[current]` 在 `7cbc4c32` Node DOM **89/89**、timeline **31/31** 全數通過，hosted `validate` 與本機複驗均通過）<br>`tests/db/full_v1_acceptance/test_transfer_attempt_http.py`（**21/21 passed**）<br>`7cbc4c32` 同版 `workbench-browser.yml` [run 53183567899](https://github.com/ajoe734/travel-ai-platform/actions/runs/53183567899)：`workbench-browser` **63/63 passed**、`workbench-api-browser` **102/102 passed**（三引擎桌面＋觸控，零失敗／不穩定／略過；僅為瀏覽器模擬，母卡新候選 PR 仍須重跑同版工作流程） |
 
-> 完整雙版隔離對照（`867d35bb` vs `a4ef2b2b`）於 run `51956741896` job `160640676304` 內實跑：固定版 17 項失敗全數重現，新基準 `a4ef2b2b` 全數通過。
+> 註：DEV-69 時 `clients/full_v1/` 與 `de08e283` 逐位元組相同（瀏覽器模擬 run `51901869939` 為當時歷史紀錄）；`DEV-71`、`FV1-UI-WORKSPACE`、`FV1-UI-THREAD-CONTENT`、`FV1-UI-TRAVELER`、`FV1-UI-MERCHANT`、`FV1-UI-OPERATIONS`、`FV1-RETIRE-DUPLICATES` 已更新 `clients/full_v1/`，新基準 `7cbc4c32` 已具同版 `workbench-browser.yml` run `53183567899`。
+
+### 2.2 同一受管入口雙角色流程、舊路徑刪改證據與 UI-01～23／J-01～16 核對
+
+詳見權威追蹤文件 [docs/ux/unified-conversation/interaction-evidence.md](../../../ux/unified-conversation/interaction-evidence.md)（隨 `FV1-RETIRE-DUPLICATES` PR #669 併入 `7cbc4c32`）：
+
+- **同一受管入口雙角色流程**：
+  - 後端唯一組裝入口：`create_application(...)`（`services/application/http.py`），離線工作區統一由 `OfflineWorkspace`（`services/application/channels.py`）經 `mock_workspace=` 注入，受管追蹤統一走 `ThreadRuntime.work_trace`。
+  - 前端唯一網路適配器：`clients/full_v1/application.mjs::application(fetchSession)`，以 `groups` 白名單與 `X-Store-Snapshot` 守門，不接受假領域注入。
+  - **旅客端**（`FV1-UI-TRAVELER` #612）：`workspace/verify`、`traveler`（`accept`/`payment-handoff`/`payment-return`）、`travelerWork`（`human`/`ask`/`correct`/`attach`/`resume`/`reopen`）與 `travelerContent`。
+  - **商家端**（`FV1-UI-WORKSPACE` #598、`FV1-UI-THREAD-CONTENT` #603、`VOICE-E2E-TRAVEL-01-DEV-71` #544、`FV1-UI-MERCHANT` #667、`FV1-UI-OPERATIONS` #668）：`thread`（含正文／逐字稿／受控錄音狀態）、`work`／`decision`（必要處理事項、訂位與退款決定、改善觀察）、`onboarding`（內建／自訂／多業態、受管來源知識、限期補充與題庫補問）、`connection`、`settings`、`rules`、`metrics`、`support`（受控維運與一次性支援票）。
+- **舊路徑刪改證據（`FV1-RETIRE-DUPLICATES` #669，`7cbc4c32`）**：
+  - 已刪除：`services/application/journey.py::Journey`、`Application._journey`、`create_application(journey=, booking=, refunds=)`、`SameOriginWorkbenchWSGI` 與可偽造 `env=` 參數、`services/conversations/text.py` 重複分支與間接匯入、`clients/full_v1/` 的 `domains`／`domainFor`／`resolved_key`／`consent`／`synthetic_intake`／`Interaction.remember()`／`recheck-verify`、十組舊假／無畫面群組（`quote`、`package`、`conversation`、`voice`、`aftercare`、`knowledge`、`source`、`relationships`、`plan`、`outcomes`）及四個零呼叫動作（`work.verify`、`work.report`、`decision.clarify`、`decision.alternative`）。
+  - `tests/full_v1/integration/session.mjs` 已遷至 `GET /v1/workbench/works/{id}/status`；`tests/full_v1_interaction/interaction.test.mjs` 移除假 domain 注入並改走正式 HTTP 路徑。
+- **UI-01～23／J-01～16 現況與已知缺口（任何缺口均回其唯一實作卡處理，不派平行入口）**：
+  - `UI-01～23` 與 `J-01～16` 逐列對照見 [interaction-evidence.md](../../../ux/unified-conversation/interaction-evidence.md#ui-0123-對照)；目前已完成單元／DOM／WSGI 與 `7cbc4c32` 瀏覽器模擬（`53183567899`），`J-09` 雙角色瀏覽器流程僅涵蓋單項（尚未含完整四供應商組合），`UI-22` 瀏覽器未單獨覆蓋變體（如 `notification.send` 失敗補送、`source: null`、`checked_at: null`）暫由 WSGI→Node 與單元測試覆蓋。
+  - **已識別待回原路徑處理之項目（不在 DEV-72 `write_scopes` 內，本卡未修改）**：
+    1. `docs/sd/full-v1-interaction-contract.md` 仍留部分已刪介面描述（`FV1-RETIRE-DUPLICATES` 獨審已記為待另立文件卡追蹤）。
+    2. `docs/verification/full-v1-evidence/cross-channel/scenarios.json` 第 34 行仍列未參數化 nodeid `tests/db/full_v1_conversations/test_text_channels_pg.py::test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg`，新基準已參數化為 `[DELIVERED]` 與 `[FAILED]`（兩者在 `164692578494` 皆 `PASSED`），須回原母卡／對應證據卡更新。
+    3. `services/application/__main__.py` 暫留模組路徑以供 `tests/db/full_v1_booking/test_demand_revision.py:16` 匯入 `create_dev_application`。
+    4. 外部舊入口退役仍缺逐租戶 `RUNTIME` 零流量與 `PENDING`／`UNKNOWN` 清零證據（留待母卡 `canary_recovery`）；Google 視覺設計成果與具名審查、實體手機／鍵盤（`V1-AT-047`、`V1-AT-060`）、真實渠道／金流與供應商帳號（`V1-AT-059`）、正式 RAGFlow 與 DRTS／SIP／WebRTC 仍全部待驗。
 
 ---
 
@@ -89,14 +144,14 @@ python3 scripts/full_v1_evidence.py collect \
   - 離線測試若需指定測試用 Git 歷史根目錄，可使用 `--repo-root`。
 - 輸出完成後立即回讀磁碟上的 `rows.json`，交由未修改的 `audit()` 嚴格核對並保存 `audit-report.json` 與 `collection-summary.json`。
 
-### 本次 `a4ef2b2b` 預演收據（僅為預演，非正式驗收）
+### 本次 `a4ef2b2b` 預演收據（DEV-69 歷史預演，保留原檔不刪改，非正式驗收）
 
 - 收據目錄：`docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/`
   - [collection-summary.json](./rehearsal-a4ef2b2b/collection-summary.json)（`mode: "rehearsal"`、`not_formal_acceptance: true`）
   - [rows.json](./rehearsal-a4ef2b2b/rows.json)（72 列；`V1-AT-047`、`V1-AT-059`、`V1-AT-060` 的 `observed` 已留空不沿用模板文字）
   - [unit.json](./rehearsal-a4ef2b2b/unit.json) 與 [db.json](./rehearsal-a4ef2b2b/db.json)（含 `original_log_sha256`）
   - [audit-report.json](./rehearsal-a4ef2b2b/audit-report.json)（未修改 `audit()` 完整輸出）
-- **預演執行結果**：
+- **DEV-69 預演執行結果**：
   - `collect` 退出碼：`1`（預期，因三項外部待驗未完成）
   - 未修改稽核 CLI `python3 scripts/full_v1_evidence.py a4ef2b2bacd9196437f546ce1ab361eee94d44e3 docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/rows.json` 退出碼：`1`，`complete: false`
   - 統計：`passed: 69`、`failed: 0`、`skipped: 0`、`not_run: 0`、`external_pending: 3`、`errors: []`
@@ -104,15 +159,31 @@ python3 scripts/full_v1_evidence.py collect \
   - 跨渠道情境案例：`scenario_cases_checked: 31`、`scenario_failures: []`
   - 模板來源 SHA 與主案例函式 AST 比對：`541bb21d7ce5d81001b1071ba74e2a5a0144d1ca` → `a4ef2b2bacd9196437f546ce1ab361eee94d44e3` 為 `unchanged_count: 72`、`changed: []`、`uncomparable: []`；`observed_not_reused` 僅列 `V1-AT-047`、`V1-AT-059`、`V1-AT-060`（`non_passed_status:external_pending`）
 
+### DEV-72 新基準 `7cbc4c32` 預演核對（輸出至暫存目錄，不新增第二份預演目錄，非正式驗收）
+
+- 執行命令：`python3 scripts/full_v1_evidence.py collect --sha 7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673 --from-github --run-id 53183567874 --run-attempt 1 --rehearsal --output-dir /tmp/dev72-rehearsal-7cbc4c32`（驗證完畢已清除暫存目錄；合成預演不可列正式通過）
+- 退出碼：`1`（預期）；未修改稽核 CLI `python3 scripts/full_v1_evidence.py 7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673 /tmp/dev72-rehearsal-7cbc4c32/rows.json` 退出碼：`1`，`complete: false`，`errors: []`
+- 統計：`passed: 62`、`failed: 0`、`skipped: 0`、`not_run: 7`、`external_pending: 3`
+- 模板 `541bb21d7ce5d81001b1071ba74e2a5a0144d1ca` → `7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673` 主案例函式 AST 比對：`unchanged_count: 65`、`uncomparable: []`、**`changed` 7 列**（已強制清空 `observed` 並於稽核列 `missing_observed`，須在 `NEW_MERGE_SHA` 人工讀碼與重寫）：
+  - `V1-AT-011`（`test_inbound_receipt.py::test_cross_channel_receipt_is_durable_deduped_and_rechecks_split`）
+  - `V1-AT-020`（`test_application_journey.py::test_application_journey`）
+  - `V1-AT-022`（`test_agency_process.py::test_reprice_and_promise_gates`）
+  - `V1-AT-040`（`test_improvement_end_to_end.py::test_policy_covered_work_vs_commercial_decision_and_idempotency`）
+  - `V1-AT-041`（`test_planning_and_review.py::test_effect_review_all_summary_states_and_attribution_limit`）
+  - `V1-AT-057`（`test_inbox_schedule_and_obligations.py::test_schedule_revalidates_source_version_and_owner_and_already_sent`）
+  - `UCV-AT-006`（`test_thread_http.py::test_voice_reschedule_timeout_then_line_worker[disconnect]`）
+- 其餘 3 項缺口固定為 `external_pending`：`V1-AT-047`、`V1-AT-059`、`V1-AT-060`（`synthetic_external_pending_cases` 雖記 `PASSED`，絕不列正式通過）。
+- `scenario_cases_checked: 31`、`scenario_failures` 1 筆：`tests/db/full_v1_conversations/test_text_channels_pg.py::test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg`（`outcomes: []`）。查核 `db-repository-tests` job `164692578494` 日誌，該測試在 `7cbc4c32` 已參數化為 `[DELIVERED]` 與 `[FAILED]` 且**兩者皆 `PASSED`**；`docs/verification/full-v1-evidence/cross-channel/scenarios.json` 不在 DEV-72 `write_scopes`，須回母卡／對應證據卡更新。
+
 ---
 
 ## 4. 手機實測包與隔離連線方案
 
 > [!WARNING]
-> **目前狀態：不可執行（兩項前置工程缺口尚未補齊）。**
-> - 缺口 1：尚無可直接給手機使用的同源工作台執行入口（`scripts/run_full_v1.py serve` 未配置 `threads` 且未掛載 `clients/full_v1/`；`api_server.py` 由測試以 `stdin` 驅動並用隨機埠）。
-> - 缺口 2：手機瀏覽器無法自行注入 `Authorization: Bearer` 標頭，直接登入必停在「登入逾時」（HTTP 401，`SRC-01` 已斷言）。
-> - 兩份文件已寫明缺口由誰補齊、建議做法（隔離測試機本機反代注入合成登入）以及注入後「**凡能連到該網址者皆等同已登入**」的信任邊界。
+> **目前狀態：兩項本機隔離工程入口已補齊（僅綁 `127.0.0.1`），但尚未登錄任何實體手機／鍵盤實測證據，也尚未核准任何跨裝置私人連線方式。**
+> - **缺口 1 與缺口 2 已由合併依賴補齊**：`VOICE-E2E-TRAVEL-01-DEV-70`（PR #539，`01b07f6a`）實作 `scripts/run_full_v1.py phone-acceptance`（`127.0.0.1` 固定埠同源工作台＋拋棄式 PG16＋預設 4 小時租約雙 Thread＋`--no-synthetic-login` 反例），並經 `FV1-RETIRE-DUPLICATES`（PR #669，`7cbc4c32`）移除舊 `SameOriginWorkbenchWSGI` 與 `env=` 參數，統一由 `create_same_origin_workbench_wsgi` 嚴格核對 `127.0.0.1`／`offline`／`MOCK`。
+> - **必要處理事項與訂位／退款決定畫面已補齊**：`VOICE-E2E-TRAVEL-01-DEV-71`（PR #544，`288ae60e`）已於工作台加入手機可用的必要處理事項與訂位、退款決定畫面。
+> - **仍待人工核准與實機執行**：實際讓實體手機連入隔離測試機前，須由人員依[隔離連線方案比較](../../phone-acceptance/isolated-connection-options.md)核准私人連線並明確理解「注入合成登入後凡能連到該網址者皆等同已登入」之信任邊界；Playwright 與模擬器結果不可認列實機。
 
 - **逐步實測包（繁體中文）**：[docs/verification/phone-acceptance/README.md](../../phone-acceptance/README.md)
   - 執行前須備妥兩筆獨立測試 Thread（`THREAD_MOBILE_ID`、`THREAD_KEYBOARD_ID`，或由負責人於第二部分前重置重建），**兩筆租約 `expires_at` 均須涵蓋整段實測時間**（到期後 `lease_active=false` 不能接手、回覆或交還），並明確寫出 **PBX 轉接結果由測試環境負責人送入**（`RINGING`／`BRIDGED_CONNECTED`／`FAILED_NO_AGENT`；`FAILED` 是畫面查核後的狀態），以及**蘋果裝置（macOS／iOS）Safari 鍵盤前置設定與 iPhone Safari 頁面縮放方式**（`thread-workbench.html` 使用 `rem` 且未串接系統動態字級，不可只調系統字體；iPhone／iPad 開啟「全面鍵盤操控」時按鈕啟用改按空白鍵）。
@@ -128,28 +199,35 @@ python3 scripts/full_v1_evidence.py collect \
 
 ## 5. 審查者（`Claude2`）核對與母卡 `reopen` 操作指引
 
-### 審查者核對項
+### 5.1 審查者核對項（DEV-72）
 
-1. 確認本卡 PR 的 hosted CI 全綠，且 `tests/full_v1/acceptance/test_candidate_refresh_collect.py` 與 `scripts/validate_repository.py` 通過。
-2. 確認 `scripts/full_v1_evidence.py` 沒有放寬任何既有檢查（`audit()`、`check_row()`、`read_receipt()`、`read_raw_receipt()` 未更動；`EXTERNAL_ONLY_IDS` 強制保留 `external_pending`）。
-3. 確認 `a4ef2b2b` 的四組缺陷修正 commit 與 run `51956741896` 回歸結果可追溯，且 `rehearsal-a4ef2b2b/` 已清楚標記為預演。
-4. 確認手機實測包與隔離連線方案未部署、未公開網址、未放寬實機定義。
+1. 確認本報告第 1.2 節的 6 項直接依賴與 8 項上游依賴（共 14 項）均為 `done` 且 `merge_sha` 全數已併入 `origin/dev@7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673`。
+2. 確認新基準 `7cbc4c32` 的兩條 `push/dev` 完整 CI（`repository-validation.yml` run `53183567874`、`workbench-browser.yml` run `53183567899`）五項工作全數 `success`，未使用分支結果替代，且 DEV-69 四組缺陷回歸仍通過。
+3. 確認第 6.2 節已明確區分 `full_v1_evidence.py`（72 列）與 `verify_travel_voice.py`（19 列主清單＋同目錄 `v1.json`/`ucv.json`），舊指令誤用已重現 `invalid_rows` 60 及缺七鍵，且無新增腳本、第二份流程或替代驗收器。
+4. 確認 `docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/` 原檔未改動、沒有登錄任何正式驗收、沒有執行部署／撥號／發訊／交易／付費，且本報告第 5.3 節已忠實記錄母卡尚未執行 `reopen` 的原因與條件。
 
-### 母卡 `reopen` 指令（僅由 `Claude2` 執行；若認為不應更換則不要執行）
+### 5.2 母卡 `reopen` 指令（僅由母卡審查者 `Claude2` 本人執行；若認為不應更換則不要執行）
 
 > [!WARNING]
 > **注意 `REVIEWED_SHA` 的值**：`ai_status.py` 的 `reopen` 會將 `REVIEWED_SHA` 與母卡的 `candidate_sha` 比對。
 > `VOICE-E2E-TRAVEL-01` 目前的 `candidate_sha` 是 `8bef10d9a4e75c0fb0530051f141673f3eb0b48b`（`867d35bb051211f51088048266e9557c6a30ea83` 是 `merge_sha`）。若填入 `merge_sha` 會被 `ai_status.py` 拒絕。
+> **現行派工器 CLI 路徑**：使用 `.artifacts/releases/active/` 符號連結（撰文當下指向 `orchestrator-db73f59972715767fcf06df127f334821e127b7a`），取代 DEV-69 當時的過時路徑 `orchestrator-a4ef2b2bacd9196437f546ce1ab361eee94d44e3`。
 
 ```bash
-STATUS_CLI="/home/hsinping_hung_cctech_support_com/workspace/travel-ai-platform/.artifacts/releases/orchestrator-a4ef2b2bacd9196437f546ce1ab361eee94d44e3/tools/development-orchestrator/bin/ai-status.sh"
+STATUS_CLI="/home/hsinping_hung_cctech_support_com/workspace/travel-ai-platform/.artifacts/releases/active/tools/development-orchestrator/bin/ai-status.sh"
 AI_NAME=Claude2 \
 REVIEWED_SHA="8bef10d9a4e75c0fb0530051f141673f3eb0b48b" \
 "$STATUS_CLI" reopen VOICE-E2E-TRAVEL-01 \
-"使用者 2026-12-26 同意更換母卡固定候選（自 867d35bb051211f51088048266e9557c6a30ea83 換成現行 dev 基準並重收七項正式驗收）；依據 VOICE-E2E-TRAVEL-01-DEV-69 與 docs/verification/full-v1-evidence/candidate-refresh/README.md。此同意不包含任何驗收通過、門檻數值、正式發布、公開部署或付費。"
+"使用者 2026-12-26 同意更換母卡固定候選（自 867d35bb051211f51088048266e9557c6a30ea83 換成現行 dev 基準 7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673 並重收七項正式驗收）；依據 VOICE-E2E-TRAVEL-01-DEV-69、DEV-72 與 docs/verification/full-v1-evidence/candidate-refresh/README.md。此同意不包含任何驗收通過、門檻數值、正式發布、公開部署或付費。"
 ```
 
-若 `Claude2` 審查後認為不應更換候選，**不要執行上述 `reopen`**，改在下一步記錄具體不執行原因。
+若 `Claude2` 審查後認為不應更換候選，**不要執行上述 `reopen`**，改在原生紀錄寫明具體不執行原因與待補條件。
+
+### 5.3 目前母卡 `reopen` 狀態（尚未執行原因與條件）
+
+- **母卡現況**：`VOICE-E2E-TRAVEL-01` 目前仍為 `status: acceptance`、`owner: Claude`、`reviewer: Claude2`、`candidate_sha: 8bef10d9a4e75c0fb0530051f141673f3eb0b48b`、`merge_sha: 867d35bb051211f51088048266e9557c6a30ea83`、七項 `required_acceptance` 原樣保留、`acceptance_evidence: null`（未登錄任何正式驗收）。
+- **尚未執行原因**：DEV-72 負責人 `Antigravity` 嚴格禁止代行 `reopen`、切換 `AI_NAME` 或寫入母卡狀態；依 DEV-69 §5，須由母卡當時指派的審查者本人（目前 `Claude2`）核對後決定是否執行。
+- **後續條件**：`Claude2` 獨立審查本卡（DEV-72）候選並核對 `7cbc4c32` 同版 `push/dev` 完整 CI 後，由 `Claude2` 本人依 5.2 指令在母卡執行原生 `reopen` 使母卡回到 `in_progress`（或於原生紀錄明記不執行原因及待補條件），DEV-72 再只記錄原生收據與結果。
 
 ---
 
@@ -158,19 +236,30 @@ REVIEWED_SHA="8bef10d9a4e75c0fb0530051f141673f3eb0b48b" \
 ### 6.1 建立新候選步驟（僅在 `Claude2` 完成 `reopen` 後進行）
 
 1. 確認 `VOICE-E2E-TRAVEL-01` 狀態已回到 `in_progress`。
-2. `AI_NAME=Claude "$STATUS_CLI" start VOICE-E2E-TRAVEL-01 "依使用者同意與 DEV-69 準備新基準候選"`。
+2. `AI_NAME=Claude "$STATUS_CLI" start VOICE-E2E-TRAVEL-01 "依使用者同意、DEV-69 與 DEV-72 準備新基準候選"`。
 3. 從最新 `origin/dev` 建立新分支（或依分支策略在母卡分支 `git merge origin/dev` 同步到最新基準；**不得對已發布分支 rebase／force push**）。
-4. 確認 `clients/full_v1/`、`services/`、`db/migrations/` 與必要驗收紀錄皆在同版；若僅為對齊新基準重新送審，更新本報告／PR 說明新舊候選差異與待重收七項清單。
+4. 確認 `clients/full_v1/`、`services/`、`db/migrations/` 與必要驗收紀錄皆在同版；保留原版本 `8bef10d9`／`867d35bb`、歷史失敗與未驗紀錄，PR 說明新舊候選差異與待重收七項清單。
 5. 提交並普通 push，開啟 PR 指向 `dev`。
 6. 在**同一個候選 SHA** 上完成：
    - Hosted CI：`repository-validation.yml`（`validate`、`db-repository-tests`、`db-migration-lifecycle`）全綠
    - Hosted CI：`workbench-browser.yml`（Chromium／Firefox／WebKit 桌面與觸控全綠）
    - `Claude2` 獨立審查並 `approve`（`REVIEWED_SHA == CANDIDATE_SHA`）
-7. 合併後記下實際產生的 **`NEW_MERGE_SHA`**。**此後的七項正式驗收與 `collect`／`verify_travel_voice.py` 一律對準 `NEW_MERGE_SHA`**（不可沿用 `867d35bb` 或預演 `a4ef2b2b`）。
+7. 合併後記下實際產生的 **`NEW_MERGE_SHA`**。**此後的七項正式驗收與 `collect`／`verify_travel_voice.py` 一律對準 `NEW_MERGE_SHA`**（不可沿用 `867d35bb`、預演 `a4ef2b2b` 或基準 `7cbc4c32`）。
 
-### 6.2 七項重新收證清單（全部須對準 `NEW_MERGE_SHA` 重收）
+### 6.2 兩個驗證器的正確清單契約與七項重新收證清單（全部須對準 `NEW_MERGE_SHA` 重收）
 
-於乾淨的驗證工作樹確認 `tool_dirty: false`，**並確認本機 git 具備模板來源 SHA（預設 `541bb21d7ce5d81001b1071ba74e2a5a0144d1ca`）與 `NEW_MERGE_SHA` 的物件歷史**（若為淺層 clone，先執行 `git fetch --no-tags --depth=1 origin "$TEMPLATE_SHA" "$NEW_MERGE_SHA"` 以免主案例函式無法比對），先重跑 72 列收證：
+> [!CAUTION]
+> **修正 DEV-69 錯誤命令：兩個驗證器不可共用同一份 `rows.json`！**
+> DEV-69 曾誤寫 `python3 scripts/verify_travel_voice.py "$NEW_MERGE_SHA" "$EVIDENCE_DIR/full-v1/rows.json"`。`full_v1_evidence.py` 讀的是 **72 列**清單（60 `V1-AT-001..060` + 12 `UCV-AT-001..012`）；`verify_travel_voice.py` 讀的是另一份 **19 列**主清單（12 `UCV-AT-001..012` + 7 正式驗收鍵）。把 72 列餵給 `verify_travel_voice.py` 必重現 `invalid_rows` 共 60 筆（`1..60`）、七項正式驗收鍵全報 `missing_id`、12 項 `UCV-AT` 全敗（實測見第 8 節）。
+
+| 驗證器 | 清單路徑範例 | 必含列數與組成 | 同目錄引用與收據 | 退出碼語意 |
+| --- | --- | --- | --- | --- |
+| `scripts/full_v1_evidence.py` | `$EVIDENCE_DIR/full-v1/rows.json` | **72 列** = 60 `V1-AT-001..060` + 12 `UCV-AT-001..012` | `unit.json`、`db.json`（含 `original_log_sha256`、`run_id`、`run_attempt`、`job`） | `0` = 同版逐列齊備；`1` = 有缺件（含 `external_pending`／`missing_observed`）；`2` = 輸入無法解析 |
+| `scripts/verify_travel_voice.py` | `$EVIDENCE_DIR/travel-voice/rows.json` | **19 列主清單** = 12 `UCV-AT-001..012` + 7 正式驗收鍵（`operational_acceptance_sha`、`real_channels`、`native_voice_media`、`ragflow_measurements`、`design_and_devices`、`release_matrix`、`canary_recovery`） | 每列各自一份 JSON 收據（`<id>.json`）；`release_matrix.json` 的 **`refs.v1`**（如 `"v1.json"`）與 **`refs.ucv`**（如 `"ucv.json"`）須指向**同目錄**兩份相對檔名，分別含 **60 列 V1** 與 **12 列 UCV** 及對應原收據（`v1` 可用共用 CI 原始 `.log`/`.txt` 或帶 `BINDING`＋`log`＋`original_log_sha256` 的 JSON 收據；`ucv` 須與主清單對應列的 `manifest_row_sha256` 及 `evidence` 完全相同），全部綁定**同一個 `NEW_MERGE_SHA`** | `0` = 實測申報結構齊備（**`external_acceptance` 仍為 `external_pending`**）；`1` = 缺件或模擬（`mode: "simulation"`）；`2` = 輸入無法解析或讀不到候選提交 |
+
+#### 步驟 A：先跑 `scripts/full_v1_evidence.py`（72 列）
+
+於乾淨的驗證工作樹確認 `tool_dirty: false`，**並確認本機 git 具備模板來源 SHA（預設 `541bb21d7ce5d81001b1071ba74e2a5a0144d1ca`）與 `NEW_MERGE_SHA` 的物件歷史**（若為淺層 clone，先執行 `git fetch --no-tags --depth=1 origin "$TEMPLATE_SHA" "$NEW_MERGE_SHA"` 以免主案例函式無法比對），重跑 72 列收證：
 
 ```bash
 python3 scripts/full_v1_evidence.py collect \
@@ -184,21 +273,41 @@ python3 scripts/full_v1_evidence.py collect \
 **比對主案例函式與重寫 `observed`（比照 [release-541bb21/README.md](../release-541bb21/README.md) 的 `V1-AT-058` 既有做法，不可略過）：**
 
 1. 打開 `$EVIDENCE_DIR/full-v1/collection-summary.json`，逐一檢視：
-   - `case_ast_comparison.changed`（模板來源 SHA 與 `NEW_MERGE_SHA` 之間主案例函式 AST 有變動的列）
+   - `case_ast_comparison.changed`（模板來源 SHA 與 `NEW_MERGE_SHA` 之間主案例函式 AST 有變動的列；在 `7cbc4c32` 基準已確認有 7 列：`V1-AT-011`、`020`、`022`、`040`、`041`、`057`、`UCV-AT-006`）
    - `case_ast_comparison.uncomparable`（無法從 git 比對或函式更名／刪除的列）
    - `observed_not_reused`（所有因非 `passed`、AST 差異或無法比對而被強制清空 `observed` 的列）
 2. 凡 `observed` 被清空的列（以及任何實際斷言已變更的 `passed` 列），必須人工開啟 `NEW_MERGE_SHA` 的測試程式碼與對應執行日誌，依實際行為與斷言**重寫 `rows.json` 該列 `observed`**；`failed`／`skipped`／`not_run`／`external_pending` 列不得保留模板成功觀察。
-3. 重寫完成後，再執行未修改的稽核 CLI `python3 scripts/full_v1_evidence.py "$NEW_MERGE_SHA" "$EVIDENCE_DIR/full-v1/rows.json"`，確認沒有 `missing_observed` 或非預期缺口（僅保留待外部收齊項目）。
+3. 重寫完成後，再執行未修改的稽核 CLI：
 
-再逐項收齊並以 `python3 scripts/verify_travel_voice.py "$NEW_MERGE_SHA" "$EVIDENCE_DIR/full-v1/rows.json"` 驗證：
+```bash
+python3 scripts/full_v1_evidence.py "$NEW_MERGE_SHA" "$EVIDENCE_DIR/full-v1/rows.json"
+```
 
-- [ ] **`operational_acceptance_sha`**：固定並關聯 `NEW_MERGE_SHA` 對應的 migration（`0017_conversation_content` 或合併當下最新）、DB、API、worker、UI、channel event、模型、provider/media（DRTS Gateway SHA）、RAGFlow 映像摘要、operation receipts、CI 與執行環境；缺檔、錯版、模擬冒充或漏案必須回報未通過。
+確認沒有 `missing_observed` 或非預期缺口（缺外證須維持 `external_pending`）。
+
+#### 步驟 B：另建 19 列主清單與同目錄 `v1.json`／`ucv.json`，再跑 `scripts/verify_travel_voice.py`
+
+```bash
+# $EVIDENCE_DIR/travel-voice/ 目錄須獨立包含：
+#   rows.json                 (19 列：12 UCV-AT-001..012 + 7 正式驗收鍵，皆綁定 $NEW_MERGE_SHA)
+#   <19 列各自 .json 收據>    (project 固定 travel-ai-platform，同一 tenant_id/environment/data_source/run_id)
+#   v1.json                   (60 列 V1-AT-001..060；由 release_matrix.json 的 refs.v1 指向)
+#   <60 列對應原收據>         (同目錄 .log/.txt 或 JSON 收據，含 047/059/060 外部證據欄位)
+#   ucv.json                  (12 列 UCV-AT-001..012；由 release_matrix.json 的 refs.ucv 指向，沿用主清單 UCV 列與原收據)
+python3 scripts/verify_travel_voice.py "$NEW_MERGE_SHA" "$EVIDENCE_DIR/travel-voice/rows.json"
+```
+
+> 若使用模擬來源驗證格式，退出碼固定為 `1` 且 `mode: "simulation"`；`external_acceptance` 在所有情境下固定為 `"external_pending"`，不可將合成預演列為正式通過。
+
+#### 七項正式驗收核對清單（全部沿用 `VOICE-E2E-TRAVEL-01` 原卡，不另立發布入口）
+
+- [ ] **`operational_acceptance_sha`**：固定並關聯 `NEW_MERGE_SHA` 對應的 migration（`0018_conversation_consent_issuer` 或合併當下最新）、DB、API、worker、UI、channel event、模型、provider/media（DRTS Gateway SHA）、RAGFlow 映像摘要、operation receipts、CI 與執行環境；缺檔、錯版、模擬冒充或漏案必須回報未通過。
 - [ ] **`real_channels`**：取得測試租戶與帳號獨立書面授權後，逐操作（報價、訂位、改期、取消、退款查核、撤權、限流、部分成功）取得 LINE／Web／Email／適用 OTA、PMS、通知與金流權威測試環境收據；禁止真實客戶交易。
 - [ ] **`native_voice_media`**：以固定 DRTS Gateway、Travel domain API、網站 WebRTC 與真實測試電話／SIP-PBX 完成持續對話、插話改口、工具回傳、斷線查回原收據、轉接無人／真人接通與交還、錄音告知／同意／撤權；拒收 fixture、`SIP_TEST`、ARI loopback 與他案結果。
 - [ ] **`ragflow_measurements`**：固定 RAGFlow 映像與真實測試部署，以人工核定之十項門檻、人工標註多語多格式 holdout 實測品質／引用／拒答／衝突／跨租戶零洩漏／四項演練（更新、撤回、故障降級、備份復原）／延遲／成本與資源，並完成獨立採用審查。
 - [ ] **`design_and_devices`**：讀取實際 Google 設計成果與審查紀錄（核准時才填 `accepted`），核對 UI-01～23 與 J-01～16，並依[手機實測包](../../phone-acceptance/README.md)補齊實體手機（`V1-AT-047`）、實體鍵盤／焦點／縮放／無音訊（`V1-AT-060`）與逐帳號授權（`V1-AT-059`）收據。
-- [ ] **`release_matrix`**：以 `NEW_MERGE_SHA` 同版逐列重驗 F01–F12、旅行社與五類服務、60 列 V1-AT、12 列 UCV-AT 與 12 項 UCV-11 故障情境及四項負向結果，誠實標示層級（未執行／模擬／DB／供應商測試／正式使用）。
-- [ ] **`canary_recovery`**：**前六項全數達標並另行取得人員核准後**，才依單一 tenant／channel 執行放量、監控、單一 owner、停寫（驗證 `rejected_operations > 0`、`dispatched_operations == 0`）、在途原鍵核對、回退／還原、**以新 `policy_version` 再啟用**，以及舊入口去留決策證據。正式發布仍須人員決定。
+- [ ] **`release_matrix`**：以 `NEW_MERGE_SHA` 同版逐列重驗 F01–F12、旅行社與五類服務、60 列 V1-AT（`refs.v1`）、12 列 UCV-AT（`refs.ucv`）與 12 項 UCV-11 故障情境及四項負向結果，誠實標示層級（未執行／模擬／DB／供應商測試／正式使用）。
+- [ ] **`canary_recovery`**：**前六項全數達標並另行取得人員授權後**，才依單一 tenant／channel 執行放量、監控、單一 owner、停寫（驗證 `rejected_operations > 0`、`dispatched_operations == 0`）、在途原鍵核對、回退／還原、**以新 `policy_version` 再啟用**，以及舊入口去留決策證據。缺真實來源如實列待驗，不擅自對外傳資料、部署或執行交易。
 
 ---
 
@@ -270,3 +379,37 @@ python3 scripts/full_v1_evidence.py collect \
 - `python3 scripts/full_v1_evidence.py a4ef2b2bacd9196437f546ce1ab361eee94d44e3 docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/rows.json`：退出碼 `1`（預期，`complete: false`，`counts: {passed: 69, failed: 0, skipped: 0, not_run: 0, external_pending: 3}`，`errors: []`，缺口僅 `V1-AT-047`、`V1-AT-059`、`V1-AT-060`）。
 - `git diff origin/dev -- scripts/full_v1_evidence.py | grep '^-' | grep -v '^---'`：無輸出（確認原有 `audit()`、`check_row()`、`prepare_receipt()`、`read_receipt()`、`read_raw_receipt()`、`read_matrix()` 等函式零刪改）。
 - **未於本機執行**：`tests/db`（本 VM 無 PostgreSQL 16，交 hosted CI `db-repository-tests`）、`test_cross_channel_knowledge.py`（本機缺 `psycopg`，交 hosted CI `validate`）、`workbench-browser.yml`（本 VM 禁跑 Playwright／server）、實體手機與鍵盤操作、真實渠道與供應商、部署／隧道／付費。
+
+---
+
+## 8. DEV-72 交付品質與驗收對照（`AI_COLLABORATION_GUIDE.md` §0.7）
+
+> 範圍聲明：本卡 `VOICE-E2E-TRAVEL-01-DEV-72` 僅修改 `docs/verification/full-v1-evidence/candidate-refresh/README.md`；未改動 `rehearsal-a4ef2b2b/`、未新增腳本／第二份流程／替代驗收器、未修改產品碼或母卡 `VOICE-E2E-TRAVEL-01` 狀態。
+
+### 8.1 DEV-72 九項驗收逐項核對表
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 1. 保留原 DEV-70、DEV-71、動態業態與題庫依賴，另確認 `FV1-RAG-ANSWER-QUALITY` 與 `FV1-RETIRE-DUPLICATES` 含所有上游均合併；新基準完整 CI 通過 | 本文第 1.1、1.2 節；`ai-status.sh show` 遞迴展開 14 項依賴與 `git merge-base --is-ancestor` | DEV-69 停在 `a4ef2b2b`（run `51956741896`，缺 6 項前置及 8 項上游） → DEV-72 更新至 `origin/dev@7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673`，14/14 合併祖先確認通過 | `git merge-base --is-ancestor <merge_sha> 7cbc4c32` 全 14 項 exit 0；`push/dev` run `53183567874`（`validate` `10728 passed`、`db-repository-tests` `1881 passed`、`db-migration-lifecycle` `success`）與 `53183567899`（`workbench-browser` `63/63`、`workbench-api-browser` `102/102`）全數 `success`（未使用 PR 分支 CI） | 所有 CI 皆為合成資料／拋棄式 PG16／瀏覽器模擬；母卡新候選 PR 合併後須對 `NEW_MERGE_SHA` 重跑完整 CI |
+| 2. DEV-69 的缺陷複驗在新基準仍通過 | 本文第 2.1 節；`tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`、`tests/db/full_v1_*` | `867d35bb` 失敗重現（本機 Node DOM `65/89` 失敗 24 項、timeline `20/31` 失敗 11 項；hosted `53183567874` 亦重現雙版對照失敗） → `7cbc4c32` 全數通過 | 本機 `python3 -m pytest tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py -q --tb=short`（`4 passed`，exit 0，`7cbc4c32` DOM `89/89`、timeline `31/31`）；hosted `53183567874` 驗證 `test_travel_gateway_pg` 22/22、`test_transfer_after_close` 16/16、`test_canary_thread_gate` 9/9、`test_demand_revision` 27/27、`test_package_demand_revision` 30/30、`test_booking_confirmation` 16/16、`test_transfer_attempt_http` 21/21 | 非真實電話／渠道／供應商證據 |
+| 3. 母卡由當時指派的審查者本人（目前 `Claude2`）依 DEV-69 §5 退回並有原生紀錄，或已記明未執行的原因與條件 | 本文第 5.2、5.3 節；`ai-status.sh show VOICE-E2E-TRAVEL-01` | DEV-69 §5.2 含過時 CLI 路徑 `orchestrator-a4ef2b2b...` → 已改為 `.artifacts/releases/active/...`（指向 `orchestrator-db73f599...`），保留 `REVIEWED_SHA="8bef10d9..."` 提醒並記錄未執行原因 | 母卡現為 `status: acceptance`、`candidate_sha: 8bef10d9...`、`merge_sha: 867d35bb...`、`acceptance_evidence: null`；`Antigravity` 未執行 `reopen`、未切換身分 | 待 `Claude2` 獨審 DEV-72 後由本人決定並執行原生 `reopen`（或於原生紀錄明記拒絕原因） |
+| 4. 沒有登錄任何正式驗收 | 本文頂部警告、第 5.3 節、第 6.2 節 | 核對 `VOICE-E2E-TRAVEL-01` `acceptance_evidence` 為 `null`；DEV-72 全程未呼叫 `record-acceptance` 或 `done` | `ai-status.sh show VOICE-E2E-TRAVEL-01` 確認 `required_acceptance` 七項保留且 `acceptance_evidence: null` | 七項正式驗收均待母卡重開與新 PR 合併後重新收齊 |
+| 5. 同候選完成 CI 及獨立審查 | 本 PR 與 `ai-status.sh handoff` | 僅改 `docs/verification/full-v1-evidence/candidate-refresh/README.md` | 驗證命令與 PR `validate-fast` 結果見本次 handoff（`HEAD == origin branch == PR head`） | `Claude2` 獨立審查 pending、核准後 `ci-full` 與合併 pending |
+| 6. 更新原 `candidate-refresh/README.md`，修正錯誤命令及過時引用，不加腳本、第二份流程或替代驗收器 | 本文第 1–6 節；對照 `scripts/full_v1_evidence.py`、`scripts/verify_travel_voice.py`、`tests/voice_evidence_test.py`、`tests/test_travel_voice_release_matrix_evidence.py` | DEV-69 §6.2 誤把 72 列 `full-v1/rows.json` 傳給 `verify_travel_voice.py`；§4 誤稱缺口 1、2 未補；§5 含過時 `STATUS_CLI`；§6.2 migration 停在 `0017` → 已逐一直接修正並明確列出 `full_v1_evidence.py`（72 列）與 `verify_travel_voice.py`（19 列主清單＋同目錄 `v1.json` 60 列／`ucv.json` 12 列及原收據、同合併 SHA） | `git status --short` 僅見本檔異動；無新腳本／預演目錄／替代流程 | — |
+| 7. 實跑舊指令重現 `invalid_rows` 60 及缺七鍵，依 `tests/voice_evidence_test.py` 既有正反例驗新說明；缺外證維持 `external_pending`、合成預演不可列正式通過 | 本文第 3 節、第 6.2 節與下表 8.2 實測紀錄 | 實跑舊指令：`EXIT_CODE=1`、`invalid_rows` 60（`1..60`）、七鍵全 `["missing_id"]`、12 `UCV-AT` 全敗 → 新契約由既有正反例測試驗證通過（且 `external_acceptance` 恆為 `external_pending`） | 見下方 8.2 完整命令、數量與退出碼 | `voice_evidence_test.py` 含 1 項 `skip`（缺 `psycopg`），如實分列；hosted `validate` 已跑 290/290 全過 |
+| 8. 核對同一受管入口雙角色流程、舊路徑刪改證據及 `UI-01～23`／`J-01～16`；由原母卡新 PR merge SHA 重新收證 | 本文第 2.2 節、第 6.1–6.2 節；引用 `docs/ux/unified-conversation/interaction-evidence.md` | 已核對 `FV1-UI-TRAVELER`／`WORKSPACE`／`THREAD-CONTENT`／`MERCHANT`／`OPERATIONS`／`DEV-71` 與 `FV1-RETIRE-DUPLICATES` 刪改證據，並記明 `scenarios.json` 未參數化項目與 `docs/sd/full-v1-interaction-contract.md` 須回各自原卡 | `interaction-evidence.md` 追蹤表與 `7cbc4c32` 同版 `53183567899`（`63/63`、`102/102`） | 缺真實外部來源與未涵蓋變體仍待對應原卡與母卡新候選收證 |
+| 9. 原卡處理渠道與金流授權、DRTS／SIP／WebRTC、正式 RAGFlow、Google 設計成果與實機 047／059／060、矩陣及復原；前六項完成及另獲授權才驗 `canary_recovery` | 本文第 4 節、第 6.2 節七項核對清單 | 明確列出各項外部條件與先後順序，不擅自對外傳資料、部署或執行交易 | 靜態文件與界線核對 | 全部外部環境、帳號授權、實機操作、正式 RAGFlow、Google 設計審查與 `canary_recovery` 均未執行（維持待驗） |
+
+### 8.2 DEV-72 本機驗證與舊指令重現紀錄（於 `7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673` 執行）
+
+| 檢查項目 | 實際命令 | 退出碼 | 結果摘要（pass／fail／skip 分列） |
+| --- | --- | --- | --- |
+| 舊指令錯誤重現 | `python3 scripts/verify_travel_voice.py a4ef2b2bacd9196437f546ce1ab361eee94d44e3 docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b/rows.json` | `1` | `mode: "unknown"`、`structure_complete: false`、`external_acceptance: "external_pending"`、`structurally_valid: []`、`len(invalid_rows) == 60`（`[1..60]`）、七項正式驗收鍵全為 `["missing_id"]`、12 項 `UCV-AT-001..012` 全敗 |
+| `voice_evidence_test.py` 完整套件 | `python3 -m pytest tests/voice_evidence_test.py -q --tb=short` | `0` | `282 passed, 0 failed, 1 skipped`（93.18s；skip 為本機缺 `psycopg` 之 `test_section_rules_follow_product_contracts`；hosted `53183567874` `validate` 為 `283/283 passed`） |
+| `voice_evidence_test.py` 聚焦正反例 | `python3 -m pytest tests/voice_evidence_test.py -k "test_structure_never_grants_acceptance or test_each_required_row or test_duplicate_and_invalid_input or test_missing_files_and_version" -v --tb=short` | `0` | `23 passed, 260 deselected`（9.32s） |
+| `test_travel_voice_release_matrix_evidence.py` 完整套件 | `python3 -m pytest tests/test_travel_voice_release_matrix_evidence.py -q --tb=short` | `0` | `55 passed, 0 failed, 0 skipped`（20.56s） |
+| `test_travel_voice_release_matrix_evidence.py` 聚焦正反例 | `python3 -m pytest tests/test_travel_voice_release_matrix_evidence.py -k "test_full_release_stays_pending or test_unresolved_matrix_reference or test_external_requirements or test_independently_passing_ucv_must_match_journey or test_unknown_id_does_not_count_as_complete" -v --tb=short` | `0` | `11 passed, 44 deselected`（4.09s） |
+| `test_candidate_refresh_collect.py` | `python3 -m pytest tests/full_v1/acceptance/test_candidate_refresh_collect.py -q --tb=short` | `0` | `16 passed, 0 failed, 0 skipped`（3.45s；確認 `rehearsal-a4ef2b2b/` 完整保留未改） |
+| `test_travel_voice_candidate_regressions.py` | `python3 -m pytest tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py -q --tb=short` | `0` | `4 passed, 0 failed, 0 skipped`（3.70s；`867d35bb` 失敗重現，`7cbc4c32` DOM `89/89`、timeline `31/31` 全過） |
+| 新基準 `collect --rehearsal` 預演（暫存目錄） | `python3 scripts/full_v1_evidence.py collect --sha 7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673 --from-github --run-id 53183567874 --run-attempt 1 --rehearsal --output-dir /tmp/dev72-rehearsal-7cbc4c32` | `1`（預期） | `passed: 62, failed: 0, skipped: 0, not_run: 7, external_pending: 3, errors: []`（7 列 AST 變更清空 `observed`；`scenarios.json` 1 項未參數化 nodeid 記 `outcomes: []` 但 CI 兩參數案例皆 `PASSED`；驗證後已刪除暫存目錄） |
+| 新基準未修改稽核 CLI | `python3 scripts/full_v1_evidence.py 7cbc4c32ba2b6246d8d5ae71306a0d915e2ca673 /tmp/dev72-rehearsal-7cbc4c32/rows.json` | `1`（預期） | 與 `collect` 完全一致（`complete: false`、`errors: []`，缺口為 7 列 `missing_observed`＋3 列 `external_pending`） |
