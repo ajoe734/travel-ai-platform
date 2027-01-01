@@ -28,7 +28,7 @@ from .http import (
 from .journey import _open, _request, _save
 from .receipts import OfflinePayment, payment_account
 from .provider import journal
-from .runtime import ACTOR, CUSTOMER, EMPLOYEE, TRAVELER, VERIFIED, require_traveler
+from .runtime import ACTOR, CUSTOMER, EMPLOYEE, TRAVELER, VERIFIED, offline_merchant, require_traveler
 
 POLICY = "offline-full-refund-v1"
 # Aftercare.preview 建立例外決策時的選項與說明。店長看說明作決定，送出的是識別，兩者須成對核對。
@@ -559,10 +559,7 @@ class Refunds:
     def consume(self, tenant, *, context=None):
         """從同店持久化收據重建待派送與待查核清單。每筆操作自有交易，並在交易外執行。"""
         if self.store:
-            if tenant != self.store["store"]:
-                raise PermissionError
-            context = AuthenticatedContext(tenant, EMPLOYEE, "MERCHANT_USER",
-                frozenset({"workbench:read", "workbench:write", "journeys:offline"}))
+            context = offline_merchant(self.store, tenant)
         if not context or context.tenant_id != tenant:
             raise PermissionError
         with self.repository.short_tx(tenant) as conn:
