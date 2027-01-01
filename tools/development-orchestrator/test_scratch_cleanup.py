@@ -1067,6 +1067,11 @@ def test_later(shared):
             self.assertEqual(good.parent.exists(), not apply)
             self.assertEqual(draft.read_text(), "temp output")
         self.assertTrue((other.parent.parent / "pytest-current").samefile(other.parent))
+        self.assertEqual(self.sweep(hours=719, state=state)["kept"], {"unsaved_git": 1})
+        self.assertEqual(draft.read_text(), "temp output")
+        self.assertEqual(self.sweep(hours=721, state=state)["archived"], 1)
+        with tarfile.open(self.archived()[0]) as archive:
+            self.assertEqual(archive.extractfile(str(draft.relative_to(self.root))).read(), b"temp output")
 
     def test_mixed_worker_rechecks_parent_claim_and_live_pytest_lock(self) -> None:
         run, state = self._ended_run("mixed-guard")

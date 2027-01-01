@@ -1215,6 +1215,8 @@ class _ReferenceIndex:
         return sorted(_resolve_tokens(self.tokens, (self.repo_root,)))
 
     def matches(self, targets: tuple[Path, ...], forbidden: tuple[Path, ...], *, fresh: bool) -> bool:
+        if not self.tokens:
+            return False
         if fresh:
             return resolved_paths_reference_target(
                 _resolve_tokens(self.tokens, (self.repo_root,)), targets, forbidden_ancestor_roots=forbidden,
@@ -1307,9 +1309,13 @@ class Sweep:
 
     # -- evidence that something still needs an entry
 
-    def _read_live(self, path: Path, *, fresh: bool = False) -> _LiveDocument:
+    @staticmethod
+    def _file_stamp(path: Path) -> tuple[int, ...]:
         info = path.stat()
-        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _read_live(self, path: Path, *, fresh: bool = False) -> _LiveDocument:
+        stamp = self._file_stamp(path)
         cached = self._live_files.get(path)
         if cached is not None and not fresh and cached.stamp == stamp:
             return cached
@@ -1432,6 +1438,15 @@ class Sweep:
                 return "active_run"
             if protected and self._texts_refer_to((runtime.text,), name, fresh=fresh):
                 return "mentioned"
+        if fresh:
+            # 查別名或另一份文件時若又換版，這次不刪，下個項目會讀取新版。
+            for path, doc in self._live_files.items():
+                try:
+                    if doc.stamp != self._file_stamp(path):
+                        return "changed"
+                except OSError as exc:
+                    self.errors.append(f"{name}: {path.name}: {exc}"[:240])
+                    return "changed"
         return None
 
     def _in_use_reason(self, name: str, *, fresh: bool = False) -> str | None:
@@ -2298,13 +2313,10 @@ class Sweep:
                 for marker in ("commondir", "worktrees", "objects/info/alternates")
             ):
                 return
-        candidates = {
-            self._pytest_run_root(worker, repo) for repo in set(repos).difference(real_repos)
-        }
+        candidates = {self._pytest_run_root(worker, repo) for repo in set(repos).difference(real_repos)}
+        checkouts = [repo.parent if repo.name == ".git" else repo for repo in real_repos]
         for run in sorted(path for path in candidates if path is not None):
-            if any(repo.is_relative_to(run) or run.is_relative_to(
-                repo.parent if repo.name == ".git" else repo
-            ) for repo in real_repos):
+            if any(repo.is_relative_to(run) or run.is_relative_to(repo) for repo in checkouts):
                 continue
             if self._out_of_time():
                 return
@@ -2335,7 +2347,7 @@ class Sweep:
             return self.keep(sock_reason)
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
-        protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
+        protected = fixture_only or newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
         if protected and any(self._texts_refer_to((doc,), name) for doc in self.documents):
             return self.keep("mentioned")
         live_reason = self._refresh_live_protection(name, protected=protected)
@@ -2352,7 +2364,10 @@ class Sweep:
             if pytest_fixture_repos:
                 self._reclaim_fixture_runs(path, repos, real_repos, idle_hours)
             return
-        entry = {"name": str(path.relative_to(self.root)), "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+        entry = {
+            "name": str(path.relative_to(self.root)), "bytes": size,
+            "idle_hours": round((now - newest) / 3600, 1),
+        }
         if not unsaved and pytest_fixture_repos > 0:
             entry["pytest_fixture_git"] = pytest_fixture_repos
         archive: Path | None = None
