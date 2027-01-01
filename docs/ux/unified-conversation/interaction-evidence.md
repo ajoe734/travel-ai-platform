@@ -21,6 +21,24 @@
 | 4．舊瀏覽器主機無題庫派送器 | `api_server.py` 的 `MerchantControlsScenario`、`MerchantDocumentsScenario` 與 `api.spec.mjs` 的 `merchantDocuments` | 保留未組裝入口和一般導入，新增正式 `create_application`、`OnboardingQuestionBank`、`SourceIngestionDispatcher` 與 PG 來源批准、撤回和題庫事件查表。沿用合成登入，原文、模型與引擎傳輸用測試替身，不注入導入 domain | `94b817ed`、`54c263c0`，C 語法與匯入退出 0。D 略過或未執行 | 完整 CI 須實跑 PG16、桌面與 320px |
 | 5．移除舊判讀與同版交付 | `sourceCards`、`renderStore`、`onboardingChange` 和下列刪改清單 | 移除固定未組裝文案與所有命令都需加一版的判讀。保留原有多業態、責任關係、一般導入與成員設定回歸 | C 退出 0。最終本機 SHA、遠端、PR head、快速檢查與實際檢出 SHA 以本卡 handoff 為準 | Antigravity2 獨審後由派工器觸發同版完整 CI，合併與外部驗收另記 |
 
+### PR #666 首輪退修與複審依據
+
+Antigravity2 在 `0dcdf839810f4c258f17e65f7170f3fc6a77c86b` 退回 F1–F3。本輪沿用上表驗收 1–5，修改 `interaction.mjs`、`onboarding.mjs` 及兩份 Node 測試。沿用既有畫面和服務契約。下表以相鄰提交比對，每列都用該列修正版的案例執行下方 B。用 `git archive <程式版本> clients/full_v1` 和 `git archive <案例版本> tests/full_v1_interaction` 解到同一個獨立空目錄即可重跑。每次執行 4 項，均無略過。
+
+| 退修與驗收 | 正式呼叫與判定 | 修前重現與修正結果 | 版本、退出碼與回歸位置 | 限制 |
+| --- | --- | --- | --- | --- |
+| F1，驗收 1、3。對帳未知或重播無事件 | `ragflow_sync.py` 的 `execute_document_index_reconcile_io` 與 `replay_document_index_change` 分別查引擎與資料庫。`Interaction.submit` 接受有效收據，`checkSource` 核對失聯後的重播 | HTTP 200 的 `LAGGING / UNKNOWN` 原先隱藏所有導入操作。現在顯示「對帳結果未知 · 可再查核」，保留一般操作及手動對帳。對帳或重播失聯後先重讀，查回 `PENDING / LAGGING / FAILED` 的 `NOT_ELIGIBLE` 可再對帳。撤回查到無事件、已索引或錯版都不能重送 | `0dcdf839` 失敗 2 項，退出 1 → `9a7a7457` 全過，退出 0。`interaction.test.mjs` 的 `checkLostIndexResponse` 和 `workbench_decisions.test.mjs` 的 `checkLostDocument` 核對按鈕、命令順序和原修訂 | 未連真實 RAGFlow |
+| F2，驗收 2、3。原版本或目標失效 | `Onboarding._dispatch_document` 要求原導入版本。`application.mjs` 的 `events` 依登入清除撤回紀錄。`Interaction.#load` 用 `storeChangeAllowed` 核對 `replayBody` | 原先導入 3 → 4、撤回失聯後換 `login_ref` 且無引用、他處撤回移除引用都會同時失去操作與查核入口。現在有寫權且重讀有效才解除不可重播的待查，顯示無法判定上次結果。可用第 4 版送出 `ADVANCE`。唯讀和暫時 422 不顯示待查內容，恢復後仍可查原事件 | `9a7a7457` 失敗 3 項，退出 1 → `94ffd917` 全過，退出 0。`documentSelection` 驗換登入後沒有第二筆撤回，DOM 的「導入送出後遺失」與「導入命令 422」驗換版、暫時不可用及引用消失 | 登入與切店快照用合成資料 |
+| F3，驗收 3。對帳前他處已撤回 | `Onboarding.resume → _answers` 重讀引用，`onboardingReceipt` 核對原目標和版本，`receiptNote` 再比對該修訂 | 原先因缺少本分頁的撤回紀錄而顯示收據不符。`SKIPPED_WITHDRAWN` 且已無該修訂引用時才顯示「來源已停用，略過對帳」。仍被引用、錯版或夾帶量測結果都拒絕 | `94ffd917` 失敗 1 項，退出 1 → `dd980d43` 全過，退出 0。`documentContract`、`checkConcurrentWithdrawal` 驗收據與顯示正反例 | 交錯請求以程序內 WSGI 及 DOM 重現，未測真實多人連線 |
+
+另依 A 以 `python3` 啟動 `node --input-type=module`，各用全新的 `Merchant()`、`environment()` 與 `mount`，把預設客戶端的請求送至同一受管 WSGI 工廠。合成登入與記憶體 SQL 夾具補齊組織、引用、同意及演練史查詢，外部引擎與模型用替身。五個情境在 `0dcdf839` 的 Node 探針均退出 1，在 `dd980d43be72bb4f74e152d12893e292b0aae92f` 均退出 0，導入 GET 與 POST 全部回 200。
+
+- 讓合成引擎的 GET 逾時，分別保留及截斷對帳回應。兩者都取得 `UNKNOWN`，只有截斷時須先重播查到 `NOT_ELIGIBLE`。兩條路徑再由畫面對帳、補測、撤回並截斷撤回回應，重播查回 `DELETED / UNCHANGED`。每條路徑各一版導入、一次引擎 DELETE。
+- 截斷對帳回應時另送 `ADVANCE`，重讀第 2 版後可從畫面繼續至第 3 版。截斷重播回應時另送 `WITHDRAW_SOURCE`，原引用消失後一般操作恢復。兩者都沒有把原操作判成成功。
+- 在對帳的寫前 GET 和 POST 之間由另一請求撤回，取得 `DELETED / SKIPPED_WITHDRAWN`。重讀後引用歸零，顯示略過對帳。
+
+`dd980d43` 重跑 C。系統 Python 缺 `psycopg`，首次 pytest 收集退出 2。改用符合 `db/requirements.txt` 的 Python 3.12.3、psycopg 3.2.3、pytest 8.3.4 與 jsonschema 4.23.0，232 項通過，含四組共 433 項 TAP。新增斷言併入既有案例。10 個 MJS 語法檢查、主機類別匯入、差異檢查與 repository validation 皆退出 0。D 的 PostgreSQL 測試仍略過 1 項，未在本機啟動瀏覽器。驗收 4、5 的同版快速檢查、獨審、完整 CI 與合併依本卡新候選各自記錄，首輪的 CI 不沿用。
+
 ### 本機重現與待執行項目
 
 A. 基線與修正版探針均在工作樹內以 `python3` 子程序呼叫 `node --input-type=module`，透過標準輸入輸出把預設客戶端的請求交給 `tests/full_v1/application/test_onboarding_question_bank_wiring.py` 的 `application(monkeypatch, store, store.api)` 和 `call`。基線先用 `Merchant()` 與 `post(app, "START", 0, services=["lodging"], work=["faq"])`，對 `store.target` 送 `RECONCILE_SOURCE`，再在同一 Node 行程臨時執行 `ONBOARDING_ACTIONS.push("RECONCILE_SOURCE")` 隔離第二個錯誤。沒有改寫基線檔案。修正後在 `54c263c0` 驗直接命令，`db2079f4` 和 `4ddb71dd` 再用 `workbench_dom.mjs` 的 `environment` 掛載 `mount`，由原夾具補足引用與治理查詢的合成資料列，第一筆檢索失敗，撤回提交成功後截斷回應。正式導入 GET 和 POST 全部 200，結果如下。
