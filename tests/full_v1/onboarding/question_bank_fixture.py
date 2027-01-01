@@ -1,12 +1,13 @@
 """由現有題庫夾具加上導入表與有狀態的合成文件引擎。"""
 from copy import deepcopy
 
-from connectors.ragflow import RagflowIngestionConnector
-from services.onboarding.question_bank import OnboardingQuestionBank
+from connectors.ragflow import RagflowHttpResponse, RagflowIngestionConnector, default_read_capability
+from services.onboarding.question_bank import OnboardingQuestionBank, QuestionBankProviders, managed_onboarding
 from services.onboarding.service import Onboarding
 from services.source_context import ragflow_sync as sync
+from tests.full_v1.acceptance.test_cross_channel_knowledge import consistent, judge_client
 from tests.full_v1.source_context import test_ragflow_sync_unit as unit
-from tests.full_v1.source_context.test_question_bank import BREAKFAST, BREAKFAST_FACT, Database, Store
+from tests.full_v1.source_context.test_question_bank import BREAKFAST, BREAKFAST_FACT, Database, Store, answer
 
 
 class OnboardingDatabase(Database):
@@ -116,3 +117,63 @@ class Merchant(Store):
         assert self.db.info.transaction_status.name == "IDLE"
         assert source["tenant_id"] == self.tenant
         return super().read_text(source)
+
+
+def model_clients(author, find):
+    """出題與盲標的 SDK 用戶端替身。正式的出題轉接與內容判定器照常組成請求並驗證回應。"""
+    def write(name, request):
+        assert name == "question_1_0"
+        return dict(question=author(request))
+
+    def judge(name, body):
+        verdict = None
+        if "passages" in body:
+            verdict = find(body["question"], [p["text"] for p in body["passages"]])
+        return consistent(*(verdict.status, verdict.supports) if verdict else (None, None))(name, body)
+
+    return judge_client(write), judge_client(judge)
+
+
+class ManagedMerchant(Merchant):
+    """協作器由產品的 managed_onboarding 組裝。測試只提供模型用戶端、引擎傳輸、快照與憑證。"""
+
+    def __init__(self):
+        super().__init__()
+        self.sent, self.credentials = [], []
+        (author, self.author_sent), (label, self.label_sent) = model_clients(self.author, self.find)
+        self.providers = dict(
+            author_client=author, author_model="synthetic-author", label_client=label, label_model="synthetic-label",
+            model_timeout_seconds=30.0, read_text=self.read_text, credential_resolver=self.credential,
+            retrieval_transport=self, retrieval_capability=default_read_capability(), retrieval_timeout_seconds=5.0,
+            ingestion_connector_for=self.resolve,
+        )
+        self.api = managed_onboarding({}, QuestionBankProviders(**self.providers), clock=lambda: unit.BASE_TIME)
+        self.coordinator = self.api.question_bank
+
+    def find(self, question, chunks):
+        assert self.db.info.transaction_status.name == "IDLE"
+        return answer(question, chunks)
+
+    def credential(self, reference):
+        self.credentials.append(reference)
+        return "synthetic-key"
+
+    def send(self, request):
+        """檢索引擎只回傳請求列出的文件片段。"""
+        assert self.db.info.transaction_status.name == "IDLE"
+        self.sent.append(request)
+        if self.fail_next:
+            self.fail_next = False
+            return RagflowHttpResponse(status_code=503, body=dict(code=503, message="unavailable"))
+        chunks = [
+            dict(id=f"c-{doc}-{n}", content=passage, document_id=doc, document_keyword=remote["name"],
+                 dataset_id=self.case.dataset_id, similarity=0.9)
+            for doc, remote in self.engine.docs.items() if doc in request.body["document_ids"]
+            for n, passage in enumerate(self.passages[doc])
+        ]
+        return RagflowHttpResponse(status_code=200, body=dict(code=0, data=dict(chunks=chunks, doc_aggs=[])))
+
+    def stage(self, passages, *facts, **options):
+        target = super().stage(passages, *facts, **options)
+        self.__dict__.setdefault("passages", {})["doc-{source_id}-{revision}".format(**target)] = passages
+        return target

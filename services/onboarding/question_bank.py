@@ -9,6 +9,8 @@ from typing import Any
 from connectors.ragflow import SUPPORTED_CHANNELS
 from services.source_context import question_bank as qb
 from services.source_context import ragflow_sync as sync
+from services.source_context.evidence_judge import EvidenceJudge
+from services.source_context.knowledge import RegisteredRetrieval
 from services.source_context.model import LIVE
 from .progress import Progress, Scope
 from .readiness import OPERATIONS
@@ -274,3 +276,60 @@ class OnboardingQuestionBank:
             merchant = qb.merchant_projection(
                 ctx, bank_scope, business=business, instance_id=self.instance_id, clock=self.clock)
         return dict(change, merchant=merchant)
+
+
+@dataclass(frozen=True, kw_only=True)
+class QuestionBankProviders:
+    """部署端提供的外部連線、憑證與快照讀取。出題、盲標與檢索元件由 ``managed_onboarding`` 建立，不由呼叫端指定。"""
+
+    author_client: object
+    author_model: str
+    label_client: object
+    label_model: str
+    model_timeout_seconds: float
+    read_text: Callable[[Mapping[str, Any]], qb.SourceText]
+    credential_resolver: Callable[[str], str]
+    retrieval_transport: object
+    retrieval_capability: object
+    retrieval_timeout_seconds: float
+    ingestion_connector_for: Callable
+    instance_id: str | None = None
+
+    def __post_init__(self):
+        # 兩個模型是否相同由 OnboardingQuestionBank 檢查。沒有名稱就無從比對，在此拒絕。
+        if any(not isinstance(m, str) or not m.strip() for m in (self.author_model, self.label_model)):
+            raise ValueError("出題與盲標須指定模型名稱")
+        if None in (self.author_client, self.label_client, self.retrieval_capability):
+            raise ValueError("受管題庫須提供模型用戶端與檢索能力")
+        if not callable(getattr(self.retrieval_transport, "send", None)):
+            raise ValueError("受管題庫須提供檢索傳輸")
+        if not all(callable(f) for f in (self.read_text, self.credential_resolver, self.ingestion_connector_for)):
+            raise ValueError("受管題庫須提供原文讀取、憑證解析與來源連接器")
+
+    def _retrieval(self, session, scope, bank_scope):
+        """位址與憑證參照取自當次據點的登記，不接受呼叫端另行指定。"""
+        with session.command(scope) as ctx:
+            config, *_ = sync._resolve_retrieval_endpoint(
+                ctx, instance_id=self.instance_id, config=None, credential_resolver=self.credential_resolver,
+                timeout_seconds=self.retrieval_timeout_seconds)
+        return RegisteredRetrieval(session, scope, config, self.retrieval_transport, self.retrieval_capability,
+                                   bank_scope.service_id, bank_scope.language)
+
+
+def managed_onboarding(connectors, providers, authority=None, *, vertical_drafter=None, source_resolver=None,
+                       vertical_resolver=None, topic_labels=None, clock=None):
+    """以正式的出題、盲標與登記檢索組裝導入服務，交給 ``create_application(..., onboarding=...)``。"""
+    from .service import Onboarding
+
+    if not isinstance(providers, QuestionBankProviders):
+        raise ValueError("受管導入須提供 QuestionBankProviders")
+    return Onboarding(
+        connectors, authority, vertical_drafter=vertical_drafter, source_resolver=source_resolver,
+        question_bank=OnboardingQuestionBank(
+            read_text=providers.read_text,
+            author=qb.QuestionAuthor(providers.author_client, providers.author_model, providers.model_timeout_seconds),
+            label=EvidenceJudge(providers.label_client, providers.label_model, providers.model_timeout_seconds),
+            retrieval_factory=providers._retrieval, vertical_resolver=vertical_resolver, topic_labels=topic_labels,
+            clock=clock, instance_id=providers.instance_id),
+        ingestion_connector_for=providers.ingestion_connector_for,
+    )

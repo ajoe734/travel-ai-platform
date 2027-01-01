@@ -945,6 +945,7 @@ class _FakeStoreSession:
             raise PermissionError("成員授權已變更")
         self.conn.begin()
         ctx = _FakeCtx(self.conn, tenant_id, role=current_role, actor=actor_id)
+        ctx.scope = expected
         try:
             yield ctx
             self.conn.commit()

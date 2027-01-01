@@ -1,18 +1,22 @@
 """從受管 HTTP 導入與正式來源流程，驗證提交後的題庫事件。只替換資料庫與外部 I/O。"""
 from contextlib import nullcontext
 from dataclasses import replace
+import json
 from types import SimpleNamespace
 
 import pytest
 
 from services.application.__main__ import create_dev_application
 from services.application.threads import create_application
+from services.onboarding.question_bank import QuestionBankProviders, managed_onboarding
 from services.onboarding.service import Onboarding
 from services.source_context import question_bank as qb
+from services.source_context.evidence_judge import EvidenceJudge
 from services.workbench.repository import PostgresWorkbenchRepository
 from tests.full_v1.application.test_http_entrypoint import call
 from tests.full_v1.application.test_single_entry_assembly import ORG, _merchant, _prod_config
-from tests.full_v1.onboarding.question_bank_fixture import Merchant
+from tests.full_v1.onboarding.question_bank_fixture import ManagedMerchant, Merchant
+from tests.full_v1.source_context import test_ragflow_sync_unit as unit
 from tests.full_v1.source_context.test_question_bank import (
     BREAKFAST, BREAKFAST_FACT, OTHER_BREAKFAST, OTHER_BREAKFAST_FACT, TRANSFER, TRANSFER_FACT,
 )
@@ -136,6 +140,75 @@ def test_five_kinds_follow_revision_and_withdrawal_through_managed_commands(monk
     report = qb.score_bank(store.bank())
     assert report["gate"]["live_acceptance_eligible"] is False
     assert qb.build_annotations(store.bank())["source_kind"] == "auto_generated"
+
+
+def test_managed_assembly_runs_index_revision_withdrawal_and_replay_with_formal_components(monkeypatch):
+    """協作器由 managed_onboarding 建立，出題、盲標與檢索都走正式元件，測試沒有注入協作器。"""
+    store = ManagedMerchant()
+    # 合成來源的有效期固定，檢索連接器改讀同一時刻。
+    monkeypatch.setattr("connectors.ragflow.retrieval._now_utc", lambda _: unit.BASE_TIME)
+    bank = store.api.question_bank
+    assert isinstance(bank.author, qb.QuestionAuthor) and isinstance(bank.label, EvidenceJudge)
+    app = application(monkeypatch, store, store.api)
+    assert app._store.dispatcher.index_change_coordinator is bank
+    assert post(app, "START", 0, services=["lodging"], work=["faq"])[0] == 200
+
+    def send(action, target, **args):
+        before = len(events(store)), len(store.sent), len(store.author_sent)
+        status, result = post(app, action, **target, **args)
+        assert status == 200, result
+        change = result["source"]["index_change"]
+        return change, events(store)[before[0]:], len(store.sent) - before[1], len(store.author_sent) - before[2]
+
+    round_trip = [qb.FREEZE, qb.MEASURE_START, qb.MEASURE_RESULT]
+    change, seen, searched, _ = send("RECONCILE_SOURCE", store.target)
+    assert change["status"] == "MEASURED" and seen == round_trip
+    assert searched == len(change["measurement"]["measured"]) == len(store.bank().scorable())
+    breakfast, = store.items("ANSWERABLE")
+    kept = store.bank().results[breakfast["item_id"]]
+    assert (breakfast["author"], breakfast["labeler"]) == ("synthetic-author", "synthetic-label")
+    assert [r["question"] for r in change["merchant"]["can_answer"]] == ["早餐幾點開始？"]
+
+    # 新增、換版與撤回接駁文件，每次只標註與檢索受影響的題目。
+    judged = len(store.label_sent)
+    transfer = store.stage(TRANSFER, TRANSFER_FACT)
+    store.questions["ANSWERABLE", "接駁"] = "接駁要多早預約？"
+    change, seen, searched, _ = send("RECONCILE_SOURCE", transfer)
+    assert change["status"] == "MEASURED" and seen == round_trip
+    revised = store.stage(("機場接駁須於搭乘的三天前預約。",), ("transfer", "三天前", "接駁須於搭乘的三天前預約"),
+                          source=transfer["source_id"], revision=2)
+    for action, args in (("RECONCILE_SOURCE", {}), ("WITHDRAW_SOURCE", dict(reason="停駛"))):
+        change, seen, searched, _ = send(action, revised, **args)
+        assert change["status"] == "MEASURED" and seen == round_trip, change
+        assert 0 < searched == len(change["measurement"]["measured"]) < len(store.bank().scorable())
+        assert breakfast["item_id"] not in change["measurement"]["measured"]
+        assert store.bank().results[breakfast["item_id"]] == kept
+        # 重播同一事件不再出題、標註、檢索或寫入。
+        labelled = len(store.label_sent)
+        assert send("REPLAY_SOURCE", revised)[1:] == ([], 0, 0) and len(store.label_sent) == labelled
+    assert store.items("WITHDRAWN")[0]["basis"][0]["revision"] == 2
+    assert breakfast in store.items("ANSWERABLE")
+    assert breakfast["question"] not in {json.loads(body["input"])["question"] for body in store.label_sent[judged:]}
+
+    # 憑證參照來自據點登記，模型請求不帶租戶、來源識別或檔案位置。
+    assert set(store.credentials) == {store.case.cred_ref}
+    outgoing = str([body["input"] for body in store.author_sent + store.label_sent])
+    assert not any(text in outgoing for text in (store.tenant, store.source, transfer["source_id"], "gs://"))
+
+
+def test_managed_assembly_rejects_missing_or_shared_providers():
+    store = ManagedMerchant()
+    for change in (
+        dict(label_model="synthetic-author"), dict(label_model=" synthetic-author "), dict(author_model=""),
+        dict(label_client=None), dict(read_text=None), dict(credential_resolver=None), dict(retrieval_transport=None),
+        dict(retrieval_capability=None), dict(ingestion_connector_for=None),
+    ):
+        with pytest.raises(ValueError):
+            managed_onboarding({}, QuestionBankProviders(**dict(store.providers, **change)))
+    with pytest.raises(ValueError):
+        managed_onboarding({}, None)
+    with pytest.raises(ValueError):
+        managed_onboarding({}, QuestionBankProviders(**dict(store.providers, model_timeout_seconds=0)))
 
 
 def test_disagreement_returns_a_merchant_question_without_scoring_or_source_text(monkeypatch):
