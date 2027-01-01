@@ -213,7 +213,7 @@ python3 -m pytest -q tests/full_v1/application/test_onboarding_question_bank_wir
 | `python3 -m pytest -q tests/full_v1/onboarding tests/full_v1/source_context tests/full_v1/application tests/test_ragflow_live_measurement.py` | 2,028 通過、23 失敗，退出 1。失敗全在 `test_merchant_connection.py`、`test_merchant_rules.py`、`test_merchant_settings.py`，原因是 `test_http_entrypoint.py` 的固定登入時刻已過期而回 401。`e391ed11` 的失敗清單完全相同，由共用修正處理，本卡不改該檔 |
 | `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py'` | 22 通過，退出 0 |
 | `python3 scripts/validate_repository.py`、`scripts/check_secret_hygiene.py`、`scripts/full_v1_inventory.py` | 各退出 0 |
-| `tests/db/full_v1_onboarding`、`tests/db/full_v1_source_context`、`tests/db/full_v1_voice/test_travel_gateway_pg.py` | 本機沒有 PostgreSQL，118 跳過，不計為通過。由完整 CI 實跑 |
+| `tests/db/full_v1_onboarding`、`tests/db/full_v1_source_context`、`tests/db/full_v1_voice/test_travel_gateway_pg.py` | 本機沒有 PostgreSQL，118 跳過，不計為通過。`ae51f656` 的[完整檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/53027287700) `db-repository-tests` 實跑，這 118 項全過。其後產品碼與 PostgreSQL 測試沒有變動，交審候選仍須重跑 |
 
 ### 來源有效期與舊版清除
 
@@ -228,6 +228,17 @@ python3 -m pytest -q tests/full_v1/application/test_onboarding_question_bank_wir
 後兩項由 `test_stuck_revision_is_notified_and_only_superseded_cleanup_may_skip` 驗證。
 全部 `knowledge_search` 呼叫已逐一核對：`test_ragflow_sync_unit.py` 都有帶 `clock`，
 PostgreSQL 測試與實機量測腳本沒有帶，但來源有效期從執行當下起算 30 天，不受固定日期影響。
+
+### 等待 `dev` 的測試時鐘修正
+
+`66e152bb` 的[快速檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/53106845064)失敗 23 項，全是上表的商家登入時刻案例，
+由 [#654](https://github.com/ajoe734/travel-ai-platform/pull/654) 修正。#654 的完整檢查已通過，但合併前試合被派工器測試的固定日期擋下，
+改由 [#649](https://github.com/ajoe734/travel-ai-platform/pull/649) 一併帶入。這些檔案不在本卡寫入範圍，本卡等修正進入 `dev` 後再同步並交審。
+
+| 組合 | 範圍 | 結果 |
+| --- | --- | --- |
+| `66e152bb` | `tests/full_v1/onboarding`、`tests/full_v1/source_context`、`test_onboarding_question_bank_wiring.py`、`tests/test_ragflow_live_measurement.py` | 1,229 通過，退出 0 |
+| `66e152bb` 與 #654 的 `59dc60af` 試合併，沒有衝突 | 上列目錄、`tests/full_v1/application` 與 `tests/test_ragflow_live_measurement.py` | 2,053 通過 |
 
 ### 草稿比對
 
