@@ -1369,7 +1369,7 @@ test('交代遇到明確拒絕可修正，撤權後原店重新登入也讀不�
 
 for (const retry of [false, true]) test(`切店${retry ? '失敗補讀原店' : '取得目標店'}時換人，清除舊頁與草稿並要求重新登入`, async () => {
   const timeline = {
-    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 't1' },
+    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 't1' }, revision: 1,
       identity: { status: 'VERIFIED', method: 'OTP' },
       ownership: { state: 'HUMAN_ACTIVE', owner: { id: 'staff-1' }, owner_epoch: 1, lease_active: true, human_connected: true },
       active_case: { id: 'c1' }, active_case_status: 'OPEN', active_work: null, active_work_status: 'NONE' },
@@ -1417,7 +1417,7 @@ test('語音轉接跟催唯讀呈現歷史安排並驗證原通話與案件綁�
   const info = { tenant_id: 'A', work_id, case_id, session_id: 's1', reason: 'TRANSFER_FAILED',
     responsible_kind: 'AI_AGENT', mode: 'IN_SESSION_ONLY', next_action: 'ORIGINAL_CALL' };
   const timeline = {
-    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 'tr-1' },
+    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 'tr-1' }, revision: 1,
       identity: { status: 'VERIFIED', method: 'OTP' },
       ownership: { state: 'HUMAN_ACTIVE', owner: { id: 'staff-1' }, owner_epoch: 2, lease_active: true, human_connected: true },
       active_case: { id: case_id }, active_case_status: 'OPEN', active_work: null, active_work_status: 'NONE' },

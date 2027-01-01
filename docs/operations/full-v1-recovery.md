@@ -324,6 +324,7 @@ result = worker.dispatch_task(tenant_id, task_id, holder="ops", now=now)
 
 - 原 `services/application/journey.py::Journey` 與 `Application._journey` 已刪除；隔離店改由 `OfflineWorkspace`（`services/application/channels.py`）經 `create_application(..., mock_workspace=...)` 單一注入，續用相同的 `dev.journey.*` 收據與 `journey.*` 工作事件。重播查回前必先重核據點、`MOCK` 環境、員工權限與原案。
 - `SameOriginWorkbenchWSGI` 已刪除，統一由 `create_same_origin_workbench_wsgi` 直接核對 `os.environ`、`127.0.0.1`、`offline` 與 `MOCK`；`PhoneAcceptanceHarness` 預設 `allow_synthetic_login=False`，未帶 `--drop-db` 的 `stop` 預設保留隔離庫。
+- 工作台前端（`clients/full_v1/`）已刪除 `domains`／`domainFor` 假注入入口、無畫面的五組舊群組（`quote`、`package`、`conversation`、`voice`、`aftercare`）、`journeys:offline` 放寬條件、`resolved_key`、`consent` 與四個零呼叫動作（`work.verify`／`work.report`、`decision.clarify`／`decision.alternative`）。產品呼叫端僅保留客訴 `POST /v1/journeys/{id}/complain`；`tests/full_v1/integration/session.mjs` 已遷至 `GET /v1/workbench/works/{id}/status`，離線旅程測試改由 Python 直接呼叫 HTTP。
 - 若需正式停用與下線任何對外契約，仍須保留原收據、inbox、outbox 與未決責任，逐租戶與渠道取得 `RUNTIME` 零流量／零在途與 `PENDING`／`UNKNOWN` 清零證據，並通過 `services/ops/retirement.py::assess_retirement_inventory` 與母卡 `canary_recovery` 覆核。
 
 ### 固定版本重查

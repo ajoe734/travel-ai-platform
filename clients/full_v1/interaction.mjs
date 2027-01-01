@@ -21,8 +21,7 @@ function replayBody({ channel, expected_revision, args: { source_id, revision } 
 export const isWorkLease = action => ['take-over', 'return-to-ai'].includes(action);
 const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
-const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
-  'work', 'decision',
+const scoped = new Set(['traveler', 'work', 'decision',
   'notifications', 'link', 'travelerWork', 'thread', 'threadAudio', 'threadCitations', 'threadReceipts']);
 const list = values => Array.isArray(values) && values.length && values.every(text);
 function decisionInfo(value) {
@@ -32,7 +31,7 @@ function decisionInfo(value) {
   return value;
 }
 
-// thread 的 claim/release/reply/transfer 沒有伺服器端 verify/reconcile 動作，也沒有 resolved_key；
+// Thread 的查核依據是本次操作對應的時間軸或專屬收據。
 // 只能用操作本身已經是永久事實的欄位核對。回傳三種形狀之一：
 // - 'RESOLVED'：強證據（append-only 的事件 id 命中），單次讀到即可立即解除，因為這類事實一旦
 //   出現不會再消失。
@@ -165,7 +164,7 @@ function travelerMessageAllowed(contact, action, body) {
 }
 
 function mayRecheck(pending, action) {
-  return ['verify', 'reconcile'].includes(action) || (action === 'payment-return' &&
+  return (action === 'verify' && pending.action === 'verify') || (action === 'payment-return' &&
     ['payment-handoff', 'payment-return'].includes(pending.action)) ||
     (action === 'human' && travelerMessageAction(pending.action));
 }
@@ -176,13 +175,10 @@ function projection(group, result, context) {
     (object(data) || (data === null && view_state === 'UNAVAILABLE')) &&
     Array.isArray(actions) && actions.every(a => text(a) && Object.hasOwn(groups[group], a)) &&
     new Set(actions).size === actions.length, 'INVALID_RESPONSE');
-  if (actions.includes('consent') || actions.includes('accept')) check(text(data?.quote), 'MISSING_QUOTE');
+  if (actions.includes('accept')) check(text(data?.quote), 'MISSING_QUOTE');
   if (group === 'decision' && actions.includes('choose')) {
     decisionInfo(data);
     check(text(version), 'MISSING_VERSION');
-  }
-  if (group === 'voice' && ['READY', 'PARTIAL'].includes(view_state)) {
-    check(list([data.status_text, data.requirement_text, data.result_text]), 'MISSING_TEXT');
   }
   const writable = context.subject_kind === 'TRAVELER' || context.capabilities.includes('workbench:write') ||
     (group === 'support' && supportSession(context));
@@ -258,7 +254,7 @@ export class Interaction {
     for (const [key, draft] of this.#drafts) {
       if (!applies(draft.resource)) continue;
       if (phase !== 'EXPIRED' || draft.submitted ||
-          ['input', 'attach', 'consent', 'accept', 'choose', 'submit', 'verify'].includes(draft.action)) this.#drafts.delete(key);
+          ['input', 'attach', 'accept', 'choose', 'submit', 'verify'].includes(draft.action)) this.#drafts.delete(key);
     }
     for (const [key, attempt] of this.#lastAttempt) {
       if (applies(attempt.resource)) this.#lastAttempt.delete(key);
@@ -770,8 +766,7 @@ export class Interaction {
           this.#pending.delete(resource);
           return;
         }
-        const outcome = result.resolved_key === pending.key ? 'RESOLVED' :
-          route.group === 'thread' ? threadReconciliation(pending, result.data) :
+        const outcome = route.group === 'thread' ? threadReconciliation(pending, result.data) :
           route.group === 'work' ? workReconciliation(pending, result.data) :
           route.group === 'decision' ? decisionReconciliation(result.data) : undefined;
         if (outcome === 'RESOLVED') {
@@ -902,7 +897,7 @@ export class Interaction {
           if_match_payload_hash: card.payload_hash });
       }
     }
-    if (action === 'consent' || action === 'accept') {
+    if (action === 'accept') {
       check(body.quote === data.quote, 'STALE_QUOTE');
       if (data.booking) check(currentQuote(data.booking), 'EXPIRED_QUOTE');
       if (data.expires_at) check(Date.parse(data.expires_at) > Date.now(), 'EXPIRED_QUOTE');

@@ -13,15 +13,11 @@ const api = application(async (path, options) => {
 });
 await ui.connect(api, 'offline-merchant');
 const id = process.argv[2];
-await ui.open({ group: 'package', id });
+await ui.open({ group: 'work', id });
 assert.equal(ui.state.phase, 'PARTIAL');
 assert.equal(ui.state.data.completed, false);
 assert.equal(ui.state.data.supply_label, '部分確認');
-await ui.open({ group: 'quote', id });
-for (const party_size of [2, 3]) {
-  await ui.submit(ui.state.token, 'inquire', { requirements: 'agency', party_size });
-  assert.equal(ui.state.phase, 'RECEIVED');
-  assert.equal(ui.state.receipt.status, party_size === 2 ? 'QUOTED' : 'UNAVAILABLE');
-  await ui.refresh();
+for (const group of ['quote', 'package', 'conversation', 'voice', 'aftercare']) {
+  assert.throws(() => ui.open({ group, id }), { code: 'INVALID_ROUTE' });
 }
 process.stdin.destroy();
