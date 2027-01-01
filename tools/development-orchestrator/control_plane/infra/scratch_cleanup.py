@@ -1770,7 +1770,7 @@ class Sweep:
         git_entry: Path,
         entry: Path,
     ) -> bool:
-        """Require exact per-repo attestation written by pytest session finish."""
+        """Require exact per-repo attestation frozen by pytest at the end of the case."""
         del entry
         manifest = self._load_pytest_provenance(ctx.pytest_run_dir)
         if manifest is None:
@@ -2058,7 +2058,7 @@ class Sweep:
                     return False
         # Verify refs/replace empty and project isolation. Note: working-tree
         # dirtiness, staged changes, untracked/ignored files, and stash are
-        # permitted ONLY when attested verbatim by pytest's session-finish
+        # permitted ONLY when attested verbatim by pytest's per-case
         # provenance manifest verified in `_verify_pytest_repo_provenance`.
         try:
             replace_refs = subprocess.run(
@@ -2262,8 +2262,57 @@ class Sweep:
             self.errors.append(f"{name}: {err}"[:240])
         return reason
 
-    def consider(self, path: Path, name: str, idle_hours: float) -> None:
-        """Remove `path` when nothing needs it. `name` is relative to the root."""
+    def _pytest_busy(self, path: Path) -> bool:
+        """留下活著的 pytest 與無法判讀的鎖。中斷留下的舊 PID 不構成自建證明。"""
+        if path.is_symlink() or not path.is_dir():
+            return False
+        if path.parent == self.root and RUN_DIR_PATTERN.fullmatch(path.name):
+            base = path / f"pytest-of-{getpass.getuser()}"
+            if base.is_symlink() or not base.is_dir():
+                return False
+            return any(self._pytest_busy(child) for child in base.iterdir() if re.fullmatch(r"pytest-\d+", child.name))
+        if path.parent.name != f"pytest-of-{getpass.getuser()}":
+            return False
+        lock = path / ".lock"
+        try:
+            info = lock.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != self.uid or info.st_size > 32:
+                return True
+            pid = int(lock.read_bytes())
+            return pid <= 0 or _pid_still_exists(pid)
+        except FileNotFoundError:
+            return False
+        except (ValueError, OverflowError, OSError):
+            return True
+
+    def _reclaim_fixture_runs(
+        self, worker: Path, repos: list[Path], real_repos: list[Path], idle_hours: float,
+    ) -> None:
+        """只分拆完整可證明的 pytest-N。父層仍是使用中、租約與看板檢查的範圍。"""
+        if worker.parent != self.root or not RUN_DIR_PATTERN.fullmatch(worker.name):
+            return
+        # 不切開工作樹、共用物件庫或可能屬於另一倉庫的目錄。
+        for repo in real_repos:
+            if repo.is_symlink() or not repo.is_dir() or any(
+                os.path.lexists(repo / marker)
+                for marker in ("commondir", "worktrees", "objects/info/alternates")
+            ):
+                return
+        candidates = {
+            self._pytest_run_root(worker, repo) for repo in set(repos).difference(real_repos)
+        }
+        for run in sorted(path for path in candidates if path is not None):
+            if any(repo.is_relative_to(run) or run.is_relative_to(
+                repo.parent if repo.name == ".git" else repo
+            ) for repo in real_repos):
+                continue
+            if self._out_of_time():
+                return
+            self._pytest_provenance_cache.pop(run, None)
+            self.consider(run, worker.name, idle_hours, fixture_only=True)
+
+    def consider(self, path: Path, name: str, idle_hours: float, *, fixture_only: bool = False) -> None:
+        """檢查 name 指向的整個範圍。混合目錄只移除其中獨立驗證過的 path。"""
         now = time.time()
         if self._texts_refer_to(self.open_documents, name):
             return self.keep("open_task")
@@ -2292,12 +2341,18 @@ class Sweep:
         live_reason = self._refresh_live_protection(name, protected=protected)
         if live_reason:
             return self.keep(live_reason)
-        real_repos = [repo for repo in repos if not self.is_pytest_fixture_git(repo, path)]
+        guard = self.root / name
+        real_repos = [repo for repo in repos if not self.is_pytest_fixture_git(repo, guard)]
+        if fixture_only and (not repos or real_repos or (path / ".orchestrator-session").exists()):
+            return self.keep("changed")
         pytest_fixture_repos = len(repos) - len(real_repos)
         unsaved = any(self.unsaved_git(repo) for repo in real_repos)
         if unsaved and protected:
-            return self.keep("unsaved_git")
-        entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+            self.keep("unsaved_git")
+            if pytest_fixture_repos:
+                self._reclaim_fixture_runs(path, repos, real_repos, idle_hours)
+            return
+        entry = {"name": str(path.relative_to(self.root)), "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
         if not unsaved and pytest_fixture_repos > 0:
             entry["pytest_fixture_git"] = pytest_fixture_repos
         archive: Path | None = None
@@ -2334,6 +2389,10 @@ class Sweep:
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:
             reason = "changed"
+        if reason is None and self._pytest_busy(guard):
+            reason = "in_use"
+        if reason is None and self.holds_mount(guard):
+            reason = "mount"
         # Re-read live board, state, and session claims AFTER expensive proc,
         # socket, and full-tree scans, immediately before logging/removal.
         if reason is None:

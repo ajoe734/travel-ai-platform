@@ -889,6 +889,7 @@ def _seal_item_case_dirs(item: pytest.Item) -> None:
         pass
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_configure(config: pytest.Config) -> None:
     global _SUBPROCESS_HOOK_INSTALLED
     config.stash[_ATTESTED_REPOS_KEY] = {}
@@ -900,19 +901,14 @@ def pytest_configure(config: pytest.Config) -> None:
         subprocess.call = _wrapped_call  # type: ignore[assignment]
         _SUBPROCESS_HOOK_INSTALLED = True
 
-
-@pytest.hookimpl(hookwrapper=True)
-def pytest_fixture_setup(fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest) -> Any:
-    outcome = yield
-    if fixturedef.argname != "tmp_path_factory" or outcome.excinfo is not None:
-        return
-    factory = outcome.get_result()
-    if factory is not getattr(request.config, "_tmp_path_factory", None):
+    # session fixture 可能在 tests/ 的 hook 範圍外建立。沿用 pytest 已配置的同一個實例。
+    factory = getattr(config, "_tmp_path_factory", None)
+    if factory is None:
         return
     # tmp_path 和 tmpdir 也透過同一個 factory 配置。只記錄本次真正配出的目錄，
     # 不為了查證呼叫 getbasetemp()，也不接受僅有相似名稱的目錄。
     original = factory.mktemp
-    case_dirs = request.config.stash[_CASE_DIRS_KEY]
+    case_dirs = config.stash[_CASE_DIRS_KEY]
 
     def mktemp(basename: str, numbered: bool = True) -> Path:
         path = original(basename, numbered=numbered)
@@ -927,7 +923,7 @@ def pytest_fixture_setup(fixturedef: pytest.FixtureDef[Any], request: pytest.Fix
         return path
 
     factory.mktemp = mktemp
-    request.addfinalizer(lambda: setattr(factory, "mktemp", original))
+    config.add_cleanup(lambda: setattr(factory, "mktemp", original))
 
 
 @pytest.hookimpl(hookwrapper=True)
