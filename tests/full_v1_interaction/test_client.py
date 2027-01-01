@@ -19,10 +19,12 @@ from services.application.threads import create_application
 from services.organization.context import ExecutionContext
 from services.publication import schedule
 from tests.full_v1.application.test_http_entrypoint import ACTOR, NOW, TENANT, app, call, managed_store, proposal
+from tests.full_v1.application.test_improvement_operations import prepare_plan
 from tests.full_v1.application.test_managed_refunds import refundable
 from tests.full_v1.application.test_merchant_connection import ACCOUNT as CONN_ACCOUNT, connection
 from tests.full_v1.application.test_merchant_rules import propose, rules, schedule_withdrawal
 from tests.full_v1.application.test_merchant_settings import configured_exports, login, merchant, verified_preferences
+from tests.full_v1.application.test_recovery_operations import recovery_trace
 from tests.full_v1.application.test_store_selection import OTHER, stores
 from tests.full_v1.application import test_traveler_complaint as complaint
 from tests.full_v1.application.test_traveler_complaint import aftercare, dispute, handling
@@ -1045,3 +1047,259 @@ def test_browser_fixture_work_status_matches_formal_keys(followup):
     actual = json.loads(subprocess.run(["node", "--input-type=module", "-e", script, BROWSER_SERVER.as_uri()],
                                        capture_output=True, text=True, timeout=30, check=True).stdout)
     _assert_same_shape(actual, formal, "work.status")
+
+
+def _support_trace(managed_store, monkeypatch, *, with_source=True):
+    from services.application import recovery
+    from tests.full_v1.application.test_merchant_connection import ACCOUNT
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+
+    config, db, users = managed_store
+    users["Bearer merchant"] = replace(users["Bearer merchant"], session_id=str(uuid4()))
+    task, work, fee_id = str(uuid4()), str(uuid4()), str(uuid4())
+    config = dict(config, threads=replace(config["threads"], authorize=lambda c, u, w, action: w == work and action == "work.trace"))
+    target = create_application(**config)
+    original = db.execute
+    snapshot = {"quote": {"inventory_source": {"account": {"id": ACCOUNT}}}} if with_source else {}
+    row = dict(id=task, work_id=work, tenant_id=TENANT, operation="booking.create", status="UNKNOWN",
+               business_key="private", request_hash="a" * 64, request_snapshot=snapshot, revision=4, kind="ACTION",
+               lease_until=None, next_run_at=None, deadline=None)
+    monkeypatch.setattr(recovery, "recovery_backlog", lambda c, tenant_id: [
+        dict(tenant_id=TENANT, work_id=work, task_id=task, operation="booking.create", status="UNKNOWN",
+             deadline=db.today.isoformat())])
+    monkeypatch.setattr(recovery, "get_execution_task", lambda c, tenant_id, task_id: row if task_id == task else None)
+    monkeypatch.setattr(recovery, "assemble_trace", lambda c, tenant_id, task_id: dict(
+        task_id=task, work_id=work, operation="booking.create", business_key="private", task_status="UNKNOWN",
+        attempt_observations=[dict(attempt_no=1, attempt_kind="DISPATCH", observation_sequence=1,
+                                   outcome="UNKNOWN", observed_at=db.today.isoformat())]) if task_id == task else None)
+
+    def sql(query, params=()):
+        if "FROM tenant WHERE organization_id IS NOT NULL" in query:
+            return _FakeResult((TENANT, config["threads"].environment))
+        if "SELECT 1 FROM store_membership m" in query:
+            return _FakeResult((1,))
+        if "FROM business_fee_charge" in query:
+            return _FakeResult(rows=[(fee_id, "WORK_COMPLETED", "9007199254740993", "TWD", "iso4217-TWD")])
+        return original(query, params)
+
+    monkeypatch.setattr(db, "execute", sql)
+    return target, db, task, work, (ACCOUNT if with_source else None)
+
+
+def _support_ticket(managed_store, monkeypatch, *, checked_at=True):
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+
+    config, db, users = managed_store
+    ticket, log, execute = str(uuid4()), [], db.execute
+    support = replace(users["Bearer merchant"], subject_kind="SUPPORT", session_id=str(uuid4()),
+                      capabilities=frozenset({"support.inspect"}))
+    users["Bearer service"] = support
+
+    def sql(query, params=()):
+        if "SELECT support_action" in query:
+            if params[0] != ticket or "EXIT" in log:
+                raise PermissionError
+            log.append(params[1])
+            stamp = db.today.isoformat() if checked_at else None
+            return _FakeResult((dict(channel="OTA", checked_at=stamp, internal="hidden"),))
+        return execute(query, params)
+
+    monkeypatch.setattr(db, "execute", sql)
+    target = create_application(**config)
+    return target, db, ticket, log
+
+
+def _reporting_period(managed_store, monkeypatch, active, *, same_currency=False):
+    from db.repository import insight_repository
+    from services.application.store import ReportingScope
+    from services.insights import FxRate
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+
+    config, db, _ = managed_store
+    stamp = datetime.fromisoformat("2026-12-29T07:00:00+00:00")
+    currency, scale = ("TWD", "partner-TWD") if same_currency else ("EUR", "iso-EUR")
+    rate = FxRate(currency, scale, "TWD", "iso-TWD", "2.5", "quoted:1", "2026-12-01T00:00:00Z",
+                  "2027-01-10T00:00:00Z" if active else db.today.isoformat())
+    reporting = {TENANT: ReportingScope(db.case, "Asia/Taipei", "TWD", "iso-TWD", (rate,))}
+    target = create_application(**dict(config, reporting=reporting))
+    data = dict(orders=[], payments=[], refunds=[], attributions=[], settlements=[], costs=[])
+    for currency, unit, amount in [("TWD", "iso-TWD", 20), (currency, scale, 31)]:
+        oid = str(uuid4())
+        data["orders"].append(dict(id=oid, created_at=stamp))
+        data["payments"].append(dict(id=str(uuid4()), order_id=oid, currency=currency, currency_scale_ref=unit,
+                                     captured_amount_minor_units=amount, created_at=stamp))
+    data["costs"].append(dict(id=str(uuid4()), order_id=oid, cost_kind="fulfillment", cost_status="INCOMPLETE",
+        amount_minor_units=None, currency=None, currency_scale_ref=None, occurred_at=stamp, outcome="FAILED",
+        manual_remediation=True, evidence={"channel": "OTA", "thread_id": "private"}))
+    orders = Mock(return_value=data)
+    work = Mock(return_value=[
+        dict(id=str(uuid4()), status="COMPLETED", created_at=t, principal={"actor_kind": "AI_AGENT"},
+             completion_record={}, has_human_reply=True, has_verified_evidence=True,
+             timing_payload=dict(external_wait_minutes=30, human_handling_minutes=3))
+        for t in (stamp, db.today)])
+    monkeypatch.setattr(insight_repository, "read_improvement_order_rows", orders)
+    monkeypatch.setattr(insight_repository, "read_improvement_work_rows", work)
+    monkeypatch.setattr(insight_repository, "read_improvement_case_rows", Mock(return_value=[]))
+    original = db.execute
+
+    def sql(query, params=()):
+        if "FROM change_proposal p" in query:
+            return _FakeResult(rows=[])
+        return original(query, params)
+
+    monkeypatch.setattr(db, "execute", sql)
+    return target, db, rate, orders, work
+
+
+@pytest.mark.parametrize("mode", ["assign", "readonly", "expired", "timeout", "advanced", "replay", "lagged"])
+def test_improvement_views(merchant, monkeypatch, mode):
+    _, db, _ = merchant
+    target = create_application(**prepare_plan(merchant, monkeypatch))
+    if mode == "readonly":
+        db.role = "OPERATOR"
+
+    earlier = None
+
+    def dispatch(token, method, path, **options):
+        nonlocal earlier
+        assert token == "merchant"
+        if method == "POST":
+            assert mode != "readonly" and path == "/v1/metrics/plan"
+            assert set(options["body"]) == {"option_id", "option_version", "objective"}
+            if mode == "expired":
+                db.access += 1
+            if mode == "replay":
+                from db.repository import insight_repository
+                prior = call(target, method, path, token=token, body=options["body"],
+                             headers={"HTTP_IDEMPOTENCY_KEY": "prior"})[1]
+                work = db.works[prior["work_id"]]
+                work["status"] = "CANCELLED"
+                insight_repository.lock_launch_idempotency.return_value = (
+                    insight_repository.record_launch_idempotency.call_args.kwargs)
+                monkeypatch.setattr(insight_repository, "read_proposal_execution_state",
+                    lambda conn, tenant_id, proposal_id: dict(work=work, proposal=db.proposals[proposal_id],
+                        authorizations=[], tasks=[], decisions=list(db.decisions.values())))
+        result = call(target, method, path, token=token, **options)
+        if mode == "lagged" and path == "/v1/metrics":
+            if not db.works:
+                earlier = result
+            elif earlier is not None:
+                stale, earlier = earlier, None
+                return stale
+        if mode == "advanced" and method == "POST":
+            assert result[1]["status"] == "WAITING_DECISION"
+            db.works[result[1]["work_id"]]["status"] = "CANCELLED"
+        return result
+
+    _run_client(dict(scenario="improvement", mode=mode, now=db.today.isoformat()), dispatch)
+    assert len(db.works) == len(db.proposals) == len(db.decisions) == int(
+        mode in ("assign", "timeout", "advanced", "replay", "lagged"))
+    if db.works:
+        assert next(iter(db.works.values()))["objective"] == "減少旅客接送疑問"
+
+
+@pytest.mark.parametrize("operation,mode,action,final", [
+    ("booking.create", "normal", "reconcile", "DONE"),
+    ("aftercare.refund", "normal", "reconcile", "WAITING"),
+    ("publication.update", "normal", "reconcile", "DONE"),
+    ("notification.send", "normal", "resend", "WAITING"),
+    ("notification.send", "lagged", "resend", "WAITING"),
+    ("notification.send", "timeout", "resend", "WAITING"),
+    ("notification.send", "unknown", "reconcile", "UNKNOWN"),
+    ("notification.send", "revoked", None, "FAILED"),
+])
+def test_original_operation_controls(connection, monkeypatch, operation, mode, action, final):
+    target, db, task, _ = recovery_trace(connection[:3], monkeypatch, operation)
+    previous = None
+    if mode == "revoked":
+        db.authorized = False
+    if mode == "unknown":
+        db.resent, db.operation["status"] = "RECONCILE", "UNKNOWN"
+
+    def dispatch(token, method, path, **options):
+        nonlocal previous
+        assert token == "merchant"
+        if method == "POST":
+            assert action and path == "/v1/support/" + action
+            assert options["body"] == {"task_id": task, "expected_revision": 4}
+        result = call(target, method, path, token=token, **options)
+        if mode == "lagged" and path == "/v1/support?task_id=" + task:
+            if not db.effects:
+                previous = result
+            elif previous is not None:
+                assert previous[1]["revision"] < result[1]["revision"]
+                stale, previous = previous, None
+                return stale
+        return result
+
+    _run_client(dict(scenario="recovery", mode=mode, action=action, final=final), dispatch)
+    assert db.effects == ([] if mode in ("revoked", "unknown") else [(action, task, db.operation["business_key"])])
+    assert len(db.audit) == int(mode != "revoked")
+
+
+@pytest.mark.parametrize("scenario", [
+    "metrics", "separate", "scale", "source-failed", "trace", "trace-no-source", "ticket", "ticket-unchecked",
+])
+def test_operational_views(managed_store, monkeypatch, scenario):
+    initial = dict(scenario=scenario)
+    if scenario in ("ticket", "ticket-unchecked"):
+        target, _, initial["ticket"], log = _support_ticket(
+            managed_store, monkeypatch, checked_at=scenario == "ticket")
+    elif scenario in ("trace", "trace-no-source"):
+        target, _, _, _, initial["account"] = _support_trace(
+            managed_store, monkeypatch, with_source=scenario == "trace")
+    else:
+        target, _, _, orders, _ = _reporting_period(managed_store, monkeypatch, scenario != "separate",
+                                                    same_currency=scenario == "scale")
+        if scenario == "source-failed":
+            orders.side_effect = TimeoutError
+        elif scenario == "metrics":
+            from db.repository import insight_repository
+
+            cases = [
+                dict(id=state, created_at=datetime.fromisoformat(stamp), channels=["OTA"],
+                     next_step={"topic": topic, "resolution_state": state})
+                for stamp, state, topic in (
+                    ("2026-12-28T16:00:00Z", "RESOLVED", "接送"),
+                    ("2026-12-31T15:59:59Z", "UNKNOWN", "接送"),
+                    ("2026-12-31T16:00:00Z", "UNRESOLVED", "區間外"),
+                )
+            ]
+            monkeypatch.setattr(insight_repository, "read_improvement_case_rows", Mock(return_value=cases))
+
+    def dispatch(token, method, path, **options):
+        assert token == ("service" if scenario in ("ticket", "ticket-unchecked") else "merchant")
+        if method == "POST":
+            assert scenario in ("ticket", "ticket-unchecked") and path == "/v1/support/inspect"
+            assert options["body"] == {"approval_id": initial["ticket"]}
+        return call(target, method, path, token=token, **options)
+
+    _run_client(initial, dispatch)
+    if scenario in ("ticket", "ticket-unchecked"):
+        assert log == ["ENTER", "INSPECT", "EXIT"]
+
+
+def test_booking_work_detail_displays_fees_and_scale(followup, monkeypatch):
+    from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
+
+    followup.work["work_type"] = "BOOKING"
+    fee_id = str(uuid4())
+    fees = [dict(id=fee_id, usage_kind="WORK_COMPLETED", amount_minor_units="9007199254740993",
+                 currency="TWD", currency_scale_ref="iso4217-TWD")]
+    base_trace = followup.app._work_trace
+    monkeypatch.setattr(followup.app, "_work_trace",
+                        lambda context, work_id, **kw: dict(base_trace(context, work_id, **kw), fees=fees))
+    original = followup.db.execute
+
+    def sql(query, params=()):
+        if "FROM escalation" in query:
+            return _FakeResult(rows=[])
+        return original(query, params)
+
+    monkeypatch.setattr(followup.db, "execute", sql)
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        return call(followup.app, method, path, token=token, **options)
+
+    _run_client(dict(scenario="booking-fees", work=WORK), dispatch)

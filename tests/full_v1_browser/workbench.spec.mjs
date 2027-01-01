@@ -8,7 +8,7 @@
 // 3. 焦點不得掉到 body，也不得停在沒有可見焦點樣式的元件。
 import { createHash } from 'node:crypto';
 import { expect, test as base } from '@playwright/test';
-import { AUDIO_STATUSES, DECISION, DENIED, ID, LONG, Scenario, UNAVAILABLE, clientFile, startServer } from './server.mjs';
+import { AUDIO_STATUSES, DECISION, DENIED, ID, LONG, Scenario, UNAVAILABLE, clientFile, clientFiles, startServer } from './server.mjs';
 
 const PAGE = '/thread-workbench.html';
 
@@ -263,8 +263,8 @@ test('SRC-01 瀏覽器載入的是 repo 內正式頁面與模組', async ({ page
   const scenario = await open();
   await expect(page.locator('#login-btn')).toBeVisible();
   expect(scenario.server.address).toBe('127.0.0.1');
-  expect(Object.keys(loaded).sort())
-    .toEqual(['application.mjs', 'forms.mjs', 'interaction.mjs', 'merchant.mjs', 'onboarding.mjs', 'thread-workbench.html', 'thread-workbench.mjs']);
+  expect(clientFiles.filter(name => name.endsWith('.html'))).toEqual(['thread-workbench.html']);
+  expect(Object.keys(loaded).sort()).toEqual(clientFiles);
   for (const [name, body] of Object.entries(loaded)) {
     const sha256 = data => createHash('sha256').update(data).digest('hex');
     expect(sha256(await body), name).toBe(sha256(clientFile(name)));

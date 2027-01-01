@@ -1364,10 +1364,213 @@ class MerchantDocumentsScenario(MerchantControlsScenario):
                 """SELECT count(*) FROM scope_event WHERE tenant_id=%s AND action='WITHDRAW' AND subject=%s""",
                 (tenant, self.target["source_id"]),
             ).fetchone()[0]
-        return dict(facts, documents=sync, ingestion=self.engine.calls, withdrawals=withdrawals,
+            return dict(facts, documents=sync, ingestion=self.engine.calls, withdrawals=withdrawals,
                     bank_events=[action for action, _, _ in bank],
                     frozen_kinds=[[item["kind"] for item in items] for _, items, _ in bank if items is not None],
                     measured=[[row["query_id"] for row in rows] for _, _, rows in bank if rows is not None])
+
+
+class OperationsScenario(Scenario):
+    """受管營運報表、改善交辦、商業決定、觀察期控制、原操作查核與支援票的 PG 16 情境。
+
+    沿用 Scenario.__init__ 釋放遷移鎖與初始化 schema，只有登入與外部渠道傳輸為替身。
+    """
+
+    def build(self, conn, voice_case, *, media=False, same_case_content=False):
+        from datetime import timedelta
+        from time import monotonic
+        from unittest.mock import Mock
+        from services.application.http import AuthenticatedContext
+        from services.application.store import ReportingScope
+        from services.application.store_selection import StoreSelection
+        from services.insights import FxRate
+        from services.onboarding.service import Onboarding
+        from services.organization.context import StoreSession
+        from tests.db.full_v1_application.test_managed_operations import _prepare_plans
+        from tests.db.full_v1_execution._helpers import make_mock_connector
+        from tests.db.full_v1_improvement.test_improvement_end_to_end import _create_order_chain
+        from tests.db.full_v1_organization.test_lifecycle import issue_ticket
+        from tests.full_v1.application.test_merchant_connection import policies
+
+        manager, north, south, login = inspect.unwrap(organization_stores)(conn, self.admin)
+        self.org, self.staff, self.north, self.south = manager.org, manager.actor, north, south
+        tenant, account = north["store"], north["account"]
+        with manager.command(manager.switch(tenant)) as ctx:
+            now = ctx.conn.execute("SELECT date_trunc('second', clock_timestamp())").fetchone()[0]
+            order_time = (now - timedelta(minutes=5)).isoformat()
+            for unit, amount in (("USD", 5), ("TWD", 10)):
+                _create_order_chain(ctx.conn, tenant_id=tenant, case_id=north["case"], currency=unit,
+                                    scale=unit + "-1", captured=amount, refunded=0, created_at=order_time)
+            ticket = issue_ticket(ctx, north, login, uid(), seconds=3600)
+        with manager.command(manager.switch(south["store"])) as ctx:
+            _create_order_chain(ctx.conn, tenant_id=south["store"], case_id=south["case"], currency="USD",
+                                scale="USD-1", captured=600, refunded=0, created_at=order_time)
+        self.support_actor, self.support_approval = ticket["actor_id"], ticket["approval_id"]
+
+        fx = FxRate("USD", "USD-1", "TWD", "TWD-1", "30", "synthetic:bank",
+                    (now - timedelta(minutes=10)).isoformat(), (now + timedelta(hours=2)).isoformat())
+        plans, _, _, _, _ = _prepare_plans(manager, north, now)
+        extend_end = (plans[0].observe_end + timedelta(days=2)).isoformat()
+        connector = make_mock_connector(tenant, account, now.isoformat())
+        self.submit_calls, self.reconcile_calls, self.lose_next_submit = [], [], False
+        raw_submit = connector.submit_publication
+        raw_reconcile = connector.reconcile
+
+        def wrapped_submit(t, business_key, *args, **kwargs):
+            self.submit_calls.append([t, business_key])
+            if self.lose_next_submit:
+                self.lose_next_submit = False
+                kwargs["simulate_response_lost"] = True
+            return raw_submit(t, business_key, *args, **kwargs)
+
+        def wrapped_reconcile(t, business_key, *args, **kwargs):
+            self.reconcile_calls.append([t, business_key])
+            return raw_reconcile(t, business_key, *args, **kwargs)
+
+        connector.submit_publication = Mock(side_effect=wrapped_submit)
+        connector.reconcile = Mock(side_effect=wrapped_reconcile)
+        self.connector = connector
+        self.store_conns = []
+        by_session, session_map = {}, {}
+        for token, actor_id, kind, caps, names in (
+            ("merchant", self.staff, "MERCHANT_USER", frozenset({"workbench:read", "workbench:write"}),
+             {tenant: "北店", south["store"]: "南店"}),
+            ("reader", self.staff, "MERCHANT_USER", frozenset({"workbench:read"}),
+             {tenant: "北店", south["store"]: "南店"}),
+            ("support", self.support_actor, "SUPPORT", frozenset({"support.inspect"}), None),
+        ):
+            ctx = AuthenticatedContext(tenant, {"actor_kind": "EMPLOYEE", "actor_id": actor_id}, kind, caps,
+                                       session_id=uid())
+            session_map[token] = ctx
+            if names is not None:
+                store_conn = self.connect()
+                self.store_conns.append(store_conn)
+                store_session = StoreSession(store_conn, organization_id=self.org, actor_id=actor_id)
+                directory = StoreSelection(ctx, store_session, store_session.switch(tenant),
+                                           directory=lambda _ctx, n=names: n, clock=monotonic)
+                by_session[ctx.session_id] = (token, directory)
+
+        sessions = StaticSessionResolver(session_map)
+
+        def entry(context):
+            found = by_session.get(context.session_id)
+            if found is None:
+                raise PermissionError
+            return found
+
+        def select_store(context, selection_id):
+            token, directory = entry(context)
+            scope = directory.select_store(context, selection_id)
+            sessions._sessions[token] = replace(context, tenant_id=scope.principal.tenant_id)
+            return scope
+
+        sessions.selected_store = lambda context: entry(context)[1].selected_store(context)
+        sessions.store_choices = lambda context: entry(context)[1].store_choices(context)
+        sessions.select_store = select_store
+        self.sessions = sessions
+
+        allowed_ops = {"work.trace", "publication.tick", "metrics.observe", "publication.update", "publication.read"}
+
+        def authorize(check_conn, context, work_id, action):
+            return (context.tenant_id == tenant and action in allowed_ops and bool(check_conn.execute(
+                "SELECT 1 FROM work WHERE tenant_id=%s AND id=%s AND case_id=%s",
+                (context.tenant_id, work_id, north["case"])).fetchone()))
+
+        report = ReportingScope(north["case"], "Asia/Taipei", "TWD", "TWD-1", (fx,),
+                                minimum_sample=8, plans=plans)
+        self.apps = {
+            actor_id: create_application(
+                sessions=self.sessions,
+                repository=PostgresWorkbenchRepository(self.connect, actor_id=actor_id),
+                threads=ThreadRuntime(self.connect, authorize, "MOCK"),
+                environment="MOCK",
+                connector=connector,
+                organization_id=self.org,
+                onboarding=Onboarding(connectors={account: connector}),
+                operation_policies=policies(tenant, account, "TEST"),
+                reporting={tenant: report},
+            )
+            for actor_id in (self.staff, self.support_actor)
+        }
+        self.ids = dict(
+            tenant=tenant, staff=self.staff, account=account, south=south["store"],
+            extend_end=extend_end, support_approval=self.support_approval,
+            checked_at=now.isoformat(),
+        )
+
+    def dispatch_improvement(self, work_id, *, store_snapshot, lost=True):
+        from datetime import datetime, timezone
+        from db.repository import billing_repository
+        from tests.db.full_v1_application.test_managed_operations import due
+
+        tenant = self.ids["tenant"]
+        self.lose_next_submit = bool(lost)
+        app = self.apps[self.staff]
+        app.run_worker("Bearer merchant", "publication", work_id=work_id, store_snapshot=store_snapshot)
+        repo = app._workbench._repo
+        task = due(repo, tenant, work_id, "publication.update")
+        fee_id = uid()
+        with repo.short_tx(tenant) as tx:
+            billing_repository.record_business_fee(
+                tx, tenant_id=tenant, fee_id=fee_id, contract_version_id=self.north["contract"],
+                business_key="result:WORK_COMPLETED:" + work_id, request_hash="a" * 64,
+                usage_kind="WORK_COMPLETED", usage_quantity=1, unit="work",
+                amount_minor_units=9007199254740993, currency="TWD", currency_scale_ref="iso4217-TWD",
+                occurred_at=datetime.now(timezone.utc).isoformat(), evidence={"ref": work_id},
+            )
+        return dict(task_id=task["id"], business_key=task["business_key"], revision=task["revision"],
+                    status=task["status"], fee_id=fee_id)
+
+    def close(self):
+        for store_conn in getattr(self, "store_conns", ()):
+            try:
+                store_conn.close()
+            except Exception:
+                pass
+        self.store_conns = []
+
+    def facts(self):
+        tenant = self.ids["tenant"]
+        with psycopg.connect(self.admin) as conn:
+            def rows(query, *args):
+                return [list(row) for row in conn.execute(query, args).fetchall()]
+
+            works = rows(
+                "SELECT id::text, work_type, status, objective FROM work WHERE tenant_id=%s ORDER BY created_at, id",
+                tenant,
+            )
+            tasks = rows(
+                """SELECT id::text, work_id::text, operation, status, business_key, revision
+                   FROM execution_task WHERE tenant_id=%s AND kind='ACTION' ORDER BY id""",
+                tenant,
+            )
+            attempts = rows(
+                """SELECT t.id::text, a.attempt_no, a.attempt_kind
+                   FROM execution_attempt a JOIN execution_task t
+                     ON (t.tenant_id, t.id)=(a.tenant_id, a.task_id)
+                   WHERE a.tenant_id=%s ORDER BY t.id, a.attempt_no""",
+                tenant,
+            )
+            fees = rows(
+                """SELECT id::text, usage_kind, amount_minor_units::text, currency, currency_scale_ref
+                   FROM business_fee_charge WHERE tenant_id=%s ORDER BY id""",
+                tenant,
+            )
+            support_audit = [row[0] for row in conn.execute(
+                "SELECT action FROM scope_event WHERE tenant_id=%s AND subject=%s ORDER BY seq",
+                (tenant, self.support_approval),
+            ).fetchall()]
+        return dict(
+            operations=True,
+            submit_calls=list(self.submit_calls),
+            reconcile_calls=list(self.reconcile_calls),
+            works=works,
+            tasks=tasks,
+            attempts=attempts,
+            fees=fees,
+            support_audit=support_audit,
+            fingerprint=tenant_tables(self.admin, [tenant, self.south["store"]]),
+        )
 
 
 class Server(ThreadingMixIn, WSGIServer):
@@ -1389,7 +1592,7 @@ COMMANDS = ("cut", "switch_running_work", "together", "pbx", "disconnect_voice",
             "authorize_event", "revoke_event_content", "try_stale_ai_turn",
             "authorize_traveler_event", "revoke_traveler_event", "revoke_traveler_identity",
             "dispatch_booking", "settle_payment", "refund_trial", "dispatch_refund", "deliver_refund",
-            "rebind_connection", "restore_connection_binding")
+            "rebind_connection", "restore_connection_binding", "dispatch_improvement")
 
 
 def main():
@@ -1404,7 +1607,8 @@ def main():
                 name = command.pop("op")
                 if name == "open":
                     kind = dict(thread=Scenario, decisions=DecisionScenario, journey=JourneyScenario,
-                                merchant=MerchantControlsScenario, documents=MerchantDocumentsScenario)[command.pop("kind", "thread")]
+                                merchant=MerchantControlsScenario, documents=MerchantDocumentsScenario,
+                                operations=OperationsScenario)[command.pop("kind", "thread")]
                     scenario = kind(**command)
                     server = Server(("127.0.0.1", 0), Handler)
                     server.set_app(scenario)

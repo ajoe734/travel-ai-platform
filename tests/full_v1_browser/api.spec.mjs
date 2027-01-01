@@ -9,7 +9,7 @@ import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { expect, test as base } from '@playwright/test';
-import { DECISION, ID, Scenario, clientFile, startServer } from './server.mjs';
+import { DECISION, ID, Scenario, clientFile, clientFiles, startServer } from './server.mjs';
 
 const HOST = fileURLToPath(new URL('./api_server.py', import.meta.url));
 const RUN_FULL_V1 = fileURLToPath(new URL('../../scripts/run_full_v1.py', import.meta.url));
@@ -93,6 +93,15 @@ const test = base.extend({
     for (const host of hosts) {
       // 每個案例結束時的資料庫紀錄留在結果檔，摘要由工作流程列出。
       const { fingerprint, ...facts } = await host.facts();
+      if (facts.operations) {
+        testInfo.annotations.push({ type: 'database', description: `改善工作 ${facts.works.length}、` +
+          `派送 ${facts.submit_calls.length}、查核 ${facts.reconcile_calls.length}、` +
+          `計費 ${facts.fees.length}、支援稽核 ${facts.support_audit.join('→')}` });
+        await testInfo.attach('operations.json', { body: JSON.stringify(facts, null, 1), contentType: 'application/json' });
+        const log = await host.close();
+        if (log.trim()) await testInfo.attach('api_server.log', { body: log, contentType: 'text/plain' });
+        continue;
+      }
       if (facts.merchant_controls) {
         testInfo.annotations.push({ type: 'database', description: `成員 ${facts.members.length}、` +
           `發布 ${JSON.stringify(facts.channel_access)}、核准 ${facts.approvals.length}、` +
@@ -231,6 +240,213 @@ async function decisions({ open, signIn }) {
   await user.page.click('#open-decisions-btn');
   await expect(user.page.locator('#decisions-list li')).toHaveCount(2);
   return { host, user };
+}
+
+async function operationsFlow({ open, signIn }, { touch = false, narrowKeyboard = false } = {}) {
+  const host = await open({ kind: 'operations' });
+  const user = await signIn(host, 'merchant');
+  const { page, sent, posts } = user;
+  if (narrowKeyboard) await page.setViewportSize({ width: 320, height: 568 });
+  if (touch) await watchTouch(page);
+  const narrow = touch || narrowKeyboard;
+  const press = (u, id, action) => touch ? (action ? tapRapidly(u, id, action) : tap(u.page, id)) : u.page.locator('#' + id).press('Enter');
+  const input = async (u, id, value) => {
+    await u.page.locator('#' + id).fill('');
+    if (touch) await type(u.page, id, value);
+    else {
+      await u.page.locator('#' + id).focus();
+      await u.page.keyboard.insertText(value);
+      await expect(u.page.locator('#' + id)).toHaveValue(value);
+    }
+  };
+  const check = async (p, id) => {
+    if (touch) await p.tap('#' + id);
+    else await p.locator('#' + id).press('Space');
+    await expect(p.locator('#' + id)).toBeChecked();
+  };
+  const verifyWidth = async () => {
+    if (narrow) expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  };
+  const latestSnapshot = async log => (await log.filter(c => c.path === '/v1/context' && c.status === 200).at(-1).response.json()).store_snapshot;
+
+  // 1. UI-13 經營總覽：四面向、原幣分列、有效匯率換算與期間重讀
+  await input(user, 'login-owner', 'merchant');
+  await press(user, 'login-btn');
+  await expect(page.locator('#open-metrics-btn')).toBeVisible();
+  const snap = await latestSnapshot(sent);
+  await press(user, 'open-metrics-btn');
+  await expect(page.locator('#store-heading')).toHaveText('經營總覽');
+  for (const name of ['營收', '獲利', '營運', '顧客']) {
+    await expect(page.locator('#threadApp h3').filter({ hasText: new RegExp('^' + name + '\\s') })).toHaveCount(1);
+  }
+  for (const text of ['5 USD', '10 TWD', '換算合計　160 TWD', '獲利　資料不完整', '最低樣本 8',
+    '不能據此判定因果', '已知成本貢獻可能下降', '工作量也可能增加']) {
+    await expect(app(page)).toContainText(text);
+  }
+  expect(await app(page).innerHTML()).not.toContain(host.south);
+  await verifyWidth();
+  const from = await page.locator('#report-start').inputValue();
+  const to = await page.locator('#report-end').inputValue();
+  const [period] = await Promise.all([
+    page.waitForResponse(r => r.url() === `${host.url}/v1/metrics?start=${from}&end=${to}`),
+    press(user, 'report-period-btn'),
+  ]);
+  expect(period.status()).toBe(200);
+  expect(period.request().headers()['x-store-snapshot']).toBe(snap);
+
+  // 2. UI-14 比較與交辦：持續授權（clarify）與商業決定（extend），皆不回傳 nonce
+  await input(user, 'goal-clarify', '標示集合處');
+  await press(user, 'plan-clarify', 'plan');
+  await expect.poll(() => posts('plan').filter(c => c.status).length).toBe(1);
+  await expect(app(page)).toContainText('已交辦改善工作');
+  const clarifyCall = only(posts('plan'));
+  expect(clarifyCall.status).toBe(200);
+  expect(clarifyCall.key).toMatch(UUID);
+  expect(clarifyCall.request.headers()['x-store-snapshot']).toBe(snap);
+  const clarifyReceipt = await clarifyCall.response.json();
+  expect(clarifyReceipt).toMatchObject({ mode: 'POLICY_AUTHORIZED', status: 'RUNNING', replayed: false });
+  expect(JSON.stringify(clarifyReceipt)).not.toContain('nonce');
+  await expect(app(page)).toContainText(clarifyReceipt.work_id);
+
+  await input(user, 'goal-extend', '增加接送點');
+  await press(user, 'plan-extend');
+  await expect.poll(() => posts('plan').filter(c => c.status).length).toBe(2);
+  await expect(app(page)).toContainText('仍待決定，改變商業承諾');
+  const planCalls = posts('plan');
+  expect(planCalls).toHaveLength(2);
+  const extendCall = planCalls[1];
+  expect(extendCall.status).toBe(200);
+  expect(extendCall.key).toMatch(UUID);
+  const extendReceipt = await extendCall.response.json();
+  expect(extendReceipt).toMatchObject({ mode: 'REQUIRES_DECISION', status: 'WAITING_DECISION', replayed: false });
+  expect(JSON.stringify(extendReceipt)).not.toContain('nonce');
+  await verifyWidth();
+
+  // 3. UI-14/15 改善商業決定：開啟 extend 原工作 → request-decision → 核准送出
+  await press(user, 'open-work-' + extendReceipt.work_id);
+  await expect(app(page)).toContainText('營運改善決定');
+  await expect(page.locator('#back-btn')).toHaveText('返回經營總覽');
+  await verifyWidth();
+  await press(user, 'request-decision-btn');
+  await expect(page.locator('#submit-btn')).toBeVisible();
+  await check(page, 'decision-option-0');
+  await press(user, 'submit-btn', 'submit');
+  await expect(app(page)).toContainText('執行中');
+  const decisionSubmit = only(posts('submit'));
+  expect(decisionSubmit.status).toBe(200);
+  expect(decisionSubmit.key).toMatch(UUID);
+  expect(decisionSubmit.request.headers()['x-approval-nonce']).toBeTruthy();
+  await press(user, 'back-btn');
+  await expect(page.locator('#store-heading')).toHaveText('經營總覽');
+  await press(user, 'back-btn');
+  await expect(page.locator('#open-support-btn')).toBeVisible();
+  if (!touch) await expect(page.locator('#open-metrics-btn')).toBeFocused();
+
+  // 4. UI-22 原操作查核：模擬失聯產生 UNKNOWN 任務與大整數原幣計費，核對來源與費用保留不變
+  const dispatched = await host.send('dispatch_improvement', {
+    work_id: clarifyReceipt.work_id, store_snapshot: snap, lost: true,
+  });
+  expect(dispatched.status).toBe('UNKNOWN');
+  const beforeReconcileFees = (await host.facts()).fees;
+  const [queue] = await Promise.all([
+    page.waitForResponse(r => r.url() === host.url + '/v1/support'),
+    press(user, 'open-support-btn'),
+  ]);
+  expect(queue.status()).toBe(200);
+  await expect(page.locator('#store-heading')).toHaveText('維運與查核');
+  await expect(app(page)).toContainText('發布變更　結果未知，先查核原操作');
+  await verifyWidth();
+  const [detailResp] = await Promise.all([
+    page.waitForResponse(r => r.url() === `${host.url}/v1/support?task_id=${dispatched.task_id}`),
+    press(user, 'trace-' + dispatched.task_id),
+  ]);
+  expect(detailResp.status()).toBe(200);
+  await expect(app(page)).toContainText(`原來源帳號　${host.account}　環境　模擬環境`);
+  await expect(app(page)).toContainText('WORK_COMPLETED　9007199254740993 TWD（最小單位）　iso4217-TWD');
+  await expect(app(page)).toContainText('第 1 次　送出');
+  await expect(page.locator('[data-act="resend"]')).toHaveCount(0);
+  await verifyWidth();
+
+  await press(user, 'reconcile-' + dispatched.task_id, 'reconcile');
+  await expect.poll(() => posts('reconcile').filter(c => c.status).length).toBe(1);
+  await expect(app(page)).toContainText('已查回原操作');
+  const recCall = only(posts('reconcile'));
+  expect(recCall.status).toBe(200);
+  expect(recCall.key).toMatch(UUID);
+  expect(recCall.body).toEqual({ task_id: dispatched.task_id, expected_revision: dispatched.revision });
+  await expect(app(page)).toContainText('已受理，等待外部處理');
+  await expect(app(page)).toContainText('第 2 次　查回');
+  await expect(app(page)).toContainText(`原來源帳號　${host.account}　環境　模擬環境`);
+  await expect(app(page)).toContainText('WORK_COMPLETED　9007199254740993 TWD（最小單位）　iso4217-TWD');
+  await expect(page.locator('[data-act="reconcile"], [data-act="resend"]')).toHaveCount(0);
+  await verifyWidth();
+  expect((await host.facts()).fees).toEqual(beforeReconcileFees);
+
+  // 5. UI-15 同一 Work 查成果與調整觀察（EXTEND → STOP）
+  await press(user, 'open-work-' + clarifyReceipt.work_id);
+  await expect(page.locator('#work-heading')).toBeVisible();
+  await expect(page.locator('#back-btn')).toHaveText('返回操作查核');
+  await expect(app(page)).toContainText('WORK_COMPLETED　9007199254740993 TWD（最小單位）　iso4217-TWD');
+  await expect(app(page)).toContainText('尚未開始觀察');
+  await verifyWidth();
+  const proposalId = clarifyReceipt.proposal_id;
+  await page.selectOption('#observe-action-' + proposalId, 'EXTEND');
+  await page.fill('#observe-end-' + proposalId, host.extend_end);
+  await press(user, 'observe-' + proposalId, 'observe');
+  await expect(app(page)).toContainText('兩期天數不同，無法直接比較');
+  await page.selectOption('#observe-action-' + proposalId, 'STOP');
+  await press(user, 'observe-' + proposalId);
+  await expect(app(page)).toContainText('已停止追蹤');
+  await expect(app(page)).toContainText('追蹤已停止，已生效的渠道變更與原交易仍保留');
+  const observeCalls = posts('observe');
+  expect(observeCalls.map(c => [c.status, c.body.sequence, c.body.control])).toEqual([
+    [200, 0, 'EXTEND'], [200, 1, 'STOP'],
+  ]);
+  expect(observeCalls.every(c => UUID.test(c.key) && c.body.work_id === clarifyReceipt.work_id)).toBe(true);
+  await verifyWidth();
+
+  // 6. UI-22 單次支援票（SUPPORT）
+  const supportUser = await signIn(host, 'support');
+  if (narrowKeyboard) await supportUser.page.setViewportSize({ width: 320, height: 568 });
+  if (touch) await watchTouch(supportUser.page);
+  await input(supportUser, 'login-owner', 'support');
+  await press(supportUser, 'login-btn');
+  await input(supportUser, 'approval-id', host.support_approval);
+  await press(supportUser, 'inspect-btn', 'inspect');
+  await expect.poll(() => supportUser.posts('inspect').filter(c => c.status).length).toBe(1);
+  await expect(app(supportUser.page)).toContainText('查閱已結束。渠道 OTA');
+  await expect(app(supportUser.page)).not.toContainText('尚無查核紀錄');
+  const inspectCall = only(supportUser.posts('inspect'));
+  expect(inspectCall.status).toBe(200);
+  const inspectReceipt = await inspectCall.response.json();
+  expect(inspectReceipt.checked_at).not.toBeNull();
+  expect(inspectReceipt).toEqual({ channel: 'OTA', checked_at: host.checked_at });
+  const checkedTime = supportUser.page.locator('#threadApp p[role="status"] time');
+  await expect(checkedTime).toHaveAttribute('datetime', host.checked_at);
+  const expectedTimeText = await supportUser.page.evaluate(
+    value => new Date(value).toLocaleString('zh-TW', {
+      year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short',
+    }),
+    host.checked_at,
+  );
+  await expect(checkedTime).toHaveText(expectedTimeText);
+  expect(await app(supportUser.page).innerHTML()).not.toContain(host.support_approval);
+  if (narrow) expect(await supportUser.page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
+  expect(supportUser.sent.map(c => [c.method, c.path, c.status])).toEqual([
+    ['GET', '/v1/context', 200], ['POST', '/v1/support/inspect', 200],
+  ]);
+
+  // 7. PostgreSQL 16 事實核對：原操作只派送一次、查核同鍵、費用不變、支援稽核完整
+  const facts = await host.facts();
+  expect(facts.submit_calls).toEqual([[host.tenant, dispatched.business_key]]);
+  expect(facts.reconcile_calls).toEqual([[host.tenant, dispatched.business_key]]);
+  expect(facts.attempts.filter(r => r[0] === dispatched.task_id).map(r => r[2])).toEqual(['DISPATCH', 'RECONCILE']);
+  expect(facts.fees).toEqual(beforeReconcileFees);
+  expect(facts.fees.filter(r => r[0] === dispatched.fee_id)).toEqual([
+    [dispatched.fee_id, 'WORK_COMPLETED', '9007199254740993', 'TWD', 'iso4217-TWD'],
+  ]);
+  expect(facts.support_audit).toEqual(['AUTHORIZE', 'ENTER', 'INSPECT', 'EXIT']);
 }
 
 async function openDecision({ page }, host, kind) {
@@ -652,7 +868,7 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   expect(host.address).toBe('127.0.0.1');
   expect(await host.send('database')).toEqual({ login: 'eng02_test_app_user', role: 'app_role', member: true,
     privileged: false, version: 16 });
-  for (const name of ['application.mjs', 'forms.mjs', 'interaction.mjs', 'merchant.mjs', 'onboarding.mjs', 'thread-workbench.html', 'thread-workbench.mjs']) {
+  for (const name of clientFiles) {
     const served = await page.evaluate(async path => (await fetch(path)).text(), `/${name}`);
     const sha256 = data => createHash('sha256').update(data).digest('hex');
     expect(sha256(served), name).toBe(sha256(clientFile(name)));
@@ -808,6 +1024,10 @@ test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決
     expect(await shop.send('finish_refund')).toBe(200);
     expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
   });
+  await test.step('受管營運報表、方案交辦、改善決定、觀察期控制、原操作查核與支援票（桌面鍵盤）',
+    () => operationsFlow({ open, signIn }));
+  await test.step('受管營運工作台窄屏 320px 鍵盤流程',
+    () => operationsFlow({ open, signIn }, { narrowKeyboard: true }));
 
   await test.step('同一案件接手前後實讀文字、AI 回覆與語音改口逐字稿及錄音、斷線接回、轉接未接、停舊 AI、交還與撤權', async () => {
     const same = await open({ voice_case: 'same', same_case_content: true });
@@ -2794,6 +3014,8 @@ test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決
     expect(await shop.send('finish_refund')).toBe(200);
     expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
   });
+  await test.step('受管營運報表、方案交辦、改善決定、觀察期控制、原操作查核與支援票（320px 觸控）',
+    () => operationsFlow({ open, signIn }, { touch: true }));
 
   await test.step('訂位決策換成相同內容的第二版', async () => {
     const shop = await open({ kind: 'decisions' });

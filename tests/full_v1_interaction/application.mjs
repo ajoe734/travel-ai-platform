@@ -1275,6 +1275,222 @@ async function exerciseUnindexedWithdrawLost({ index_state }) {
   assert.ok(posts[2].args.expected_version);
 }
 
+async function exerciseImprovement({ mode, now }) {
+  Date.now = () => Date.parse(now);
+  const x = environment();
+  const fetch = session('merchant');
+  const { ui } = mount(x.doc, async (path, options) => {
+    const response = await fetch(path, options);
+    if (mode === 'timeout' && path === '/v1/metrics/plan' && sent.filter(row => row.path === path).length === 1) {
+      throw new Error('已受理，回覆中斷');
+    }
+    return response;
+  });
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  await x.click('open-store-view', 'metrics');
+  for (const part of ['標示既有集合處', '增加一處接送', '已知成本貢獻可能下降', '工作量也可能增加',
+    '需共用導遊工時', '人工成本待核', '旅客會看到新的接送資訊', '最低樣本 12']) assert.ok(html().includes(part), part);
+  const option = ui.state.data.options[1];
+  const objective = '減少旅客接送疑問';
+  const body = { option_id: option.option_id, option_version: option.option_version, objective };
+  if (mode === 'readonly') {
+    assert.doesNotMatch(html(), /data-act="plan"/);
+    await assert.rejects(ui.submit(ui.state.token, 'plan', body));
+    assert.equal(sent.length, 2);
+    return;
+  }
+  x.input('goal-' + option.option_id, objective);
+  await x.click('back');
+  await x.click('open-store-view', 'metrics');
+  assert.equal(x.e('goal-' + option.option_id).value, objective);
+  await Promise.all([x.click('plan', option.option_id), x.click('plan', option.option_id)]);
+  const submitted = () => sent.filter(call => call.path === '/v1/metrics/plan');
+  assert.equal(submitted().length, 1);
+  assert.deepEqual(JSON.parse(submitted()[0].body), body);
+  assert.ok(submitted()[0].headers['Idempotency-Key']);
+  if (mode === 'expired') {
+    assert.equal(ui.state.phase, 'ERROR');
+    assert.doesNotMatch(html(), /已交辦改善工作/);
+    return;
+  }
+  if (mode === 'lagged') {
+    assert.match(html(), /清單尚未查到這筆工作/);
+    assert.doesNotMatch(html(), /data-act="plan"|resend-store/);
+    await assert.rejects(ui.submit(ui.state.token, 'plan', body));
+    await x.click('recheck');
+    assert.equal(submitted().length, 1);
+    assert.match(html(), /data-act="plan"/);
+  }
+  if (mode === 'timeout') {
+    assert.match(html(), /結果未知/);
+    assert.doesNotMatch(html(), /已交辦改善工作/);
+    await x.click('resend-store');
+    assert.deepEqual(submitted()[0], submitted()[1]);
+  }
+  assert.equal(sent.at(-1).path, '/v1/metrics');
+  assert.match(html(), ['timeout', 'replay'].includes(mode) ? /已查回原工作/ : /已交辦改善工作/);
+  if (mode === 'advanced' || mode === 'replay') {
+    assert.match(html(), /已取消/);
+    assert.doesNotMatch(html(), /仍待決定/);
+  } else assert.match(html(), /仍待決定，改變商業承諾/);
+  assert.equal(ui.state.data.improvements.length, 1);
+  assert.equal(ui.state.data.improvements[0].objective, objective);
+  assert.equal(x.e('goal-' + option.option_id).value, option.title);
+  assert.ok(html().includes('open-work-' + ui.state.data.improvements[0].work_id));
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), /unpublished|approval_nonce/);
+}
+
+async function exerciseRecovery({ mode, action, final }) {
+  const x = environment();
+  const fetch = session('merchant');
+  const { ui } = mount(x.doc, async (path, options) => {
+    const response = await fetch(path, options);
+    if (mode === 'timeout' && options.method === 'POST') throw new Error('回覆中斷');
+    return response;
+  });
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  await x.click('open-store-view', 'support');
+  const [row] = ui.state.data.items;
+  await x.click('trace-operation', row.task_id);
+  assert.equal(ui.state.data.revision, 4);
+  assert.deepEqual(ui.state.actions, action ? [action] : []);
+  assert.ok(ui.state.data.source?.account_id && ui.state.data.source?.environment);
+  const beforeSource = structuredClone(ui.state.data.source);
+  const envLabel = { SANDBOX: '測試環境', MOCK: '模擬環境', PRODUCTION: '正式環境' }[beforeSource.environment];
+  assert.ok(html().includes(`原來源帳號　${beforeSource.account_id}　環境　${envLabel}`), html());
+  const beforeFees = structuredClone(ui.state.data.fees);
+  assert.equal(beforeFees.length, 1);
+  assert.match(html(), /本工作計費紀錄[\s\S]*WORK_COMPLETED　9007199254740993 JPY（最小單位）　iso4217-JPY/);
+  assert.doesNotMatch(html() + JSON.stringify(ui.state), /business_key|private|notification.send:|booking.create:/);
+  if (action) {
+    await Promise.all([x.click(action, row.task_id), x.click(action, row.task_id)]);
+    const post = sent.filter(call => call.method === 'POST');
+    assert.equal(post.length, 1);
+    assert.equal(post[0].path, '/v1/support/' + action);
+    assert.ok(post[0].headers['Idempotency-Key']);
+    assert.deepEqual(JSON.parse(post[0].body), { task_id: row.task_id, expected_revision: 4 });
+  }
+  if (mode === 'lagged') {
+    assert.equal(ui.state.phase, 'ERROR');
+    assert.match(html(), /最新紀錄尚未讀回/);
+    assert.doesNotMatch(html(), /已查回原操作|data-act="resend"|resend-store/);
+    await x.click('recheck');
+    assert.equal(sent.filter(call => call.method === 'POST').length, 1);
+  }
+  assert.equal(sent.at(-1).path, '/v1/support?task_id=' + row.task_id);
+  assert.equal(ui.state.data.status, final);
+  assert.deepEqual(ui.state.data.fees, beforeFees);
+  assert.deepEqual(ui.state.data.source, beforeSource);
+  assert.ok(html().includes(`原來源帳號　${beforeSource.account_id}　環境　${envLabel}`));
+  assert.match(html(), /WORK_COMPLETED　9007199254740993 JPY（最小單位）　iso4217-JPY/);
+  assert.doesNotMatch(html(), /data-act="resend"|data-act="resend-store"/);
+  if (mode === 'timeout') assert.match(html(), /無法從最新狀態判定/);
+  if (mode === 'unknown') assert.match(html(), /結果未知/);
+  if (mode === 'revoked') assert.equal(sent.filter(call => call.method === 'POST').length, 0);
+}
+
+async function exerciseOperations({ scenario, ticket, account }) {
+  const x = environment();
+  const { ui } = mount(x.doc, session(ticket ? 'service' : 'merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', ticket ? 'support' : 'staff');
+  await x.click('login');
+  if (ticket) {
+    assert.doesNotMatch(html(), /open-store-view|open-thread|switch-store|open-works/);
+    x.input('approval-id', ticket);
+    await Promise.all([x.click('inspect'), x.click('inspect')]);
+    assert.match(html(), /查閱已結束。渠道 OTA/);
+    if (scenario === 'ticket-unchecked') assert.match(html(), /尚無查核紀錄/);
+    assert.ok(!(html() + JSON.stringify(ui.state)).includes(ticket));
+    assert.doesNotMatch(html(), /hidden|inspect-btn|approval-id|Invalid Date/);
+    assert.deepEqual(sent.map(r => r.path), ['/v1/context', '/v1/support/inspect']);
+  } else if (scenario === 'trace' || scenario === 'trace-no-source') {
+    await x.click('open-store-view', 'support');
+    const [row] = ui.state.data.items;
+    assert.match(html(), /建立訂位　結果未知，先查核原操作/);
+    await x.click('trace-operation', row.task_id);
+    assert.equal(sent.at(-1).path, '/v1/support?task_id=' + row.task_id);
+    assert.equal(ui.state.data.work_id, row.work_id);
+    assert.match(html(), /第 1 次　送出　結果未知/);
+    if (scenario === 'trace') {
+      assert.equal(ui.state.data.source.account_id, account);
+      assert.match(html(), new RegExp(`原來源帳號　${account}　環境　`));
+    } else {
+      assert.equal(ui.state.data.source, null);
+      assert.match(html(), /原來源帳號　待查/);
+    }
+    assert.match(html(), /本工作計費紀錄[\s\S]*WORK_COMPLETED　9007199254740993 TWD（最小單位）　iso4217-TWD/);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /private|business_key/);
+    await x.click('back');
+    assert.ok(x.e('trace-' + row.task_id).focused);
+  } else {
+    await x.click('open-store-view', 'metrics');
+    x.input('report-start', '2026-12-29');
+    x.input('report-end', '2027-01-01');
+    await x.click('report-period');
+    assert.equal(sent.at(-1).path, '/v1/metrics?start=2026-12-29&end=2027-01-01');
+    assert.equal(ui.state.phase, 'PARTIAL');
+    if (scenario === 'source-failed') {
+      assert.match(html(), /營收　來源讀取失敗/);
+      assert.match(html(), /來源　platform:billing　db-v1　failed/);
+      assert.doesNotMatch(html(), /分母為訂單 0|換算合計/);
+      assert.match(html(), /人工處理 3 分鐘/);
+      return;
+    }
+    const currency = scenario === 'scale' ? 'TWD' : 'EUR';
+    const scale = scenario === 'scale' ? 'partner-TWD' : 'iso-EUR';
+    for (const text of ['Asia/Taipei', '31 ' + currency, '20 TWD', '缺少成本紀錄 1 筆', '人工補救 1',
+      '人工處理 3 分鐘', '等待外部回覆 30 分鐘', '釋出時間（分鐘）　缺資料']) assert.ok(html().includes(text), text);
+    assert.doesNotMatch(html() + JSON.stringify(ui.state), /private|thread_id/);
+    assert.ok(html().includes(scale + '　訂單 1 筆'));
+    assert.ok(html().includes('iso-TWD　訂單 1 筆'));
+    // 兩組訂單都缺履約成本，但帳本只有其中一組有未計價紀錄。
+    assert.equal(html().split('履約成本缺漏 1 筆').length - 1, 2);
+    assert.match(html(), /依訂單日/);
+    assert.match(html(), /人工回覆 1/);
+    assert.match(html(), /人工處理 3 分鐘（涵蓋 1 \/ 1 件）/);
+    if (scenario === 'metrics') {
+      assert.match(html(), /來源　platform:case　db-v1　ok/);
+      assert.match(html(), /分母為結果已知的案件 1/);
+      assert.match(html(), /全部案件 2 件　結果未知 1 件/);
+      assert.match(html(), /主題　接送 2 \/ 2/);
+      assert.match(html(), /渠道　OTA 2 \/ 2/);
+      assert.doesNotMatch(html(), /區間外/);
+      assert.match(html(), /查詢版本 improvement-v1　去重版本 store-verified-order-work-case-v1/);
+      assert.match(html(), /查詢版本 improvement-v2　去重版本 store-verified-order-work-case-v2/);
+    }
+    if (scenario === 'metrics' || scenario === 'scale') {
+      assert.match(html(), /換算合計　98 TWD/);
+      assert.ok(html().includes('匯率　' + currency + '（' + scale + '） → TWD（iso-TWD）　2.5'));
+      assert.match(html(), /生效於 <time datetime="2026-12-01T00:00:00Z"/);
+      assert.match(html(), /有效至 <time datetime="2027-01-10T00:00:00Z"/);
+      assert.match(html(), /quoted:1/);
+    } else {
+      assert.match(html(), /依幣別與量尺分列/);
+      assert.match(html(), /缺少有效匯率　EUR（iso-EUR） → TWD（iso-TWD）/);
+      assert.doesNotMatch(html(), /換算合計/);
+    }
+    await x.click('back');
+    assert.ok(x.e('open-metrics-btn').focused);
+  }
+}
+
+async function exerciseBookingFees({ work }) {
+  const x = environment();
+  const { ui } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  await x.click('open-works');
+  await x.click('open-work', work);
+  assert.equal(sent.at(-1).path, `/v1/workbench/works/${work}/status`);
+  assert.match(html(), /本工作計費紀錄[\s\S]*WORK_COMPLETED　9007199254740993 TWD（最小單位）　iso4217-TWD/);
+}
+
 try {
   const initial = await receive();
   if (initial.scenario === 'store-switch') await exerciseStoreSwitch(initial);
@@ -1289,6 +1505,10 @@ try {
   else if (initial.scenario === 'rules-overlap') await exerciseRulesOverlap(initial);
   else if (initial.scenario === 'rules-conflict') await exerciseRulesConflict(initial);
   else if (initial.scenario === 'merchant-switch-revoke') await exerciseMerchantSwitchRevoke(initial);
+  else if (initial.scenario === 'improvement') await exerciseImprovement(initial);
+  else if (initial.scenario === 'recovery') await exerciseRecovery(initial);
+  else if (initial.scenario === 'booking-fees') await exerciseBookingFees(initial);
+  else if (['metrics', 'separate', 'scale', 'source-failed', 'trace', 'trace-no-source', 'ticket', 'ticket-unchecked'].includes(initial.scenario)) await exerciseOperations(initial);
   else if (['settings', 'rules'].includes(initial.scenario)) await exerciseStoreControls(initial);
   else if (initial.scenario === 'traveler-verify') await exerciseTravelerVerify(initial);
   else if (initial.scenario === 'traveler-verify-interrupted') await exerciseTravelerVerifyInterrupted(initial);

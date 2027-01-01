@@ -23,10 +23,14 @@ import { application, availableView, revisionCard, transferable, WORK_SEARCH } f
 import {
   DOCUMENT_ACTIONS, TRAVELER_MESSAGE_ACTIONS,
   activeMember, canMarkNotification, canReopen, complaintAction, currentQuote, identifier,
-  reportReference, scheduleCommands, storeChangeAllowed, text, travelerMessageAction, validate,
+  reportReference, scheduleCommands, storeChangeAllowed, supportSession, text, travelerMessageAction, validate,
 } from './forms.mjs';
 import { MEMBER_ROLE, STORE_CONFIRM as MERCHANT_CONFIRM, renderMembers, renderConnections, renderRules } from './merchant.mjs';
 import { onboardingChange, renderOnboarding } from './onboarding.mjs';
+import {
+  ATTEMPT_KIND, ENVIRONMENT, OUTCOME, RECOVERY_ACTION, TASK_OPERATION, TASK_STATUS,
+  improvementTerms, renderFees, renderImprovementResults, renderMetrics, renderSupport, renderSupportSession, reportPeriod,
+} from './operations.mjs';
 import { Interaction, isWorkLease } from './interaction.mjs';
 
 const esc = v => String(v ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -587,19 +591,7 @@ function workStatus(work) {
   return WORK_STATUS[work.status] ?? work.status;
 }
 
-const TASK_STATUS = {
-  NEW: '尚未開始', VALIDATING: '檢查中', READY: '待執行', EXECUTING: '執行中', WAITING: '已受理，等待外部處理',
-  VERIFYING: '驗證中', UNKNOWN: '結果未知，先查核原操作', DONE: '已核對', FAILED: '未成功',
-  CANCELLED: '已取消', PARTIAL: '部分完成',
-};
-const TASK_OPERATION = {
-  'publication.update': '發布變更', 'publication.read': '查核發布', 'notification.send': '派送通知',
-  'booking.create': '建立訂位', 'booking.cancel': '取消訂位', 'refund.create': '原路退款',
-};
-const ATTEMPT_KIND = { DISPATCH: '送出', RECONCILE: '查回', VERIFY: '驗證' };
-const OUTCOME = { SUCCEEDED: '成功', FAILED: '未成功', UNKNOWN: '結果未知', PENDING: '已受理，等待外部處理' };
 const ACTOR = { AI_AGENT: '助理', EMPLOYEE: '商家人員', HUMAN_MERCHANT: '商家人員', SYSTEM: '系統', CUSTOMER: '旅客', PARTNER: '合作渠道' };
-const ENVIRONMENT = { SANDBOX: '測試環境', MOCK: '模擬環境', PRODUCTION: '正式環境' };
 const actorLabel = actor => esc(ACTOR[actor?.actor_kind] ?? actor?.actor_kind ?? '尚未指定');
 
 function channelProgress(data) {
@@ -900,18 +892,19 @@ function renderProposal(state) {
 
 function renderRevisionDecision(d, canSubmit, canReview = false) {
   const p = d.display_payload;
+  const improvement = d.decision_type === 'IMPROVEMENT_COMMERCIAL_DECISION';
   const expired = d.status === 'PENDING' && Date.parse(d.expires_at) <= Date.now();
   return `
   <section class="card">
-    <h3>服務變更決定</h3>
+    <h3>${improvement ? '營運改善決定' : '服務變更決定'}</h3>
     <p>${esc(DECISION_STATUS[expired ? 'EXPIRED' : d.status] ?? d.status)}</p>
     <dl>
-      <dt>發布內容</dt><dd>${esc(p.content)}</dd>
+      ${improvement ? improvementTerms(p, esc) : `<dt>發布內容</dt><dd>${esc(p.content)}</dd>
+      <dt>素材</dt><dd>${p.asset_waived ? '本次不使用素材' : esc(p.asset_ref)}</dd>`}
       <dt>影響</dt><dd>${esc(p.customer_impact)}</dd>
       ${p.price ? `<dt>價格</dt><dd>${amountOf(p.price, p.price.amount_minor_units)}　${esc(p.price.currency_scale_ref)}</dd>` : ''}
       ${p.available_times ? `<dt>時段、長度及人數</dt><dd>${esc(p.available_times)}，${esc(p.duration_minutes)} 分鐘，最多 ${esc(p.capacity)} 人</dd>` : ''}
       ${p.onsite_note ? `<dt>現場說明</dt><dd>${esc(p.onsite_note)}</dd>` : ''}
-      <dt>素材</dt><dd>${p.asset_waived ? '本次不使用素材' : esc(p.asset_ref)}</dd>
       <dt>期限</dt><dd>${deadline(d.expires_at)}</dd>
     </dl>
     <p class="muted">內容版本 ${esc(d.revision)}　${esc(d.payload_hash)}</p>
@@ -986,7 +979,8 @@ function renderWork({ actions, context, data, pending, route, canRetry }, notice
     ${(data.threads ?? []).map(id => `<button data-act="open-thread" data-item="${esc(id)}"
       id="open-thread-${esc(id)}">查看相關對話 ${esc(id)}</button>`).join('')}
     ${workNotifications(route)}
-  </section>${followup ?? ''}${renderProgress(data, actions)}${renderComplaint(data.complaints?.[0], actions, true)}` : ''}
+  </section>${followup ?? ''}${renderProgress(data, actions)}${renderComplaint(data.complaints?.[0], actions, true)}
+    ${renderImprovementResults(data, { esc, deadline }, actions)}${renderFees(data.fees, esc)}` : ''}
   ${actions.includes('input') ? `<section class="card">
     <h3>補齊發布素材</h3>
     <label for="work-asset-ref">素材參考</label>
@@ -1014,7 +1008,8 @@ function renderWork({ actions, context, data, pending, route, canRetry }, notice
   ${!context.capabilities.includes('workbench:write') ? '<p>目前身分只能查看工作。</p>' : ''}
   ${preview ? '<p class="muted">離開後需重新核對這一版。</p>' : '<button data-act="recheck" id="recheck-btn">重新查核</button>'}
   <button data-act="back" id="back-btn">${route.source === 'notification' ? '返回工作通知' :
-    route.source === 'thread' ? '返回原對話' : '返回工作清單'}</button>
+    route.source === 'thread' ? '返回原對話' :
+    route.source === 'support' ? '返回操作查核' : route.source === 'metrics' ? '返回經營總覽' : '返回工作清單'}</button>
   <button data-act="logout" id="logout-btn">登出</button>`;
 }
 
@@ -1354,10 +1349,12 @@ function renderTraveler(state, payment, verifyNotice) {
     ${footer}`;
 }
 
-const STORE_VIEWS = { onboarding: '商家導入', settings: '成員與交接', connection: '渠道連線', rules: '持續授權規則' };
+const STORE_VIEWS = { onboarding: '商家導入', settings: '成員與交接', connection: '渠道連線', rules: '持續授權規則',
+  metrics: '經營總覽', support: '維運與查核' };
 function renderStore(state, receipt) {
   const { pending, route } = state;
-  const body = { onboarding: renderOnboarding, settings: renderMembers, connection: renderConnections, rules: renderRules }[route.group];
+  const body = { onboarding: renderOnboarding, settings: renderMembers, connection: renderConnections, rules: renderRules,
+    metrics: renderMetrics, support: renderSupport }[route.group];
   const assigned = receipt?.reassigned_work_ids;
   const mismatch = receipt?.permissionChanged;
   return `<h2 id="store-heading" tabindex="-1">${STORE_VIEWS[route.group]}</h2>
@@ -1368,13 +1365,14 @@ function renderStore(state, receipt) {
     ${state.previousChange ? '<p role="alert">設定或權限已變更，無法從最新狀態判定上次操作是否生效。請核對目前資料。</p>' : ''}
     ${pending && !DOCUMENT_ACTIONS.includes(pending.body.action) ? `<p class="notice" role="alert">上次操作結果未知。已重新查核原設定，請先核對下方內容。</p>
       ${state.canRetry ? `<p>${route.group === 'rules' && pending.action === 'pause' ? '暫停此規則' : STORE_CONFIRM[pending.action]}
-        ${esc(pending.body.member ?? pending.body.account_id ?? pending.body.rule ?? pending.body.range ?? pending.body.action)}
+        ${esc(pending.body.member ?? pending.body.account_id ?? pending.body.rule ?? pending.body.range ??
+          pending.body.objective ?? pending.body.task_id ?? pending.body.action)}
         ${MEMBER_ROLE[pending.body.change] ?? ''}</p>
         <button data-act="resend-store" id="resend-store-btn">以原識別碼重試同一變更</button>` : ''}` : ''}
     <p id="store-error" tabindex="-1" role="alert"></p>
     ${body(state, { esc, deadline, amountOf, workStatus, notifications: NOTIFICATION_STATUS, refunds: REFUND_STATUS }, receipt)}
     <button data-act="recheck" id="recheck-btn">重新查核</button>
-    <button data-act="back" id="back-btn">返回工作台</button>
+    <button data-act="back" id="back-btn">${route.query?.task_id ? '返回維運清單' : '返回工作台'}</button>
     <button data-act="logout" id="logout-btn">登出</button>`;
 }
 
@@ -1431,6 +1429,7 @@ function renderLogin(message) {
 }
 
 function renderError(state) {
+  const { receipt, lastReport } = state;
   const work = state.route?.group === 'work';
   const store = Object.hasOwn(STORE_VIEWS, state.route?.group);
   const traveler = state.context?.subject_kind === 'TRAVELER';
@@ -1438,10 +1437,15 @@ function renderError(state) {
     '工作或排程已更新，請重新查核目前狀態。' : '');
   return `
   <h2 id="home-heading" tabindex="-1">發生錯誤</h2>
+  ${lastReport ? `<p>報表更新失敗。上次取得 ${esc(lastReport.start)} 至 ${esc(lastReport.end)}（迄日不計）
+    ${esc(lastReport.timezone)} 的報表，資料截至 ${deadline(lastReport.as_of, lastReport.timezone)}。</p>` : ''}
+  ${state.route?.group === 'metrics' && receipt?.work_id ? `<p role="status">${receipt.replayed ? '已查回原工作' : '已交辦改善工作'}
+    ${esc(receipt.work_id)}。尚未查到最新狀態，請重新查核，無須再次交辦。</p>` : ''}
   <p class="notice" role="alert">${traveler ? (['STALE_QUOTE', 'VERSION_CONFLICT'].includes(state.error?.code) ?
     state.route?.group === 'travelerWork' ? '對話已更新，請重新查核接手進度。' :
     '報價或訂單已更新，請返回原行程重新核對。' : '目前無法讀取這筆行程，請核對工作編號與可用權限。') :
-    store ? (state.error?.code === 'VERSION_CONFLICT' ? '據點資料已變更，請重新查核目前設定。' :
+    store ? (state.error?.code === 'STALE_TASK' ? '原操作的最新紀錄尚未讀回，請重新查核，勿重複補送。' :
+      state.error?.code === 'VERSION_CONFLICT' ? '據點資料已變更，請重新查核目前設定。' :
       state.route?.group === 'onboarding' && state.error?.code === 'INVALID_TERM' ?
         '限期補充的範圍、期間或正式系統條件不符，請重新核對。' :
       state.route?.group === 'onboarding' && state.error?.code === 'INVALID_ANSWER' ?
@@ -1462,11 +1466,11 @@ function renderError(state) {
   `;
 }
 
-const STORE_CONFIRM = { ...MERCHANT_CONFIRM, onboard: '儲存原渠道的同版導入變更' };
+const STORE_CONFIRM = { ...MERCHANT_CONFIRM, ...RECOVERY_ACTION, plan: '交辦改善方案', onboard: '儲存原渠道的同版導入變更' };
 const STORE_WRITES = Object.keys(STORE_CONFIRM);
-const WORK_WRITES = ['propose', 'follow-up', 'resolve', 'input', 'request-decision', 'submit', 'stop', 'schedule'];
+const WORK_WRITES = ['propose', 'follow-up', 'resolve', 'input', 'request-decision', 'submit', 'stop', 'schedule', 'observe'];
 const TRAVELER_WRITES = ['accept', 'payment-handoff', 'payment-return', 'human', 'reopen', ...TRAVELER_MESSAGE_ACTIONS];
-const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', ...STORE_WRITES, ...WORK_WRITES, ...TRAVELER_WRITES, ...Object.keys(NOTICE_WRITES)];
+const WRITES = ['claim', 'release', 'reply', 'transfer', 'choose', 'inspect', ...STORE_WRITES, ...WORK_WRITES, ...TRAVELER_WRITES, ...Object.keys(NOTICE_WRITES)];
 const HEADINGS = ['home-heading', 'store-heading', 'decisions-heading', 'decision-heading', 'proposal-heading', 'works-heading', 'work-heading',
   'traveler-heading', 'notifications-heading', 'thread-heading', 'citations-heading', 'receipts-heading', 'audio-heading'];
 const THREAD_INPUTS = ['take-over-reason', 'return-summary', 'return-unresolved', 'reply-causation', 'reply-text', 'transfer-session'];
@@ -1689,6 +1693,7 @@ export function mount(doc, fetchSession) {
     else if (isWorkLease(pendingWork?.action) && state.context.capabilities.includes('workbench:write')) {
       root.innerHTML = renderWorkCheck(state, pendingWork);
     }
+    else if (supportSession(state.context)) root.innerHTML = renderSupportSession(state, { esc, deadline });
     else if (state.phase === 'ERROR') root.innerHTML = renderError(state);
     else if (state.context?.subject_kind === 'TRAVELER') {
       root.innerHTML = renderTraveler(state, paymentReceipt, verifyNotice);
@@ -1702,7 +1707,7 @@ export function mount(doc, fetchSession) {
     else if (['works', 'search'].includes(state.route?.group)) root.innerHTML = renderWorks(state);
     else if (state.route?.group === 'notifications') root.innerHTML = renderNotifications(state);
     else if (Object.hasOwn(STORE_VIEWS, state.route?.group)) {
-      root.innerHTML = renderStore(state, storeReceipt);
+      root.innerHTML = renderStore(state, state.receipt ?? storeReceipt);
       if (field('onboard-channel')) field('onboard-channel').value = state.route.query?.channel ?? 'DIRECT';
       if (state.route.group === 'onboarding') {
         const docCount = state.data?.documents?.length ?? 0;
@@ -1729,6 +1734,16 @@ export function mount(doc, fetchSession) {
       for (const row of state.data?.notification_preferences ?? []) {
         const box = field('notice-' + row.version);
         if (box) box.checked = false;
+      }
+      if (state.route.group === 'metrics') {
+        field('report-start').value = state.data.start;
+        field('report-end').value = state.data.end;
+        const goals = state.actions.includes('plan') ? ui.draft('plan')?.goals : undefined;
+        for (const row of state.data.options) {
+          const goal = field('goal-' + row.option_id);
+          if (goal) goal.value = goals?.find(item => item.option_id === row.option_id &&
+            item.option_version === row.option_version)?.objective ?? row.title;
+        }
       }
       if (field('rule-confirmed')) field('rule-confirmed').checked = false;
     }
@@ -1775,7 +1790,7 @@ export function mount(doc, fetchSession) {
     try {
       const result = action();
       const { phase, route, switching } = ui.state;
-      if (phase === 'LOADING' && !switching && ['works', 'search', 'home'].includes(route?.group)) render();
+      if (phase === 'LOADING' && !switching && ['works', 'search', 'home', 'metrics', 'support'].includes(route?.group)) render();
       await result;
     } catch { /* 狀態已由 Interaction 更新或維持原樣，下面重繪。 */ }
     // 還在讀取代表另一個較晚的操作接手了畫面，由它完成時重繪，不先換成沒有任何操作的畫面。
@@ -2170,6 +2185,17 @@ export function mount(doc, fetchSession) {
       const reason = field('stop-reason').value.trim();
       if (!reason) return warnWork('請提供停止工作的原因。');
       body = { reason };
+    } else if (action === 'observe') {
+      const row = data.improvements?.find(candidate => candidate.id === item);
+      const control = field('observe-action-' + item)?.value;
+      if (!row || !['EXTEND', 'STOP'].includes(control)) return warnWork('請選擇延長觀察或停止追蹤。');
+      const plan = row.observation.plan;
+      body = { work_id: route.id, proposal_id: item, expected_revision: row.revision,
+        sequence: plan.sequence ?? 0, control };
+      if (control === 'EXTEND') {
+        body.end = field('observe-end-' + item)?.value;
+        if (!reportPeriod({ start: plan.end, end: body.end })) return warnWork('請選擇晚於原迄日的日期。');
+      }
     } else if (action === 'schedule') {
       const task = data.publication_tasks.find(t => t.task_id === item);
       const command = field(`schedule-command-${item}`)?.value;
@@ -2206,7 +2232,7 @@ export function mount(doc, fetchSession) {
     if (generation !== sessionGeneration) return;
     return guarded(async () => {
       const state = ui.state;
-      if ((retry || complaintAction(action) || ['stop', 'schedule'].includes(action)) && state.phase === 'CHECK_ORIGINAL' &&
+      if ((retry || complaintAction(action) || ['stop', 'schedule', 'observe'].includes(action)) && state.phase === 'CHECK_ORIGINAL' &&
           state.route?.group === 'work' && state.route.id === route.id) return ui.refresh();
       if (state.phase !== 'RECEIVED') return;
       // 建立後直接以原編號重讀，返回時回到來源清單，不能回到已交代的表單。
@@ -2369,7 +2395,7 @@ export function mount(doc, fetchSession) {
 
   async function refreshStore(receipt, { preference, permission } = {}) {
     const { route, token } = ui.state;
-    if (!receipt) return ui.refresh();
+    if (route.group === 'metrics' || !receipt) return ui.refresh();
     await ui.refresh();
     const current = ui.state;
     if (current.token !== token + 1 || current.route?.group !== route.group) return;
@@ -2407,6 +2433,18 @@ export function mount(doc, fetchSession) {
           return field('store-error').focus();
         }
         body = change.body;
+      } else if (route.group === 'support') {
+        if (!data.task_id || data.task_id !== item) return;
+        body = { task_id: item, expected_revision: data.revision };
+      } else if (route.group === 'metrics') {
+        const option = data.options.find(row => row.option_id === item);
+        if (!option || action !== 'plan') return;
+        const objective = field('goal-' + item)?.value.trim();
+        if (!objective || [...objective].length > 500) {
+          field('store-error').textContent = '請輸入 1 至 500 字的工作目標。';
+          return field('store-error').focus();
+        }
+        body = { option_id: item, option_version: option.option_version, objective };
       } else if (route.group === 'rules') {
         const row = data.rules.find(rule => rule.rule === item);
         if (!row) return;
@@ -2469,14 +2507,38 @@ export function mount(doc, fetchSession) {
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
     if (ui.state.phase === 'SUBMITTING' && (WORK_WRITES.includes(ui.state.pending?.action) ||
         TRAVELER_WRITES.includes(ui.state.pending?.action) ||
-        STORE_WRITES.includes(ui.state.pending?.action) ||
-        ui.state.pending?.action === 'verify' ||
+        STORE_WRITES.includes(ui.state.pending?.action) || ['verify', 'inspect'].includes(ui.state.pending?.action) ||
         Object.hasOwn(NOTICE_WRITES, ui.state.pending?.action)) && act !== 'logout') return;
     clearContent();
     if (act === 'login' || act === 'logout') {
       ++sessionGeneration;
       verifyNotice = undefined;
       return guarded(() => act === 'login' ? ui.connect(api, field('login-owner').value) : ui.logout());
+    }
+    if (act === 'inspect' && supportSession(ui.state.context)) {
+      const fieldId = field('approval-id');
+      const approval_id = fieldId.value.trim();
+      if (!identifier(approval_id)) {
+        field('store-error').textContent = '請輸入完整的核准編號。';
+        return field('store-error').focus();
+      }
+      fieldId.value = '';
+      return guarded(() => ui.submit(ui.state.token, 'inspect', { approval_id }));
+    }
+    if (act === 'report-period' && ui.state.route?.group === 'metrics' && ui.state.data) {
+      const query = { start: field('report-start').value, end: field('report-end').value };
+      if (!reportPeriod(query)) {
+        field('store-error').textContent = '請確認起日早於迄日，迄日當天不列入統計。';
+        return field('store-error').focus();
+      }
+      returnTrigger = 'report-period-btn';
+      return guarded(() => ui.open({ group: 'metrics', query }, undefined, { replace: true }));
+    }
+    if (act === 'trace-operation' && ui.state.route?.group === 'support') {
+      const row = ui.state.data?.items?.find(task => task.task_id === item);
+      if (!row) return;
+      return guarded(() => ui.open({ group: 'support', query: { task_id: item }, workId: row.work_id, operation: row.operation },
+        { entry: 'store-heading', trigger: 'trace-' + item, fallback: 'back-btn' }));
     }
     if (act === 'open-store-view') {
       const { route, context } = ui.state;
@@ -2656,9 +2718,11 @@ export function mount(doc, fetchSession) {
           transferCase: receipt.caseId, transferSession: receipt.sessionId },
         { entry: 'work-heading', trigger: `open-work-${item}`, fallback: 'thread-heading' }));
       }
-      if (!['home', 'works', 'search'].includes(route?.group) || !data?.items?.some(w => w.work_id === item)) return;
-      return guarded(() => ui.open({ group: 'work', id: item },
-        { entry: 'work-heading', trigger: `open-work-${item}`, fallback: 'works-heading' }));
+      const trace = route?.group === 'support' && data?.task_id && data.work_id === item;
+      const plan = route?.group === 'metrics' && data?.improvements?.some(w => w.work_id === item);
+      if (!trace && !plan && (!['home', 'works', 'search'].includes(route?.group) || !data?.items?.some(w => w.work_id === item))) return;
+      return guarded(() => ui.open({ group: 'work', id: item, ...(trace || plan ? { source: route.group } : {}) },
+        { entry: 'work-heading', trigger: `open-work-${item}`, fallback: trace || plan ? 'store-heading' : 'works-heading' }));
     }
     if (Object.hasOwn(NOTICE_WRITES, act) || act === 'resend-attention') {
       const { route, token, canRetry, data } = ui.state;
@@ -2931,6 +2995,14 @@ export function mount(doc, fetchSession) {
   doc.addEventListener('input', e => {
     if (e.target.id === 'take-over-reason' && text(e.target.value)) field('claim-error').textContent = '';
     if (e.target.id === 'work-asset-ref') field('work-rights-confirmed').checked = false;
+    if (e.target.id?.startsWith('goal-') && ui.state.actions.includes('plan')) {
+      const { token, data } = ui.state;
+      const row = data.options.find(item => e.target.id === 'goal-' + item.option_id);
+      if (!row || Date.parse(row.expires_at) <= Date.now()) return;
+      const goals = ui.draft('plan')?.goals?.filter(item => item.option_id !== row.option_id) ?? [];
+      goals.push({ option_id: row.option_id, option_version: row.option_version, objective: e.target.value });
+      ui.edit(token, 'plan', { goals });
+    }
     if (e.target.id?.startsWith('proposal-') && ui.state.route?.draftId === PROPOSAL_DRAFT && ui.state.actions.includes('propose')) {
       const previous = ui.draft('propose')?.case;
       if (e.target.id === 'proposal-case' && previous && previous !== e.target.value) {

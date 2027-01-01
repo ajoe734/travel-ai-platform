@@ -587,7 +587,9 @@ class Application:
             return 200, {"status": "ok"}
         context = self._context(environ)
         scope["tenant_id"] = context.tenant_id
-        if context.subject_kind == "SUPPORT" and (method, parts) != ("POST", ("v1", "support", "inspect")):
+        if context.subject_kind == "SUPPORT" and (method, parts) not in {
+            ("GET", ("v1", "context")), ("POST", ("v1", "support", "inspect")),
+        }:
             raise PermissionError
         query = self._query(environ, unique=parts[:2] in {
             ("v1", "metrics"), ("v1", "support"), ("v1", "search"), ("v1", "works"),
@@ -998,6 +1000,10 @@ class Application:
                     require_store_session(conn, context, self._store.repository, self._store.environment, write=True)
                     if self._threads.authorize(conn, context, work_id, "publication.tick") is not True:
                         raise PermissionError
+                    if context.expires_at is not None:
+                        store_session_time(conn, context)
+                if selected is not None:
+                    self._check_snapshot(context, store_snapshot)
                 return self._workbench.run_worker_tick(tenant, work_id, self._clock(), context=context, refresh=refresh)
             if operation == "refund" and self._refunds is not None and self._refunds.store is None:
                 return self._refunds.consume(tenant, context=context)

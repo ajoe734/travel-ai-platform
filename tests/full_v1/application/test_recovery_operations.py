@@ -99,8 +99,12 @@ def test_support_login_cannot_borrow_merchant_authority(merchant, monkeypatch):
             replace(support, **override)
     users["Bearer agent"] = support
     app = create_application(**config)
-    for method, path in (("GET", "/v1/support"), ("GET", "/v1/settings"), ("POST", "/v1/support/resend"),
-                         ("POST", "/v1/support/reconcile"), ("POST", "/v1/settings/permissions")):
+    status, ctx, _ = call(app, "GET", "/v1/context", token="agent")
+    assert status == 200 and ctx["subject_kind"] == "SUPPORT" and ctx["available_views"] == []
+    assert ctx["capabilities"] == ["support.inspect"]
+    for method, path in (("POST", "/v1/context"), ("GET", "/v1/support"), ("GET", "/v1/settings"),
+                         ("POST", "/v1/support/resend"), ("POST", "/v1/support/reconcile"),
+                         ("POST", "/v1/settings/permissions")):
         assert call(app, method, path, token="agent")[0] == 403
     with pytest.raises(_HttpError) as denied:
         app.run_worker("Bearer agent", "booking")
@@ -770,3 +774,34 @@ def test_resend_replay_rechecks_sender_and_bound_notice_channel(merchant, monkey
     db.sender.source["producer"] = "changed"
     assert submit(app, task, "resend")[0] == 403
     assert len(db.effects) == len(db.audit) == 1
+
+
+def test_work_trace_retains_original_fee_scale_and_bigint(merchant, monkeypatch):
+    config, db, _ = merchant
+    work, fee = str(uuid4()), str(uuid4())
+    config["threads"] = replace(config["threads"], authorize=lambda c, user, wid, action:
+                                (user.tenant_id, wid, action) == (TENANT, work, "work.trace"))
+    execute = db.execute
+    charge = {"id": fee, "usage_kind": "WORK_COMPLETED", "amount_minor_units": "9007199254740993",
+              "currency": "JPY", "currency_scale_ref": "iso4217-JPY", "source_id": work}
+
+    def sql(query, params=()):
+        if "FROM work w JOIN case_record c" in query:
+            assert params == (TENANT, work)
+            return _FakeResult((db.case, "COMPLETED", 5, 2, {}, "上架行程", "IMPROVEMENT"))
+        if query.startswith("SELECT to_jsonb(item)"):
+            assert params == {"tenant": TENANT, "case": db.case, "work": work}
+            if "FROM business_fee_charge" in query:
+                assert "amount_minor_units::text" in query and "currency_scale_ref" in query
+                assert "WHERE tenant_id=%(tenant)s" in query and "work_id=%(work)s" in query
+                return _FakeResult(rows=[(charge,)])
+            return _FakeResult(rows=[])
+        if "FROM thread_case" in query:
+            return _FakeResult(rows=[])
+        return execute(query, params)
+
+    monkeypatch.setattr(db, "execute", sql)
+    app = create_application(**config)
+    assert call(app, "GET", f"/v1/journeys/{uuid4()}/trace")[0] == 403
+    status, result, _ = call(app, "GET", f"/v1/journeys/{work}/trace")
+    assert status == 200 and result["fees"] == [charge]
