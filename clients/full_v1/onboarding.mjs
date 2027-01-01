@@ -237,6 +237,47 @@ function verticalCards(data, edit, { esc }) {
   }).join('');
 }
 
+function documentResult(source, esc) {
+  const change = source.index_change, measured = change?.measurement;
+  const status = { FAILED: '對帳失敗', SKIPPED_WITHDRAWN: '來源已停用，略過對帳',
+    UNKNOWN: '對帳結果未知', NOT_ELIGIBLE: '目前沒有可重播的事件' }[source.status];
+  const bank = source.index_change_error ? '通知失敗，可重播原事件' : !change ? '尚無事件結果' :
+    `${BANK[change.status]}${change.retryable ? '，可重播原事件' : ''}`;
+  return `<article role="status"><p>來源 ${esc(source.source_id)} · 修訂 ${source.revision}</p>
+    <p>索引　${INDEX[source.index_state]}${status ? ' · ' + status : ''}${source.retryable ? ' · 可再查核' : ''}</p>
+    <p>題庫事件　${bank}</p>
+    ${measured ? `<p>本次量測 ${measured.measured.length} 題，待補測 ${measured.incomplete.length} 題</p>` : ''}</article>`;
+}
+
+function receiptNote(receipt, data, esc) {
+  if (receipt?.revision === undefined) return '';
+  if (receipt.revision !== data.revision) return '<p role="alert">最新導入版本與收據不符，請重新查核。</p>';
+  if (receipt.source) {
+    const source = receipt.source;
+    if (!data.documentTargets.some(row => sameDocument(row, source))) {
+      return '<p role="alert">最新來源與收據不符，請重新查核。</p>';
+    }
+    return documentResult(source, esc);
+  }
+  return `<p role="status">已儲存第 ${esc(receipt.revision)} 版導入紀錄，請核對下方最新狀態。</p>
+    ${(receipt.question_bank_refresh ?? []).map(row => documentResult(row, esc)).join('')}`;
+}
+
+function documentControls(data, edit, esc) {
+  if (!DOCUMENT_CHANNELS.includes(data.channel)) return '<p>此渠道不支援受管文件操作。</p>';
+  if (!data.documentTargets.length) {
+    return '<p>此渠道沒有可核對的文件來源識別（source_id）與整數修訂號（revision），無法操作文件。</p>';
+  }
+  return data.documentTargets.map((row, i) => `<article>
+    <p>文件來源 ${esc(row.source_id)} · 修訂 ${row.revision}</p>
+    ${row.replayOnly ? '<p>已提出撤回，只能查核原事件。</p>' : ''}
+    ${edit && !row.replayOnly ? submit('RECONCILE_SOURCE-' + i, '重新索引並查核') : ''}
+    ${edit ? submit('REPLAY_SOURCE-' + i, '重播來源事件並查核題庫') : ''}
+    ${edit && !row.replayOnly ? `<label for="withdraw-reason-${i}">撤回理由（撤回後停止檢索）</label>
+      <textarea id="withdraw-reason-${i}" maxlength="4000" required></textarea>
+      ${submit('WITHDRAW_SOURCE-' + i, '撤回此文件來源')}` : ''}</article>`).join('');
+}
+
 function sourceCards(data, edit, { esc, deadline }) {
   const list = keys => keys.map(k => esc(valueOf(FIELD, k))).join('、') || '無';
   const summarize = s => `<p>${esc(s.ref)} · ${esc(s.version)} · ${esc(READ[s.state])} · ${deadline(s.observed_at)}</p>
@@ -244,7 +285,7 @@ function sourceCards(data, edit, { esc, deadline }) {
     ${s.reason ? `<p>${esc(s.reason)}</p>` : ''}
     ${s.next_step ? `<p class="muted">建議處理　${esc(valueOf(NEXT, s.next_step))}</p>` : ''}`;
   return `<section class="card"><h3>已登記來源與負責系統</h3>
-    <p class="notice">尚未組裝受管來源與題庫整合，來源索引、撤回與自動題庫由受管來源模組處理；目前可查核已讀取來源、負責系統與衝突指定。</p>
+    ${documentControls(data, edit, esc)}
     ${data.sources.length ? data.sources.map(s => `<article>${summarize(s)}</article>`).join('') :
       '<p>此渠道目前尚無已讀取的來源紀錄。</p>'}
     ${rows(data.responsibilities).map(([field, account]) => `<p>${esc(valueOf(FIELD, field))} 的負責系統　
@@ -341,22 +382,22 @@ function operations(data, edit, { esc, deadline }) {
     </section>`;
 }
 
-export function renderOnboarding({ data, actions, phase, route }, helpers, receipt) {
+export function renderOnboarding({ data, actions, phase, route, pending, canCheckSource }, helpers, receipt) {
   const { esc } = helpers;
   if (phase === 'UNAVAILABLE') return `<p role="alert">${esc(data.detail)}</p>`;
   const channel = route.query?.channel ?? 'DIRECT';
   const edit = actions.includes('onboard');
-  const receiptNote = receipt?.revision === undefined ? '' :
-    receipt.revision === data.revision
-      ? `<p role="status">已儲存第 ${esc(receipt.revision)} 版導入紀錄，請核對下方最新狀態。</p>`
-      : '<p role="alert">最新導入版本與收據不符，請重新查核。</p>';
   const header = `<p>目前渠道　${esc(valueOf(CHANNEL, channel))} · 第 ${data.revision} 版</p>
     <label for="onboard-channel">選取或輸入渠道識別</label>
     <input id="onboard-channel" list="onboard-channels" value="${esc(channel)}" maxlength="100">
     <datalist id="onboard-channels">${choices(CHANNEL)}</datalist>
     <button data-act="load-channel" id="load-channel-btn">讀取此渠道進度</button>
-    ${!edit ? '<p>目前只能查閱導入紀錄。</p>' : ''}
-    ${receiptNote}`;
+    ${!edit && !pending ? '<p>目前只能查閱導入紀錄。</p>' : ''}
+    ${receiptNote(receipt, data, esc)}
+    ${pending && DOCUMENT_ACTIONS.includes(pending.body.action) ? `<p role="alert">來源 ${esc(pending.body.args.source_id)}
+      · 修訂 ${pending.body.args.revision} 的操作結果未知，請勿重送。</p>
+      ${canCheckSource ? '<button data-act="check-source" id="check-source-btn">重播並查核原來源事件</button>' :
+        '<p>目前版本或權限不足，無法查核原事件。</p>'}` : ''}`;
   if (phase === 'EMPTY') return header + (edit ? startForm() : '<p>此渠道尚未開始導入。</p>');
   const formatItem = k => Array.isArray(k)
     ? `${esc(k[0])} · ${esc(valueOf(SUBJECT, k[1]))}`
@@ -410,7 +451,17 @@ export function onboardingChange(state, item, field) {
       return { error: '請至少選擇一種服務和一項工作。' };
     }
   } else if (!data.revision) return invalid;
-  else if (action === 'CONFIRM_VERTICAL' || action === 'SYNC_VERTICAL') {
+  else if (DOCUMENT_ACTIONS.includes(action)) {
+    const row = data.documentTargets[index];
+    if (!row || item !== `${action}-${index}` || (row.replayOnly && action !== 'REPLAY_SOURCE') ||
+        value('onboard-channel') !== channel) return invalid;
+    args.source_id = row.source_id;
+    args.revision = row.revision;
+    if (action === 'WITHDRAW_SOURCE') {
+      args.reason = value('withdraw-reason-' + index);
+      if (!args.reason) return { error: '請填寫撤回理由。' };
+    }
+  } else if (action === 'CONFIRM_VERTICAL' || action === 'SYNC_VERTICAL') {
     const row = rows(data.verticals)[index]?.[1];
     if (!row || Boolean(data.stale_verticals?.[row.name]) !== (action === 'SYNC_VERTICAL')) return invalid;
     args.vertical = row.name;

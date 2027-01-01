@@ -4141,7 +4141,7 @@ test('導入按服務列出銷售履約與缺口，衝突證據並列，不合�
   assert.equal(onboardingPosts(d).length, 0);
 });
 
-test('讀取失敗與缺少授權分開，顯示受管來源未配置限制，責任衝突須主動指定來源', async () => {
+test('讀取失敗與缺少授權分開，依渠道呈現文件能力，責任衝突須主動指定來源', async () => {
   const base = { version: 'v1', observed_at: observedAt, applies_to: 'DIRECT',
     scope: onboardingFixture().scope, fields: [], operations: ['booking'] };
   const d = await openOnboarding({ ...onboardingFixture(),
@@ -4154,7 +4154,7 @@ test('讀取失敗與缺少授權分開，顯示受管來源未配置限制，�
     conflicts: { booking: ['原訂位系統', '第二套系統'] },
   });
   const html = d.html();
-  for (const part of ['尚未組裝受管來源與題庫', '讀取失敗', '缺少授權', '部分已讀取',
+  for (const part of ['此渠道不支援受管文件操作', '讀取失敗', '缺少授權', '部分已讀取',
     '訂位 的負責系統　\n      尚未確認', 'pms-pay', '禁止']) {
     if (part === '禁止') continue;
     assert.ok(html.includes(part), part);

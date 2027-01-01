@@ -1222,7 +1222,7 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).toContainText('裝備');
   await expect(app(page)).toContainText('證照');
   await expect(app(page)).toContainText('桌位');
-  await expect(app(page)).toContainText('尚未組裝受管來源與題庫');
+  await expect(app(page)).toContainText('此渠道不支援受管文件操作');
   await expect(app(page)).toContainText('銷售　海風旅行社');
   await expect(app(page)).toContainText('履約　珊瑚潛水社');
   await expect(app(page)).toContainText('收款　海風旅行社');
