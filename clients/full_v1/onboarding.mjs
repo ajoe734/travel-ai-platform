@@ -57,12 +57,14 @@ for (const [svc, keys] of rows(BUILTIN_WORK)) {
 // 同一來源的引用互相矛盾時，不挑其中一版。撤回後引用會消失，只能查核原先綁定的事件。
 function documentTargets(data, withdrawals) {
   const citations = new Map();
+  const sources = new Map(data.sources.map(row => [row.ref, row]));
   for (const answer of data.answers) {
     for (const row of answer.sources) {
       const previous = citations.get(row.ref);
-      const registered = data.sources.find(s => s.ref === row.ref);
+      const registered = sources.get(row.ref);
       const target = { source_id: row.ref, revision: row.version };
       const eligible = documentTarget(target) && row.kind === 'DOCUMENT' && answer.state !== 'MISSING' &&
+        [answer.channel, row.channel, row.applies_to].every(c => c === undefined || c === data.channel) &&
         (!registered || (registered.state === 'READ' && Date.parse(registered.observed_at) === Date.parse(row.observed_at))) &&
         (previous === undefined || (previous && sameDocument(previous, target)));
       citations.set(row.ref, eligible ? target : null);
@@ -150,6 +152,7 @@ function checkBank(source) {
     status === (m.status === 'UNCHANGED' ? refresh_status : m.status) &&
     m.run_id === `question-bank:${bank_id}:${source.source_id}:r${source.revision}` &&
     Array.isArray(m.measured) && Array.isArray(m.incomplete) && distinct(m.errors) &&
+    (m.status === 'INCOMPLETE' || !m.errors.length) &&
     distinct([...m.measured, ...m.incomplete]) && [...m.measured, ...m.incomplete].every(identifier) &&
     (m.status === 'INCOMPLETE') === Boolean(m.incomplete.length) &&
     (m.status === 'MEASURED' ? m.measured.length > 0 : m.status === 'INCOMPLETE' || !m.measured.length) &&
@@ -159,12 +162,14 @@ function checkBank(source) {
 // _dispatch_document 只回傳已公開的分項。重播不會帶出原始對帳或刪除的 retryable。
 function checkDocument(source, action, target) {
   valid(only(source, ['source_id', 'revision', 'index_state', 'status', 'retryable', 'index_change', 'index_change_error']) &&
-    documentTarget(source) && (!target || sameDocument(source, target)) && Object.hasOwn(INDEX, source.index_state));
+    documentTarget(source) && (!target || sameDocument(source, target)) &&
+    text(source.index_state) && Object.hasOwn(INDEX, source.index_state));
   const { index_state: state, status, retryable } = source;
   const withdrawn = ['DELETED', 'WITHDRAW_PENDING'].includes(state);
   if (action === 'RECONCILE_SOURCE') {
     valid(['SUCCEEDED', 'UNKNOWN', 'FAILED', 'SKIPPED_WITHDRAWN'].includes(status) && typeof retryable === 'boolean' &&
-      (!withdrawn || status === 'SKIPPED_WITHDRAWN') && (status !== 'UNKNOWN' || retryable));
+      (!withdrawn || status === 'SKIPPED_WITHDRAWN') && (status !== 'UNKNOWN' || retryable) &&
+      (status !== 'SKIPPED_WITHDRAWN' || !retryable));
     if (state !== 'INDEXED' || status === 'SKIPPED_WITHDRAWN') {
       valid(source.index_change === undefined && source.index_change_error === undefined);
       return;
@@ -254,7 +259,10 @@ function receiptNote(receipt, data, esc) {
   if (receipt.revision !== data.revision) return '<p role="alert">最新導入版本與收據不符，請重新查核。</p>';
   if (receipt.source) {
     const source = receipt.source;
-    if (!data.documentTargets.some(row => sameDocument(row, source))) {
+    const cited = data.answers.some(answer => answer.sources.some(row =>
+      row.ref === source.source_id && row.version === source.revision));
+    if (!data.documentTargets.some(row => sameDocument(row, source)) ||
+        (cited && ['WITHDRAW_PENDING', 'DELETED'].includes(source.index_state))) {
       return '<p role="alert">最新來源與收據不符，請重新查核。</p>';
     }
     return documentResult(source, esc);

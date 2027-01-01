@@ -506,7 +506,8 @@ export class Interaction {
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
     try {
-      const receipt = await api.command(context, copy(route), { action: 'onboard', body, version, key: crypto.randomUUID() });
+      const receipt = await api.command(context, copy(route), { action: 'onboard', body, version, key: crypto.randomUUID() },
+        undefined, () => current === this.#serial && this.#pending.get(resource) === pending);
       if (current !== this.#serial || this.#pending.get(resource) !== pending) return;
       const state = receipt.source.index_state;
       const withdrawn = ['WITHDRAW_PENDING', 'DELETED'].includes(state);
@@ -536,7 +537,7 @@ export class Interaction {
     const takeover = route?.group === 'work' && pending?.action === 'take-over' &&
       text(pending.body.reason) && pending.body.expected_lease?.thread_id && data?.work_id === route.id &&
       this.#session.context.capabilities.includes('workbench:write');
-    check(token === this.#serial && data && pending?.unknown &&
+    check(token === this.#serial && data && pending?.unknown && !sourceAttempt(pending) &&
       this.#pending.get(this.resourceKey()) === pending &&
       (pending.action === 'transfer' || (canRetry && (takeover || notification || traveler || complaint ||
         ((storeChange(route.group, pending.action) || (route.group === 'onboarding' && pending.action === 'onboard')) &&
@@ -675,8 +676,15 @@ export class Interaction {
         if (storeChange(route.group, pending.action) || (route.group === 'onboarding' && pending.action === 'onboard')) {
           if (route.group === 'onboarding') {
             if (sourceAttempt(pending)) {
-              this.#state.canCheckSource = view.actions.includes('onboard') &&
-                storeChangeAllowed(route.group, view.data, 'onboard', replayBody(pending.body));
+              if (!view.actions.includes('onboard')) return;
+              const { source_id, revision } = pending.body.args;
+              if (view.data.documentTargets.some(row => row.source_id === source_id && row.revision !== revision)) {
+                // 新的文件版本不能用來查核原事件，也不應被舊版本鎖住。
+                this.#pending.delete(resource);
+                this.#state.previousChange = true;
+                return;
+              }
+              this.#state.canCheckSource = storeChangeAllowed(route.group, view.data, 'onboard', replayBody(pending.body));
               this.#state.pending = pending;
               this.#state.actions = [];
               return;
@@ -847,7 +855,8 @@ export class Interaction {
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
     try {
-      const receipt = copy(await api.command(context, copy(route), command, this.#approval));
+      const receipt = copy(await api.command(context, copy(route), command, this.#approval,
+        () => current === this.#serial && this.#pending.get(resource) === pending));
       check(object(receipt), 'INVALID_RESPONSE');
       if (this.#pending.get(resource) !== pending) return;
       if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);
@@ -900,10 +909,14 @@ export class Interaction {
       return this.#serial;
     } catch (error) {
       if (current !== this.#serial && this.#pending.get(resource) !== pending) {
+        if (sourceAttempt(pending) && error.notSubmitted && this.#pending.get(resource)?.key === key) {
+          this.#pending.delete(resource);
+        }
         if (context === this.#session?.context && sessionError(error)) this.#fail(error);
         return;
       }
-      const unknown = !error.notSubmitted && (!error.status || error.status >= 500 || error.status === 408);
+      const unknown = !(sourceAttempt(pending) && error.notSubmitted) &&
+        (!error.status || error.status >= 500 || error.status === 408);
       if (edited && !unknown) edited.submitted = false;
       if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);
       else if (unknown) this.#pending.set(resource, { ...pending, unknown: true });

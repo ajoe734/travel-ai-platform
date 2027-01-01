@@ -421,20 +421,26 @@ export function application(fetchSession, domains = {}) {
   const scoped = context => (path, body, headers = {}, options = {}) => send(path, body,
     context.store_snapshot ? { ...headers, 'X-Store-Snapshot': context.store_snapshot } : headers, options);
 
-  // 撤回後 READ 會失效。只在這次登入與店家保留曾經送出的目標，供同渠道同版重播，絕不保存理由。
-  const withdrawals = new WeakMap();
+  // 撤回後 READ 會失效。選店快照會輪替，原事件歸屬依登入、操作人、店家、渠道及導入版本核對。
+  // 每次請求仍帶當次快照。只保留送出的來源識別與修訂，絕不保存理由。
+  const withdrawals = new Map();
+  let activeLogin;
   function events(context, channel, revision) {
-    if (!withdrawals.has(context)) withdrawals.set(context, new Map());
-    const history = withdrawals.get(context);
-    const scope = JSON.stringify([context.tenant_id, context.actor_id, context.store_snapshot, channel, revision]);
-    if (!history.has(scope)) history.set(scope, new Map());
-    return history.get(scope);
+    const login = context.login_ref ?? context;
+    if (login !== activeLogin) {
+      withdrawals.clear();
+      activeLogin = login;
+    }
+    const scope = JSON.stringify([context.tenant_id, context.actor_id, channel, revision]);
+    if (!withdrawals.has(scope)) withdrawals.set(scope, new Map());
+    return withdrawals.get(scope);
   }
 
   async function readOnboarding(context, channel) {
+    const writable = context.capabilities.includes('workbench:write');
     const data = await scoped(context)('onboarding?channel=' + segment(channel));
-    return onboardingView(context, data, channel, context.capabilities.includes('workbench:write'),
-      events(context, channel, data.revision).values());
+    return onboardingView(context, data, channel, writable,
+      writable ? events(context, channel, data.revision).values() : []);
   }
 
   return {
@@ -694,9 +700,9 @@ export function application(fetchSession, domains = {}) {
       if (list) check(Array.isArray(data.items), 'INVALID_RESPONSE');
       return { data, actions, view_state: data.view_state ?? (list && !data.items.length ? 'EMPTY' : 'READY') };
     },
-    async command(context, route, command, approval) {
+    async command(context, route, command, approval, isCurrent = () => true) {
       const request = scoped(context);
-      const { action, body, key } = command;
+      const { action, body, key } = route.group === 'onboarding' ? structuredClone(command) : command;
       const domain = domainFor(route.group);
       const travelerRoute = ['traveler', 'travelerWork'].includes(route.group) ||
         (route.group === 'workspace' && action === 'verify');
@@ -876,7 +882,7 @@ export function application(fetchSession, domains = {}) {
           // 文件換版、撤權不一定改動導入版次。寫入前再讀一次，直接呼叫 command 也要核對。
           try {
             const current = await readOnboarding(context, body.channel);
-            check(storeChangeAllowed('onboarding', current.data, action, body), 'STALE_FORM');
+            check(isCurrent() && storeChangeAllowed('onboarding', current.data, action, body), 'STALE_FORM');
           } catch (error) {
             // GET 沒有發出變更，不應產生「寫入結果未知」或允許重送。
             throw Object.assign(error, { notSubmitted: true });
