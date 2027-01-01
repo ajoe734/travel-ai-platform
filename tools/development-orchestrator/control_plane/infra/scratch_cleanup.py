@@ -2315,7 +2315,9 @@ class Sweep:
                 return
         candidates = {self._pytest_run_root(worker, repo) for repo in set(repos).difference(real_repos)}
         checkouts = [repo.parent if repo.name == ".git" else repo for repo in real_repos]
-        for run in sorted(path for path in candidates if path is not None):
+        # pytest-current 指向最新編號，驗證較早的目錄時仍需要該目標存在。
+        runs = (path for path in candidates if path is not None)
+        for run in sorted(runs, key=lambda path: int(path.name.removeprefix("pytest-"))):
             if any(repo.is_relative_to(run) or run.is_relative_to(repo) for repo in checkouts):
                 continue
             if self._out_of_time():

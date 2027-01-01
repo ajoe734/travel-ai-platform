@@ -1073,6 +1073,22 @@ def test_later(shared):
         with tarfile.open(self.archived()[0]) as archive:
             self.assertEqual(archive.extractfile(str(draft.relative_to(self.root))).read(), b"temp output")
 
+    def test_pytest_current_remains_valid_until_older_runs_are_verified(self) -> None:
+        run, state = self._ended_run("two-digit")
+        other = self._make_pytest_case_dir(run, "test_other", pytest_num=8)
+        draft = self._init_fixture_repo(other / "private", untracked=True) / "local.txt"
+        proven = []
+        for number in (9, 10):
+            case = self._make_pytest_case_dir(run, "test_case", pytest_num=number)
+            self._init_fixture_repo(case / "repo")
+            self.assertIsNotNone(scratch.write_pytest_fixture_git_provenance(case.parent))
+            proven.append(case.parent)
+        for apply in (False, True):
+            report = self.sweep(hours=7, state=state, protected_idle_hours=720, apply=apply)
+            self.assertEqual((report["removed"], report["archived"]), (2, 0), report)
+            self.assertEqual([path.exists() for path in proven], [not apply, not apply])
+            self.assertEqual(draft.read_text(), "temp output")
+
     def test_mixed_worker_rechecks_parent_claim_and_live_pytest_lock(self) -> None:
         run, state = self._ended_run("mixed-guard")
         good = self._make_pytest_case_dir(run, "test_ok", pytest_num=1)
