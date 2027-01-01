@@ -701,14 +701,14 @@ Thread 的回覆租約（`reply_lease`），不會變更 Case／Work 的 `curren
 
 ## 錯誤復原：`CHECK_ORIGINAL` 的收據查核
 
-`services/application/threads.py` 沒有為 `claim`／`release`／`reply`／`transfer` 提供
-`verify`／`reconcile` 動作，`project_workbench_timeline` 的回傳也沒有通用的 `resolved_key`
-欄位（那是其他群組既有 `verify` 域的慣例，見 `clients/full_v1/interaction.mjs` 既有
-`resolved_key` 檢查）。若這四個動作的 POST 回應遺失（網路中斷、逾時），`Interaction.submit()`
-既有機制會把該筆操作標記 `pending.unknown=true` 並進入 `CHECK_ORIGINAL`，之後只允許
-`verify`／`reconcile` 動作——但 `groups.thread` 沒有宣告這兩個動作，若不處理，畫面會永久卡在
-`actions=[]`、無法繼續。本卡在 `interaction.mjs` 的 `#load()` 新增 `thread` 專屬核對，改用操作
-本身已經是永久事實的既有欄位查核，不新增伺服器呼叫：
+`services/application/threads.py` 沒有為 `claim`／`release`／`reply`／`transfer` 提供獨立的
+結果查核寫入動作。若這四個動作的 POST 回應遺失（網路中斷、逾時），`Interaction.submit()`
+會把該筆操作標記 `pending.unknown=true` 並進入 `CHECK_ORIGINAL`；之後 `#load()` 僅放行
+`mayRecheck()` 核准的特定群組重查動作（`workspace.verify`、`traveler.payment-return`、
+`travelerWork.human`），不包含 `groups.thread` 的任何寫入動作，若無專屬核對，畫面會永久卡在
+`actions=[]`、無法繼續。因此 `clients/full_v1/interaction.mjs` 在 `#load()` 以 `thread` 專屬的
+`threadReconciliation()`／`confirmWeak()` 改用操作本身已經是永久事實的既有欄位查核，不新增
+額外寫入呼叫：
 
 單次重整讀到「看起來已完成」或「看起來完全未套用」都可能只是原逾時請求仍在路上、碰巧還沒
 套用的過渡態——client 送出請求後逾時（連線中斷），既不知道伺服器有沒有收到，也不知道伺服器
