@@ -20,7 +20,6 @@ from common import atomic_write_text, config_path, load_config, utc_now  # noqa:
 from control_plane.infra.scratch_cleanup import (  # noqa: E402
     Sweep,
     append_sweep_log,
-    open_task_texts,
     prune_sweep_logs,
     scratch_cleanup_settings,
 )
@@ -64,17 +63,11 @@ def main() -> int:
     sweep = None
     try:
         # An unreadable state would hide which runs are alive, so it is fatal.
-        state_text = args.state_file.read_text(encoding="utf-8")
-        status_text = args.status_file.read_text(encoding="utf-8")
-        board = json.loads(status_text)
         sweep = Sweep(
             args.settings,
             repo_root=args.repo_root,
-            state=json.loads(state_text),
             state_file=args.state_file,
             status_file=args.status_file,
-            documents=(state_text, status_text),
-            open_documents=open_task_texts(board),
             apply=args.apply,
             record=partial(append_sweep_log, args.report_dir) if args.report_dir else None,
         )

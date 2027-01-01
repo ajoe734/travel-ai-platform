@@ -41,8 +41,10 @@ import sys
 import tarfile
 import tempfile
 import time
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
@@ -454,55 +456,40 @@ def resolve_referenced_paths(
     base_roots: Iterable[Path] = (),
     allow_bare_name: bool = True,
 ) -> set[Path]:
-    resolved: set[Path] = set()
-    bases: list[Path] = []
-    seen_bases: set[str] = set()
-    for base in base_roots:
-        base_str = str(base)
-        if base_str not in seen_bases:
-            seen_bases.add(base_str)
-            bases.append(base)
-        try:
-            base_res = base.resolve(strict=False)
-        except (OSError, RuntimeError):
-            continue
-        base_res_str = str(base_res)
-        if base_res_str not in seen_bases:
-            seen_bases.add(base_res_str)
-            bases.append(base_res)
+    tokens = _reference_tokens(texts, allow_bare_name=allow_bare_name)
+    return _resolve_tokens(tokens, base_roots)
 
-    seen_tokens: set[str] = set()
-    for text in texts:
-        if not text:
-            continue
-        for token in extract_path_tokens_from_text(text, allow_bare_name=allow_bare_name):
-            if token in seen_tokens:
+
+def _reference_tokens(texts: Iterable[str], *, allow_bare_name: bool = True) -> set[str]:
+    return {
+        token for text in texts if text
+        for token in extract_path_tokens_from_text(text, allow_bare_name=allow_bare_name)
+    }
+
+
+def _resolve_tokens(tokens: Iterable[str], base_roots: Iterable[Path]) -> set[Path]:
+    resolved: set[Path] = set()
+    bases = set(base_roots)
+    for base in tuple(bases):
+        try:
+            bases.add(base.resolve(strict=False))
+        except (OSError, RuntimeError):
+            pass
+    for token in tokens:
+        if token.startswith(("/", "~/")):
+            try:
+                candidates = (Path(token).expanduser(),)
+            except (OSError, RuntimeError):
                 continue
-            seen_tokens.add(token)
-            if token.startswith("/"):
-                try:
-                    resolved.add(Path(token).resolve(strict=False))
-                except (OSError, RuntimeError):
+        else:
+            candidates = tuple(base / token for base in bases)
+        for candidate in candidates:
+            try:
+                if "/" not in token and not os.path.lexists(candidate):
                     continue
-            elif token.startswith("~/"):
-                try:
-                    resolved.add(Path(token).expanduser().resolve(strict=False))
-                except (OSError, RuntimeError):
-                    continue
-            elif bases:
-                is_bare = "/" not in token
-                for base in bases:
-                    candidate = base / token
-                    if is_bare:
-                        try:
-                            if not os.path.lexists(candidate):
-                                continue
-                        except OSError:
-                            continue
-                    try:
-                        resolved.add(candidate.resolve(strict=False))
-                    except (OSError, RuntimeError):
-                        continue
+                resolved.add(candidate.resolve(strict=False))
+            except (OSError, RuntimeError):
+                continue
     return resolved
 
 
@@ -532,13 +519,13 @@ def resolved_paths_reference_target(
         for target_res in target_resolved_set:
             if path_is_within_resolved(ref_res, target_res):
                 return True
-            if match_ancestors:
+            if match_ancestors and path_is_within_resolved(target_res, ref_res):
                 if ancestor_limit is not None and not path_is_within_resolved(ref_res, ancestor_limit):
                     continue
                 if is_too_broad_ancestor(ref_res, forbidden_roots=forbidden_ancestor_roots):
                     continue
                 try:
-                    if ref_res.is_dir() and path_is_within_resolved(target_res, ref_res):
+                    if ref_res.is_dir():
                         return True
                 except OSError:
                     continue
@@ -1211,13 +1198,59 @@ def socket_in_use_reason(path: Path, *, proc: Path = Path("/proc")) -> tuple[str
     return None, None
 
 
+class _ReferenceIndex:
+    """同一組文字只切詞一次。刪除前仍要重新解析可能已換目標的路徑。"""
+
+    def __init__(self, texts: tuple[str, ...], repo_root: Path) -> None:
+        self.texts = texts
+        self.literal = "\0".join(texts)
+        self.repo_root = repo_root
+
+    @cached_property
+    def tokens(self) -> set[str]:
+        return _reference_tokens(self.texts)
+
+    @cached_property
+    def paths(self) -> list[Path]:
+        return sorted(_resolve_tokens(self.tokens, (self.repo_root,)))
+
+    def matches(self, targets: tuple[Path, ...], forbidden: tuple[Path, ...], *, fresh: bool) -> bool:
+        if fresh:
+            return resolved_paths_reference_target(
+                _resolve_tokens(self.tokens, (self.repo_root,)), targets, forbidden_ancestor_roots=forbidden,
+            )
+        # Path 依路徑元件排序，子路徑緊跟在其父目錄之後。
+        for target in targets:
+            try:
+                target = target.resolve(strict=False)
+            except (OSError, RuntimeError):
+                pass
+            index = bisect_left(self.paths, target)
+            if index < len(self.paths) and self.paths[index].is_relative_to(target):
+                return True
+            for parent in target.parents:
+                index = bisect_left(self.paths, parent)
+                if index < len(self.paths) and self.paths[index] == parent:
+                    if not is_too_broad_ancestor(parent, forbidden_roots=forbidden) and parent.is_dir():
+                        return True
+        return False
+
+
+@dataclass
+class _LiveDocument:
+    stamp: tuple[int, ...]
+    text: str
+    data: dict[str, Any]
+    open_texts: tuple[str, ...]
+
+
 class Sweep:
     def __init__(
         self,
         settings: dict[str, Any],
         *,
         repo_root: Path,
-        state: dict[str, Any],
+        state: dict[str, Any] | None = None,
         state_file: Path | None = None,
         status_file: Path | None = None,
         documents: Iterable[str] = (),
@@ -1237,6 +1270,17 @@ class Sweep:
         self.record = record
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
+        self._live_files: dict[Path, _LiveDocument] = {}
+        # 同輪只保留近期版本，避免看板持續更新使快取無限成長。
+        self._references = lru_cache(maxsize=12)(_ReferenceIndex)
+        if state is None:
+            if self.state_file is None or self.status_file is None:
+                raise ValueError("missing state or live files")
+            runtime = self._read_live(self.state_file)
+            board = self._read_live(self.status_file)
+            state = runtime.data
+            documents = (runtime.text, board.text)
+            open_documents = board.open_texts
         self.documents = tuple(documents)
         self.open_documents = tuple(open_documents)
         archive_root = settings.get("archive_root")
@@ -1261,15 +1305,24 @@ class Sweep:
 
     # -- evidence that something still needs an entry
 
-    def _reference_base_roots(self) -> tuple[Path, ...]:
-        roots: list[Path] = [self.repo_root]
-        try:
-            resolved = self.repo_root.resolve(strict=False)
-            if resolved != self.repo_root:
-                roots.append(resolved)
-        except (OSError, RuntimeError):
-            pass
-        return tuple(roots)
+    def _read_live(self, path: Path, *, fresh: bool = False) -> _LiveDocument:
+        info = path.stat()
+        stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+        cached = self._live_files.get(path)
+        if cached is not None and not fresh and cached.stamp == stamp:
+            return cached
+        # 最後一次檢查一律讀內容，連原地等長覆寫都不能沿用舊版。
+        text = path.read_text(encoding="utf-8")
+        if cached is not None and cached.text == text:
+            cached.stamp = stamp
+            return cached
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError(f"{path.name} is not a JSON object")
+        open_texts = open_task_texts(data) if path == self.status_file else ()
+        doc = _LiveDocument(stamp, text, data, open_texts)
+        self._live_files[path] = doc
+        return doc
 
     def _entry_target_paths(self, name: str) -> tuple[Path, ...]:
         targets = [self.root / name]
@@ -1294,32 +1347,14 @@ class Sweep:
         board is written in Chinese, where "。" or "（" follows a path directly.
         Also resolves symlink and repo-relative aliases when `resolve_aliases` is True.
         """
-        if self._literal_refers_to(text, name):
-            return True
-        if not resolve_aliases or not text:
-            return False
-        resolved_refs = resolve_referenced_paths((text,), base_roots=self._reference_base_roots())
-        if not resolved_refs:
-            return False
-        return resolved_paths_reference_target(
-            resolved_refs,
-            self._entry_target_paths(name),
-            match_ancestors=True,
-            forbidden_ancestor_roots=self._forbidden_ancestor_roots(),
-        )
+        if not resolve_aliases:
+            return self._literal_refers_to(text, name)
+        return self._texts_refer_to((text,), name)
 
-    def _texts_refer_to(self, texts: Iterable[str], name: str) -> bool:
-        materialized = tuple(texts)
-        if any(self._literal_refers_to(text, name) for text in materialized):
-            return True
-        resolved_refs = resolve_referenced_paths(materialized, base_roots=self._reference_base_roots())
-        if not resolved_refs:
-            return False
-        return resolved_paths_reference_target(
-            resolved_refs,
-            self._entry_target_paths(name),
-            match_ancestors=True,
-            forbidden_ancestor_roots=self._forbidden_ancestor_roots(),
+    def _texts_refer_to(self, texts: Iterable[str], name: str, *, fresh: bool = False) -> bool:
+        index = self._references(tuple(texts), self.repo_root)
+        return self._literal_refers_to(index.literal, name) or index.matches(
+            self._entry_target_paths(name), self._forbidden_ancestor_roots(), fresh=fresh,
         )
 
     @staticmethod
@@ -1332,16 +1367,19 @@ class Sweep:
             return False
         return True
 
-    def _state_protects_entry(self, state_obj: dict[str, Any], name: str) -> bool:
-        def contains_ref(value: Any) -> bool:
+    def _state_protects_entry(self, state_obj: dict[str, Any], name: str, *, fresh: bool = False) -> bool:
+        def strings(value: Any) -> Iterable[str]:
             if isinstance(value, str):
-                return self.refers_to(value, name)
-            if isinstance(value, dict):
-                return any(contains_ref(k) or contains_ref(v) for k, v in value.items())
-            if isinstance(value, list):
-                return any(contains_ref(item) for item in value)
-            return False
+                yield value
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    yield key
+                    yield from strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from strings(item)
 
+        references = []
         workers = state_obj.get("workers") or {}
         if isinstance(workers, dict):
             for run_id, worker in workers.items():
@@ -1351,12 +1389,11 @@ class Sweep:
                 if status in ACTIVE_WORKER_STATUSES or self._pid_is_alive(worker.get("pid")):
                     if run_scratch_dir(self.root, run_id).name == name:
                         return True
-                    if contains_ref(worker):
-                        return True
+                    references.append(worker)
         for lease_key in ("leases", "worker_leases", "active_leases", "locks"):
             lease_data = state_obj.get(lease_key)
-            if lease_data and contains_ref(lease_data):
-                return True
+            if lease_data:
+                references.append(lease_data)
         queue_events = (state_obj.get("queue") or {}).get("events") if isinstance(state_obj.get("queue"), dict) else None
         if isinstance(queue_events, dict):
             for record in queue_events.values():
@@ -1364,38 +1401,34 @@ class Sweep:
                     continue
                 if str(record.get("status") or "").strip().lower() in {"completed", "failed", "done"}:
                     continue
-                if contains_ref(record):
-                    return True
-        return False
+                references.append(record)
+        return self._texts_refer_to(strings(references), name, fresh=fresh)
 
-    def _refresh_live_protection(self, name: str, *, protected: bool = False) -> str | None:
-        """Re-read board, state, and lease files right before removing an entry."""
+    def _refresh_live_protection(
+        self, name: str, *, protected: bool = False, fresh: bool = False,
+    ) -> str | None:
+        """最終移除前以 fresh=True 複查即時看板、worker 與租約。"""
         if (self.root / name / ".orchestrator-session").exists():
             return "session_claimed"
         if self.status_file is not None:
             try:
-                status_text = self.status_file.read_text(encoding="utf-8")
-                board = json.loads(status_text)
-                fresh_open = open_task_texts(board)
+                board = self._read_live(self.status_file, fresh=fresh)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.errors.append(f"{name}: unreadable status_file: {exc}"[:240])
                 return "open_task_unreadable"
-            if self._texts_refer_to(fresh_open, name):
+            if self._texts_refer_to(board.open_texts, name, fresh=fresh):
                 return "open_task"
-            if protected and self.refers_to(status_text, name, resolve_aliases=True):
+            if protected and self._texts_refer_to((board.text,), name, fresh=fresh):
                 return "mentioned"
         if self.state_file is not None:
             try:
-                state_text = self.state_file.read_text(encoding="utf-8")
-                fresh_state = json.loads(state_text)
-                if not isinstance(fresh_state, dict):
-                    raise ValueError("runtime state is not a JSON object")
+                runtime = self._read_live(self.state_file, fresh=fresh)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.errors.append(f"{name}: unreadable state_file: {exc}"[:240])
                 return "state_unreadable"
-            if self._state_protects_entry(fresh_state, name):
+            if self._state_protects_entry(runtime.data, name, fresh=fresh):
                 return "active_run"
-            if protected and self.refers_to(state_text, name, resolve_aliases=True):
+            if protected and self._texts_refer_to((runtime.text,), name, fresh=fresh):
                 return "mentioned"
         return None
 
@@ -2252,7 +2285,7 @@ class Sweep:
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
         protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
-        if protected and self._texts_refer_to(self.documents, name):
+        if protected and any(self._texts_refer_to((doc,), name) for doc in self.documents):
             return self.keep("mentioned")
         live_reason = self._refresh_live_protection(name, protected=protected)
         if live_reason:
@@ -2302,8 +2335,8 @@ class Sweep:
         # Re-read live board, state, and session claims AFTER expensive proc,
         # socket, and full-tree scans, immediately before logging/removal.
         if reason is None:
-            reason = self._refresh_live_protection(name, protected=protected)
-        if reason is None and self.status_file is None and self._texts_refer_to(self.open_documents, name):
+            reason = self._refresh_live_protection(name, protected=protected, fresh=True)
+        if reason is None and self.status_file is None and self._texts_refer_to(self.open_documents, name, fresh=True):
             reason = "open_task"
         if reason:
             if archive:
