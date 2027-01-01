@@ -34,8 +34,8 @@ from connectors.messaging.text import (
     VerifiedDeliveryReceiptEnvelope,
     VerifiedExternalConversationCloseEnvelope,
     VerifiedInboundTextEnvelope,
+    _NEXT_ACTION_BY_STATUS,
     _UUID_RE,
-    _canonical_hash,
     _require_nonblank,
     _require_nonneg_int,
     _require_pos_int,
@@ -49,19 +49,11 @@ from connectors.messaging.text import (
 from connectors.types import SideEffect
 from services.conversations.handoff import AiOutput
 from services.conversations.identity_resolution import CaseView, IdentityResolver, Subject
-from services.conversations.inbound import _inbox_replay
+from services.conversations.inbound import _canonical_hash, _inbox_replay
 from services.conversations.outbound import OrderTerms, ReplyAccess, ScaleLookup, prepare_reply
 from specs.full_v1.shared.thread_scope import check_lease, check_proposal
 from specs.full_v1.shared.validation import validate
 
-
-_NEXT_ACTION_BY_STATUS: dict[str, str] = {
-    "QUEUED": "WAIT",
-    "ACCEPTED": "WAIT",
-    "UNKNOWN": "RECONCILE",
-    "FAILED": "CHECK_RESEND_POLICY",
-    "DELIVERED": "NONE",
-}
 
 _CANONICAL_COMPARE_FIELDS = (
     "event_type",
@@ -1253,38 +1245,24 @@ def apply_text_delivery_receipt(
                 source_event_id=envelope.source_event_id,
                 existing_event_id=existing_thread_event["event_id"],
             )
-        if existing_read is not None:
-            if existing_read == mapped.read_replay:
-                return TextDeliveryResult(
-                    outcome="DUPLICATE",
-                    thread=deepcopy(thread),
-                    event=None,
-                    delivery_status=current_status or "UNKNOWN",
-                    read_evidence=existing_read.read_evidence,
-                    reconciliation_required=False,
-                    can_auto_resend=False,
-                    next_action="NONE",
-                    delivery_confirmed=True,
-                    work_notification_verified=False,
-                    read_replay=existing_read,
-                )
+        if existing_read is not None and existing_read != mapped.read_replay:
             raise ReplayConflictError(
                 "same read receipt source_event_id replayed with different evidence",
                 source_event_id=envelope.source_event_id,
             )
-
+        replay = existing_read or mapped.read_replay
         return TextDeliveryResult(
-            outcome="APPLIED",
+            outcome="DUPLICATE" if existing_read is not None else "APPLIED",
             thread=deepcopy(thread),
             event=None,
-            delivery_status="DELIVERED",
-            read_evidence=mapped.read_evidence,
+            delivery_status=current_status,
+            read_evidence=replay.read_evidence,
             reconciliation_required=False,
             can_auto_resend=False,
-            next_action="NONE",
+            next_action=mapped.next_action,
             delivery_confirmed=True,
             work_notification_verified=False,
-            read_replay=mapped.read_replay,
+            read_replay=replay,
         )
 
     assert mapped.event is not None and mapped.delivery_status is not None
@@ -1294,39 +1272,31 @@ def apply_text_delivery_receipt(
             source_event_id=envelope.source_event_id,
         )
     if existing_thread_event is not None:
-        if _same_canonical_source_event(existing_thread_event, mapped.event):
-            current_status, _ = _attempt_state(
-                prior_projection, envelope.response_event_id, session_id, envelope.attempt
+        if not _same_canonical_source_event(existing_thread_event, mapped.event):
+            raise ReplayConflictError(
+                "same delivery receipt source_event_id replayed with different content or binding",
+                source_event_id=envelope.source_event_id,
+                existing_event_id=existing_thread_event["event_id"],
             )
-            effective = current_status or mapped.delivery_status
-            return TextDeliveryResult(
-                outcome="DUPLICATE",
-                thread=deepcopy(thread),
-                event=deepcopy(existing_thread_event),
-                delivery_status=effective,
-                read_evidence=mapped.read_evidence,
-                reconciliation_required=(effective == "UNKNOWN"),
-                can_auto_resend=False,
-                next_action=_NEXT_ACTION_BY_STATUS[effective],
-                delivery_confirmed=(effective == "DELIVERED"),
-                work_notification_verified=False,
-            )
-        raise ReplayConflictError(
-            "same delivery receipt source_event_id replayed with different content or binding",
-            source_event_id=envelope.source_event_id,
-            existing_event_id=existing_thread_event["event_id"],
+        current_status, _ = _attempt_state(
+            prior_projection, envelope.response_event_id, session_id, envelope.attempt
         )
+        effective = current_status or mapped.delivery_status
+        candidate = deepcopy(thread)
+    else:
+        effective = mapped.delivery_status
+        candidate = _append_text_event(adapter, thread, prior_projection, mapped.event)
 
     return TextDeliveryResult(
-        outcome="APPLIED",
-        thread=_append_text_event(adapter, thread, prior_projection, mapped.event),
-        event=deepcopy(mapped.event),
-        delivery_status=mapped.delivery_status,
+        outcome="DUPLICATE" if existing_thread_event is not None else "APPLIED",
+        thread=candidate,
+        event=deepcopy(existing_thread_event or mapped.event),
+        delivery_status=effective,
         read_evidence=mapped.read_evidence,
-        reconciliation_required=mapped.reconciliation_required,
+        reconciliation_required=(effective == "UNKNOWN"),
         can_auto_resend=False,
-        next_action=mapped.next_action,
-        delivery_confirmed=(mapped.delivery_status == "DELIVERED"),
+        next_action=_NEXT_ACTION_BY_STATUS[effective],
+        delivery_confirmed=(effective == "DELIVERED"),
         work_notification_verified=False,
     )
 

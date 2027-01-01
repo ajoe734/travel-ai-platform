@@ -9,114 +9,315 @@ import { documentFixture, documentRef, versionedDocument, sourceReceipt, environ
 const merchant = { tenant_id: 'A', actor_id: 'staff-1', subject_kind: 'MERCHANT_USER', capabilities: ['workbench:read', 'workbench:write'] };
 const traveler = { tenant_id: 'A', subject_kind: 'TRAVELER', capabilities: ['traveler:work:read'] };
 const response = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
-const api = (domains, context = merchant) => application(async path => {
-  assert.equal(path, '/v1/context');
-  return response(context);
-}, domains);
+const client = (serve, context = merchant) => application(async (path, options) =>
+  path === '/v1/context' ? response(context) : serve(path, options));
 const deferred = () => {
   let resolve, reject;
   const promise = new Promise((yes, no) => { resolve = yes; reject = no; });
   return { promise, resolve, reject };
 };
 const card = {
+  id: 'review', work_id: 'd', status: 'PENDING', can_decide: true, revision: 2,
+  payload_hash: 'v2', nonce: 'review-2', expires_at: '2099-01-01T00:00:00Z', amount: '18900', currency: 'TWD',
   reason: '交通新價超出本案授權，需旅客重新同意',
   evidence_summary: '車行報價 v3，TWD 18,600 → 18,900（增加 300）',
+  impact: '等待旅客同意後才能派送',
   options: [{ option_id: 'new', description: '依新價詢問旅客' }, { option_id: 'hold', description: '暫緩' }],
 };
-const voice = { status_text: '查詢中', requirement_text: '週日', result_text: '週六保留待查核' };
+const review = '/v1/bookings/d/challenge';
+const route = { group: 'thread', id: 'case' };
+const reply = text => ({ text, causation_id: 'inbound', expected_epoch: 4 });
+const timeline = (tenant_id = 'A', id = route.id) => ({
+  header: { tenant_id, thread: { tenant_id, id }, revision: 5, ownership: {
+    state: 'HUMAN_ACTIVE', lease_active: true, owner: { id: 'staff-1', tenant_id }, owner_epoch: 4,
+  } }, events: [], sessions: [],
+});
+const homeWork = tenant_id => ({ tenant_id, work_id: 'work-' + tenant_id, status: 'RUNNING', objective: '核對發車時間' });
+const team = (tenant = 'A', send = () => assert.fail('沒有預期的請求')) => client((path, options) => {
+  if (path === '/v1/workbench/home') return response({ items: [homeWork(tenant)] });
+  if (path.endsWith('/timeline')) return response(timeline(tenant, path.split('/').at(-2)));
+  return send(path, options);
+}, { ...merchant, tenant_id: tenant });
 
-// 外部回覆分開提供，控制器不得從送出操作自行推定任何一個分支。
-const journeys = [
-  ['J-02', 'conversation', 'unlink', { reason: '同名不同人' }, { channel: 'OTA A', pickup: false },
-    { linked: false, order: '需重新核身' }, { linked: true, conflict: '已被接手' }, 'note'],
-  ['J-03', 'voice', 'interrupt', { correction: '改週日' }, { ...voice, requirement_text: '週六' },
-    { ...voice, result_text: '舊保留未成立，查詢週日' }, { ...voice, status_text: '通話結束' }, 'verify'],
-  ['J-04', 'voice', 'resume', { reference: '原案' }, { ...voice, status_text: '斷線' },
-    { ...voice, status_text: '人員已接通' }, { ...voice, status_text: '無人接聽', owner: '值班人員' }, 'callback'],
-  ['J-05', 'quote', 'consent', { quote: '住宿 v1' }, { quote: '住宿 v1', nights: 2, supplier: '旅館' },
-    { room: '已確認', reminder: '已送達' }, { payment: '已付款', room: '結果未知' }, 'verify'],
-  ['J-06', 'decision', 'choose', { option_id: 'new' }, card,
-    { transfer: '已調整', connection: '已核對' }, { transfer: '保留過期', hotel: '維持' }, 'alternative'],
-  ['J-07', 'aftercare', 'change', { request: '雨備場次' }, { session: '天候取消' },
-    { session: '改期成立', pickup: '已同步' }, { session: '額滿', ticket: '待核對' }, 'verify'],
-  ['J-08', 'aftercare', 'redeliver', { delivery: '原票' }, { issued: true, delivered: false },
-    { issued: true, delivered: true }, { issued: true, delivered: false, contact: '未驗證' }, 'verify'],
-  ['J-09', 'package', 'consent', { quote: 'v3' }, { quote: 'v3', total: 18900, previous: 18600, currency: 'TWD' },
-    { confirmed: 4, paid: true }, { confirmed: 3, waiting: '交通', remaining: '限時保留' }, 'followUp'],
-  ['J-10', 'aftercare', 'cancel', { reason: '原條件可退' }, { refund: '待處理', complaint: '追蹤' },
-    { refund: '原路退回', complaint: '追蹤' }, { refund: '受理', complaint: '追蹤' }, 'verify'],
-  ['J-11', 'work', 'stop', { reason: '停止未發布部分' }, { live: 1, review: 'A', unknown: 'B', manual: 'C' },
-    { live: 2, stopped: 'C' }, { live: 1, unknown: 'B', stopped: 'C' }, 'verify'],
-  ['J-15', 'work', 'take-over', { case_id: 'case', reason: '人工核對' }, { owner: 'AI' },
-    { owner: '我', aiReply: false }, { owner: '其他人', aiReply: false }, 'verify'],
+const futureAt = '2099-06-01T00:00:00Z';
+const pastAt = '2026-01-01T00:00:00Z';
+const journeyId = '11111111-1111-4111-8111-111111111111';
+const complaintId = '22222222-2222-4222-8222-222222222222';
+const orderId = '33333333-3333-4333-8333-333333333333';
+const refundId = '44444444-4444-4444-8444-444444444444';
+const hash64 = 'a'.repeat(64);
+const singleQuote = (overrides = {}) => ({
+  kind: 'lodging', product_id: 'room-1', party_size: 2, units: 1,
+  unit_price_minor_units: '5200', total_amount_minor_units: '10400',
+  currency: 'TWD', currency_scale_ref: 'iso4217-TWD', terms: { cancel: 'free' },
+  expires_at: futureAt, sources: {
+    price: { observed_at: pastAt, expires_at: futureAt },
+    inventory: { observed_at: pastAt, expires_at: futureAt },
+  }, ...overrides,
+});
+const agencyQuote = (revision, amount, status = 'REQUESTED', supply_label = '部分確認') => ({
+  kind: 'agency', revision, expires_at: futureAt, supply_label,
+  totals_minor: { TWD: String(15000 + Number(amount)) },
+  delta_minor: { TWD: revision > 2 ? '300' : '0' },
+  lines: {
+    hotel: { kind: 'lodging', status: 'CONFIRMED', amount: '10400', currency: 'TWD',
+      currency_scale_ref: 'iso4217-TWD', units: 1, party_size: 2, expires_at: futureAt,
+      sources: { price: { observed_at: pastAt, expires_at: futureAt }, inventory: { observed_at: pastAt, expires_at: futureAt } } },
+    transfer: { kind: 'transport', status, amount, currency: 'TWD',
+      currency_scale_ref: 'iso4217-TWD', units: 1, party_size: 2, expires_at: futureAt,
+      sources: { price: { observed_at: pastAt, expires_at: futureAt }, inventory: { observed_at: pastAt, expires_at: futureAt } } },
+    activity: { kind: 'activity', status: 'CONFIRMED', amount: '3200', currency: 'TWD',
+      currency_scale_ref: 'iso4217-TWD', units: 1, party_size: 2, expires_at: futureAt,
+      sources: { price: { observed_at: pastAt, expires_at: futureAt }, inventory: { observed_at: pastAt, expires_at: futureAt } } },
+    ticket: { kind: 'ticket', status: 'CONFIRMED', amount: '1400', currency: 'TWD',
+      currency_scale_ref: 'iso4217-TWD', units: 1, party_size: 2, expires_at: futureAt,
+      sources: { price: { observed_at: pastAt, expires_at: futureAt }, inventory: { observed_at: pastAt, expires_at: futureAt } } },
+  },
+});
+const travelerContactContext = { ...traveler, capabilities: [
+  'traveler:work:read', 'traveler:contact:read', 'traveler:contact:message',
+  'traveler:contact:human', 'traveler:complaint:read', 'traveler:complaint:reopen',
+  'traveler:booking:confirm', 'traveler:refund:confirm',
+] };
+const refundPreviewData = (consent_status = 'PENDING') => ({
+  id: refundId, order_id: orderId, revision: 2, payload_hash: hash64,
+  amount: 5000, fee: 0, currency: 'TWD', currency_scale_ref: 'iso4217-TWD',
+  route: 'original', expires_at: futureAt, consent_status,
+});
+const travelerComplaint = (status = 'RESOLVED', revision = 3, available_actions = ['reopen']) => ({
+  id: complaintId, order_id: orderId, revision, status, channel: 'WEB',
+  remedies: [], unresolved_items: ['原票送達查核'],
+  ...(status === 'RESOLVED' ? { reopen_due_at: futureAt } : {}),
+  available_actions,
+});
+const merchantComplaint = (status = 'OPEN', revision = 2, available_actions = ['follow-up']) => ({
+  tenant_id: 'A', work_id: journeyId, id: complaintId, order_id: orderId, revision, status, channel: 'WEB',
+  remedies: [], unresolved_items: ['雨備場次'], follow_up_due_at: futureAt, available_actions,
+});
+
+// 外部回覆分開提供，改走現行 thread／work／traveler／travelerWork／decision 正式路徑。
+const formalJourneys = [
+  {
+    name: 'J-02 旅客詢問', context: travelerContactContext,
+    route: { group: 'travelerWork', id: journeyId }, action: 'ask', body: { message: '確認接送時間' },
+    readPath: '/v1/traveler/works/' + journeyId, postPath: '/v1/traveler/works/' + journeyId + '/ask',
+    before: () => ({ work_id: journeyId, status: 'RUNNING', contact: { channel: 'WEB', status: 'AI_ACTIVE', owner_epoch: 1,
+      events: [], receipts: [], available_actions: ['ask'] } }),
+    after: key => ({ work_id: journeyId, status: 'RUNNING', contact: { channel: 'WEB', status: 'AI_ACTIVE', owner_epoch: 1,
+      events: [{ event_id: key, sequence: 1, event_type: 'INBOUND_MESSAGE', channel_type: 'WEB', occurred_at: pastAt, content_available: true }],
+      receipts: [], available_actions: ['ask'] } }),
+    receipt: key => ({ work_id: journeyId, event_id: key, action: 'ask', outcome: 'CREATED', channel: 'WEB' }),
+  },
+  {
+    name: 'J-03 旅客更正需求', context: travelerContactContext,
+    route: { group: 'travelerWork', id: journeyId }, action: 'correct', body: { correction: '改週日入住' },
+    readPath: '/v1/traveler/works/' + journeyId, postPath: '/v1/traveler/works/' + journeyId + '/correct',
+    before: () => ({ work_id: journeyId, status: 'RUNNING', contact: { channel: 'WEB', status: 'AI_ACTIVE', owner_epoch: 1,
+      events: [], receipts: [], available_actions: ['correct'] } }),
+    after: key => ({ work_id: journeyId, status: 'RUNNING', contact: { channel: 'WEB', status: 'AI_ACTIVE', owner_epoch: 1,
+      events: [{ event_id: key, sequence: 1, event_type: 'INBOUND_MESSAGE', channel_type: 'WEB', occurred_at: pastAt, content_available: true }],
+      receipts: [], available_actions: ['correct'] } }),
+    receipt: key => ({ work_id: journeyId, event_id: key, action: 'correct', outcome: 'CREATED', channel: 'WEB' }),
+  },
+  {
+    name: 'J-04 旅客要求真人接手', context: travelerContactContext,
+    route: { group: 'travelerWork', id: journeyId }, action: 'human', body: { expected_epoch: 2 },
+    readPath: '/v1/traveler/works/' + journeyId, postPath: '/v1/traveler/works/' + journeyId + '/human',
+    before: () => ({ work_id: journeyId, status: 'RUNNING', contact: { channel: 'WEB', status: 'AI_ACTIVE', owner_epoch: 2, available_actions: ['human'] } }),
+    after: () => ({ work_id: journeyId, status: 'RUNNING', contact: { channel: 'WEB', status: 'HUMAN_REQUESTED', owner_epoch: 3, available_actions: [] } }),
+    receipt: () => ({ work_id: journeyId, status: 'HUMAN_REQUESTED', owner_epoch: 3 }),
+  },
+  {
+    name: 'J-05 旅客確認單項訂位', context: travelerContactContext, nonce: 'n-j05',
+    route: { group: 'traveler', id: journeyId, orderId }, action: 'accept', body: { quote: 'q-j05' },
+    readPath: '/v1/bookings/' + journeyId + '/challenge', postPath: '/v1/bookings/' + journeyId + '/confirm',
+    before: () => ({ id: 'dec-j05', work_id: journeyId, revision: 1, payload_hash: hash64, nonce: 'n-j05',
+      quote_id: 'q-j05', consent_status: 'PENDING', expires_at: futureAt, quote: singleQuote() }),
+    after: () => ({ id: 'dec-j05', work_id: journeyId, revision: 2, payload_hash: hash64,
+      quote_id: 'q-j05', consent_status: 'ACCEPTED', expires_at: futureAt, quote: singleQuote(),
+      available_actions: ['payment-handoff', 'payment-return'] }),
+    afterActions: ['payment-handoff', 'payment-return'],
+    receipt: () => ({ work_id: journeyId, consent_status: 'ACCEPTED', status: 'WAITING_DECISION' }),
+  },
+  {
+    name: 'J-06 商家決策核准', context: merchant, nonce: 'review-2',
+    route: { group: 'decision', id: 'd' }, action: 'choose', body: { option_id: 'new' },
+    readPath: review, postPath: '/v1/bookings/d/approve',
+    before: () => card,
+    after: () => ({ ...card, status: 'DECIDED', can_decide: false, nonce: undefined }),
+    afterActions: [],
+    receipt: () => ({ status: 'RUNNING' }),
+  },
+  {
+    name: 'J-07 商家客訴跟催', context: merchant,
+    route: { group: 'work', id: journeyId }, action: 'follow-up',
+    body: { operation: 'FOLLOW_UP', complaint_id: complaintId, order_id: orderId, expected_revision: 2,
+      expected_due_at: futureAt, unresolved_items: ['雨備場次'], waiting_for_customer: false },
+    readPath: '/v1/workbench/works/' + journeyId + '/status', postPath: '/v1/journeys/' + journeyId + '/complain',
+    before: () => ({ work_id: journeyId, work_type: 'BOOKING', order_ref: orderId, status: 'RUNNING', complaints: [merchantComplaint()] }),
+    after: () => ({ work_id: journeyId, work_type: 'BOOKING', order_ref: orderId, status: 'RUNNING',
+      complaints: [merchantComplaint('RESOLVING', 3, ['follow-up'])] }),
+    receipt: () => ({ complaint_id: complaintId, revision: 3, status: 'RESOLVING' }),
+  },
+  {
+    name: 'J-08 旅客客訴重開', context: travelerContactContext,
+    route: { group: 'travelerWork', id: journeyId }, action: 'reopen',
+    body: { operation: 'REOPEN', complaint_id: complaintId, expected_revision: 3, expected_due_at: futureAt,
+      reason: '仍未收到原票', evidence: '信箱查無收據', unresolved_items: ['原票送達查核'] },
+    readPath: '/v1/traveler/works/' + journeyId, postPath: '/v1/journeys/' + journeyId + '/complain',
+    maskedBody: true,
+    before: () => ({ work_id: journeyId, order_ref: orderId, status: 'COMPLETED',
+      order: { status: 'CONFIRMED', payment_status: 'CAPTURED', supplier_booking_status: 'CONFIRMED', refunds: [] },
+      complaint: travelerComplaint() }),
+    after: () => ({ work_id: journeyId, order_ref: orderId, status: 'COMPLETED',
+      order: { status: 'CONFIRMED', payment_status: 'CAPTURED', supplier_booking_status: 'CONFIRMED', refunds: [] },
+      complaint: travelerComplaint('REOPENED', 4, []) }),
+    receipt: () => ({ complaint_id: complaintId, revision: 4, status: 'REOPENED' }),
+  },
+  {
+    name: 'J-09 旅客確認組合報價', context: travelerContactContext, nonce: 'n-j09',
+    route: { group: 'traveler', id: journeyId }, action: 'accept', body: { quote: 'pkg-v3' },
+    readPath: '/v1/bookings/' + journeyId + '/challenge', postPath: '/v1/bookings/' + journeyId + '/confirm',
+    before: () => ({ id: 'dec-j09', work_id: journeyId, revision: 3, payload_hash: hash64, nonce: 'n-j09',
+      quote_id: 'pkg-v3', consent_status: 'PENDING', expires_at: futureAt, quote: agencyQuote(3, '3900') }),
+    after: () => ({ id: 'dec-j09', work_id: journeyId, revision: 4, payload_hash: hash64,
+      quote_id: 'pkg-v3', consent_status: 'ACCEPTED', expires_at: futureAt, quote: agencyQuote(3, '3900') }),
+    afterActions: [],
+    receipt: () => ({ work_id: journeyId, consent_status: 'ACCEPTED', status: 'WAITING_SUPPLY' }),
+  },
+  {
+    name: 'J-10 旅客確認原路退款試算', context: travelerContactContext, nonce: 'n-j10',
+    route: { group: 'traveler', id: refundId, workId: journeyId, orderId, query: { purpose: 'refund' }, preview: refundPreviewData('PENDING') },
+    action: 'accept', body: { quote: refundId },
+    readPath: '/v1/refunds/' + refundId + '/challenge', postPath: '/v1/refunds/' + refundId + '/confirm',
+    before: () => ({ ...refundPreviewData('PENDING'), nonce: 'n-j10' }),
+    after: () => refundPreviewData('ACCEPTED'),
+    afterRejects: 'STALE_PREVIEW',
+    receipt: () => ({ preview_id: refundId, status: 'ACCEPTED' }),
+  },
+  {
+    name: 'J-11 商家停止工作', context: merchant,
+    route: { group: 'work', id: journeyId }, action: 'stop', body: { reason: '停止未發布部分' },
+    readPath: '/v1/workbench/works/' + journeyId + '/status', postPath: '/v1/workbench/works/' + journeyId + '/stop',
+    before: () => ({ work_id: journeyId, status: 'WAITING_EXTERNAL', stop_requested: false, available_actions: ['stop'] }),
+    after: () => ({ work_id: journeyId, status: 'WAITING_EXTERNAL', stop_requested: true, available_actions: [] }),
+    receipt: () => ({ work: { id: journeyId, tenant_id: 'A' }, cancelled: [], reconcile: [] }),
+  },
+  {
+    name: 'J-15 商家工作接手', context: merchant,
+    route: { group: 'work', id: journeyId }, action: 'take-over', body: { case_id: 'case-1', reason: '人工核對' },
+    readPath: '/v1/workbench/works/' + journeyId + '/status', postPath: '/v1/workbench/works/' + journeyId + '/take-over',
+    before: () => ({ work_id: journeyId, status: 'RUNNING', owner: { actor_kind: 'AI' } }),
+    after: () => ({ work_id: journeyId, status: 'RUNNING', owner: { actor_kind: 'EMPLOYEE' } }),
+    receipt: () => ({ owner_revision: 1 }),
+  },
 ];
 
-for (const [journey, group, action, body, before, normal, exception, follow] of journeys) {
-  for (const partial of [false, true]) test(journey + (partial ? ' 例外' : ' 正常'), async () => {
+for (const j of formalJourneys) {
+  for (const lost of [false, true]) test(j.name + (lost ? ' 例外 503' : ' 正常'), async () => {
     const ui = new Interaction();
     const sent = [];
     const receipt = deferred();
-    const route = { group, id: journey };
-    let view = { data: before, version: 'v1', actions: [action] };
-    await ui.connect(api({ [group]: {
-      read: async target => { assert.deepEqual(target, route); return view; },
-      command: async (target, command) => { sent.push({ target, command }); return receipt.promise; },
-    } }), 'staff');
-    await ui.open(route);
-    assert.deepEqual(ui.state.data, before);
+    let current = j.before();
+    await ui.connect(client((path, options = {}) => {
+      if (path === j.readPath) return response(current);
+      assert.equal(path, j.postPath);
+      sent.push(options);
+      return receipt.promise;
+    }, j.context), 'actor');
+    await ui.open(j.route);
     const { token } = ui.state;
-    const post = ui.submit(token, action, body);
+    const post = ui.submit(token, j.action, j.body);
     assert.equal(ui.state.phase, 'SUBMITTING');
-    await assert.rejects(ui.submit(token, action, body));
+    await assert.rejects(ui.submit(token, j.action, j.body));
     assert.equal(sent.length, 1);
-    assert.deepEqual(sent[0].target, route);
-    assert.deepEqual(sent[0].command.body, body);
-    assert.equal(sent[0].command.version, 'v1');
-    assert.ok(sent[0].command.key);
-    receipt.resolve({ accepted: true });
+    assert.equal(sent[0].method, 'POST');
+    const key = sent[0].headers['Idempotency-Key'];
+    assert.ok(key);
+    if (j.nonce) assert.equal(sent[0].headers['X-Approval-Nonce'], j.nonce);
+    if (lost) {
+      receipt.resolve(response({ code: 'UNAVAILABLE' }, 503));
+      await post;
+      assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+      assert.equal(ui.state.pending.key, key);
+      if (j.maskedBody) assert.equal(ui.state.pending.body, undefined);
+      await ui.refresh();
+      if (j.action === 'choose') assert.equal(ui.state.pending, undefined);
+      else assert.equal(ui.state.pending?.key, key);
+      await assert.rejects(ui.submit(token, j.action, j.body));
+      assert.equal(sent.length, 1);
+      return;
+    }
+    receipt.resolve(response(j.receipt(key)));
     await post;
     assert.equal(ui.state.phase, 'RECEIVED');
     assert.equal(ui.state.data, undefined);
-    view = { version: 'v2', data: partial ? exception : normal, actions: partial ? [follow] : [],
-      view_state: partial ? 'PARTIAL' : 'READY' };
+    current = j.after(key);
     await ui.refresh();
-    assert.equal(ui.state.phase, view.view_state);
-    assert.deepEqual(ui.state.data, view.data);
-    assert.deepEqual(ui.state.actions, view.actions);
-    await assert.rejects(ui.submit(token, action, body));
+    if (j.afterRejects) assert.equal(ui.state.error?.code, j.afterRejects);
+    else if (j.afterActions) assert.deepEqual(ui.state.actions, j.afterActions);
+    await assert.rejects(ui.submit(token, j.action, j.body));
     assert.equal(sent.length, 1);
   });
 }
 
-const view = (data, actions, version = '1') => ({ data, actions, version });
-const route = { group: 'conversation', id: 'case' };
-const conversation = { read: async () => view({ latest: '原訊息' }, ['reply', 'note']) };
-
-test('切店、帳號、案件、內外訊息及登出各自隔離，舊表單與晚到結果失效', async () => {
+for (const status of [200, 409, 503]) test('J-15 Thread 回覆版本綁定，HTTP ' + status, async () => {
   const ui = new Interaction();
-  const first = api({ conversation });
+  const sent = [];
+  const receipt = deferred();
+  await ui.connect(team('A', (path, options) => {
+    assert.equal(path, '/v1/threads/case/reply');
+    sent.push(options);
+    return receipt.promise;
+  }), 'staff');
+  await ui.open(route);
+  const { token } = ui.state;
+  const body = reply('核對發車時間');
+  const post = ui.submit(token, 'reply', body);
+  assert.equal(ui.state.phase, 'SUBMITTING');
+  await assert.rejects(ui.submit(token, 'reply', body));
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].method, 'POST');
+  assert.deepEqual(JSON.parse(sent[0].body), body);
+  const key = sent[0].headers['Idempotency-Key'];
+  assert.ok(key);
+  receipt.resolve(response(status === 200 ? { accepted: true } : { code: 'OWNER_CHANGED' }, status));
+  await post;
+  assert.equal(ui.state.phase, ({ 200: 'RECEIVED', 409: 'ERROR', 503: 'CHECK_ORIGINAL' })[status]);
+  await ui.refresh();
+  if (status === 503) {
+    assert.equal(ui.state.pending.key, key);
+    assert.deepEqual(ui.state.actions, []);
+  }
+  await assert.rejects(ui.submit(token, 'reply', body));
+  assert.equal(sent.length, 1);
+});
+
+test('切店、帳號、對話及登出各自隔離，舊表單與晚到結果失效', async () => {
+  const ui = new Interaction();
+  const first = team();
   await ui.connect(first, 'staff');
   await ui.open(route);
   const { token } = ui.state;
-  ui.edit(token, 'reply', { message: '草稿' });
-  assert.equal(ui.draft('note'), undefined);
+  ui.edit(token, 'reply', reply('草稿'));
+  assert.equal(ui.draft('release'), undefined);
   await ui.open({ ...route, id: 'other' });
   assert.equal(ui.draft('reply'), undefined);
   for (const [tenant_id, owner] of [['A', 'other'], ['B', 'staff']]) {
-    await ui.connect(api({ conversation }, { ...merchant, tenant_id }), owner);
+    await ui.connect(team(tenant_id), owner);
     await ui.open(route);
     assert.equal(ui.draft('reply'), undefined);
-    assert.throws(() => ui.edit(token, 'reply', { message: '過期' }));
+    assert.throws(() => ui.edit(token, 'reply', reply('過期')));
   }
   const result = deferred();
-  await ui.connect(api({ conversation: { read: () => result.promise } }), 'staff');
+  await ui.connect(client(() => result.promise), 'staff');
   const old = ui.open(route);
   assert.equal(ui.state.phase, 'LOADING');
   await ui.connect(first, 'staff');
   await ui.open(route);
-  result.reject({ status: 403 });
+  result.resolve(response({}, 403));
   await old;
-  assert.equal(ui.draft('reply').message, '草稿');
+  assert.equal(ui.draft('reply').text, '草稿');
   ui.logout();
   await ui.connect(first, 'staff');
   await ui.open(route);
@@ -127,24 +328,53 @@ test('搜尋保留篩選位置，鍵盤返回觸發點或備援，晚到資料�
   for (const removed of [true, false]) {
     const ui = new Interaction();
     const late = deferred();
-    const search = { group: 'search', query: { q: '客訴', channel: 'OTA' } };
-    const focus = { trigger: 'result-4', entry: 'title', fallback: 'results' };
-    await ui.connect(api({ search: { read: async r => view({ query: r.query }, []) },
-      decision: { read: async () => view(card, ['choose']) },
-      notifications: { read: () => late.promise } }), 'staff');
+    const search = { group: 'search', query: { q: '客訴', limit: '5', cursor: 'next/1' } };
+    const focus = { trigger: 'open-work-d', entry: 'title', fallback: 'works-heading' };
+    const ids = ['a', 'b', 'c', 'd'];
+    const notification = { notification_id: crypto.randomUUID(), slot: 'CHANGE', required: false,
+      status: 'ACCEPTED', read: false, attempts: {}, receipts: {}, next_action: 'WAIT',
+      attention: { state: 'UNREAD', until: null, version: 'a'.repeat(64), available_actions: ['mark-read'] } };
+    let noticeReads = 0;
+    await ui.connect(client((path, options) => {
+      if (path === review) return response(card);
+      assert.equal(options.method, 'GET');
+      if (path === '/v1/works/w/notifications') return late.promise;
+      if (path === '/v1/works/d/notifications') {
+        noticeReads++;
+        return response({ work_id: 'd', items: [notification] });
+      }
+      if (path === '/v1/links/work/d?source=notification') {
+        return response({ source: 'notification', work: { work_id: 'd', status: 'RUNNING' } });
+      }
+      assert.equal(path, '/v1/search?' + new URLSearchParams(search.query));
+      return response({ items: ids.map(work_id => ({ work_id, tenant_id: 'A', work_type: 'BOOKING',
+        objective: '客訴跟進', status: 'WAITING_INPUT', matched_by: ['q'] })) });
+    }), 'staff');
     await ui.open(search);
-    ui.remember({ row: 4, unread: true });
+    assert.equal(ui.state.data.items[3].work_id, 'd');
     await ui.open({ group: 'decision', id: 'd' }, focus);
     assert.equal(ui.state.focus, 'title');
-    assert.deepEqual(ui.state.data, card);
+    assert.equal(ui.state.data.reason, card.reason);
+    assert.equal(ui.state.data.nonce, undefined);
+    if (removed) ids.pop();
     await ui.back(() => !removed);
-    assert.equal(ui.state.focus, removed ? 'results' : 'result-4');
-    assert.deepEqual(ui.state.route.position, { row: 4, unread: true });
-    assert.deepEqual(ui.state.data.query, search.query);
+    assert.equal(ui.state.focus, removed ? 'works-heading' : 'open-work-d');
+    assert.equal(ui.state.data.items.findIndex(row => row.work_id === 'd'), removed ? -1 : 3);
+    assert.deepEqual(ui.state.route.query, search.query);
+    await ui.open({ group: 'notifications', id: 'd' });
+    assert.equal(ui.state.data.items[0].attention.state, 'UNREAD');
+    await ui.open({ group: 'link', id: 'd', query: { source: 'notification' } });
+    assert.equal(ui.state.route.group, 'work');
+    await ui.back();
+    assert.equal(noticeReads, 2);
+    assert.equal(ui.state.data.items[0].attention.state, 'UNREAD');
+    assert.equal(ui.state.data.items[0].read, false);
+    await ui.back();
+    assert.deepEqual(ui.state.route, search);
     const request = ui.open({ group: 'notifications', id: 'w' }, focus);
     await ui.back();
     const returned = ui.state;
-    late.resolve(view({ message: '晚到' }, []));
+    late.resolve(response({ work_id: 'w', items: [] }));
     await request;
     assert.deepEqual(ui.state, returned);
   }
@@ -153,29 +383,37 @@ test('搜尋保留篩選位置，鍵盤返回觸發點或備援，晚到資料�
 test('登入失效、撤權及唯讀身分都不得重用決策', async () => {
   for (const status of [401, 403]) {
     const ui = new Interaction();
-    const denied = { read: async () => view(card, ['choose']), command: async () => { throw { status }; } };
-    await ui.connect(api({ decision: denied }), 'staff');
+    const sent = [];
+    const serve = (path, options) => {
+      if (path === review) return response(card);
+      sent.push([path, options.headers['X-Approval-Nonce'], JSON.parse(options.body)]);
+      return response({}, status);
+    };
+    await ui.connect(client(serve), 'staff');
     await ui.open({ group: 'decision', id: 'd' });
     const token = ui.state.token;
     await ui.submit(token, 'choose', { option_id: 'hold' });
+    assert.deepEqual(sent, [['/v1/bookings/d/approve', card.nonce,
+      { id: card.id, revision: 2, payload_hash: 'v2', option: 'hold' }]]);
     assert.equal(ui.state.phase, status === 401 ? 'EXPIRED' : 'DENIED');
     assert.equal(ui.state.data, undefined);
     assert.equal(ui.state.context, undefined);
-    await ui.connect(api({ decision: denied }, { ...merchant, capabilities: ['workbench:read'] }), 'staff');
+    await ui.connect(client(serve, { ...merchant, capabilities: ['workbench:read'] }), 'staff');
     await ui.open({ group: 'decision', id: 'd' });
     assert.deepEqual(ui.state.actions, []);
     await assert.rejects(ui.submit(token, 'choose', { option_id: 'new' }));
+    assert.equal(sent.length, 1);
   }
 });
 
 test('決策更新不沿用舊草稿，相同選項識別也須重選', async () => {
   const ui = new Interaction();
-  let version = 'v2';
-  await ui.connect(api({ decision: { read: async () => view(card, ['choose'], version) } }), 'staff');
+  let current = card;
+  await ui.connect(client(path => { assert.equal(path, review); return response(current); }), 'staff');
   await ui.open({ group: 'decision', id: 'd' });
   const { token } = ui.state;
   ui.edit(token, 'choose', { option_id: 'hold' });
-  version = 'v3';
+  current = { ...card, payload_hash: 'v3', revision: 3, nonce: 'review-3' };
   await ui.refresh();
   await assert.rejects(ui.submit(token, 'choose'));
   assert.equal(ui.draft('choose'), undefined);
@@ -267,83 +505,112 @@ test('新查詢先完成，舊錯誤與過期回應不能覆蓋。缺資料與�
   assert.equal(ui.state.error.trace_id, 't');
 });
 
-test('缺語音文字或決策證據時不提供操作', async () => {
-  for (const [group, data, action] of [
-    ['voice', { ...voice, result_text: '' }, 'verify'],
-    ['decision', { ...card, evidence_summary: '' }, 'choose'],
-    ['decision', { ...card, options: [] }, 'choose'],
-  ]) {
+for (const patch of [{ evidence_summary: '' }, { options: [] }, { revision: undefined }, { nonce: '' },
+  { payload_hash: '' }, { work_id: 'other' }]) {
+  test('決策不得缺失或換用 ' + Object.keys(patch)[0], async () => {
     const ui = new Interaction();
-    await ui.connect(api({ [group]: { read: async () => view(data, [action]) } }), 'staff');
-    await ui.open({ group, id: 'd' });
+    await ui.connect(client(path => {
+      assert.equal(path, review);
+      return response({ ...card, ...patch });
+    }), 'staff');
+    await ui.open({ group: 'decision', id: 'd' });
     assert.equal(ui.state.phase, 'ERROR');
     assert.deepEqual(ui.state.actions, []);
-  }
-});
+    await assert.rejects(ui.submit(ui.state.token, 'choose', { option_id: 'new' }));
+  });
+}
 
-test('提交逾時保留原 key，核對前不能換 key 重發，查核受理也不能解除', async () => {
+for (const lost of [true, false]) test('J-11 停止後只能先讀回原任務 ' + (lost ? '回應遺失' : '已受理'), async () => {
   const ui = new Interaction();
   const sent = [];
-  let resolved_key;
-  await ui.connect(api({ aftercare: {
-    read: async () => ({ ...view({ issued: true }, ['redeliver', 'verify']), resolved_key }),
-    command: async (_, c) => {
-      sent.push(c);
-      if (c.action === 'redeliver') throw new Error('斷線');
-      return { accepted: true };
-    },
-  } }), 'staff');
-  await ui.open({ group: 'aftercare', id: 'ticket' });
-  await ui.submit(ui.state.token, 'redeliver', { delivery: 'ticket' });
-  assert.equal(ui.state.phase, 'CHECK_ORIGINAL');
+  let stopped = false;
+  await ui.connect(client((path, request) => {
+    if (path === '/v1/workbench/works/w/status') {
+      return response({ work_id: 'w', stop_requested: stopped, status: 'WAITING_EXTERNAL',
+        available_actions: stopped ? [] : ['stop'], tasks: [
+          { id: 'delayed', operation: 'publication.update', status: 'UNKNOWN' },
+        ], view_state: 'PARTIAL', completion_record: null });
+    }
+    assert.equal(path, '/v1/workbench/works/w/stop');
+    sent.push(request.headers['Idempotency-Key']);
+    if (lost) throw new Error('中斷');
+    return response({ work: { id: 'w', tenant_id: 'A' }, cancelled: [], reconcile: ['delayed'] });
+  }), 'staff');
+  await ui.open({ group: 'work', id: 'w' });
+  const body = { reason: '停掉剩餘排程' };
+  const { token } = ui.state;
+  await ui.submit(token, 'stop', body);
+  assert.equal(ui.state.phase, lost ? 'CHECK_ORIGINAL' : 'RECEIVED');
   await ui.refresh();
-  assert.deepEqual(ui.state.actions, ['verify']);
-  await ui.submit(ui.state.token, 'verify', { operation: sent[0].key });
-  await ui.refresh();
-  assert.deepEqual(ui.state.actions, ['verify']);
-  assert.equal(ui.state.pending.key, sent[0].key);
-  resolved_key = sent[0].key;
+  assert.equal(ui.state.pending.key, sent[0]);
+  assert.ok(sent[0]);
+  await assert.rejects(ui.submit(ui.state.token, 'stop', body));
+  stopped = true;
   await ui.refresh();
   assert.equal(ui.state.pending, undefined);
-  assert.equal(sent.length, 2);
+  assert.equal(ui.state.phase, 'PARTIAL');
+  assert.equal(ui.state.data.tasks[0].status, 'UNKNOWN');
+  assert.equal(ui.state.data.completion_record, null);
+  await assert.rejects(ui.submit(token, 'stop', body));
+  assert.equal(sent.length, 1);
 });
 
-test('同行程提交晚到不覆蓋切店後資料，返回期間不可重送', async () => {
+test('舊對話的回覆晚到不覆蓋切店後資料，返回期間不可重送', async () => {
   const ui = new Interaction();
   const late = deferred();
-  await ui.connect(api({ conversation: { ...conversation, command: () => late.promise } }), 'staff');
+  await ui.connect(team('A', () => late.promise), 'staff');
   await ui.open(route);
-  const sent = ui.submit(ui.state.token, 'reply', { message: '詢問日期' });
+  const sent = ui.submit(ui.state.token, 'reply', reply('詢問日期'));
   await ui.refresh();
   assert.ok(!ui.state.actions.includes('reply'));
-  await ui.connect(api({ conversation }, { ...merchant, tenant_id: 'B' }), 'staff');
+  await ui.connect(team('B'), 'staff');
   await ui.open(route);
   const next = ui.state;
-  late.resolve({ delivered: true });
+  late.resolve(response({ accepted: true }));
   await sent;
   assert.deepEqual(ui.state, next);
 });
 
-test('已淘汰的舊群組不可開啟，且旅客身分不能借用商家會話操作', async () => {
+test('已淘汰的舊群組與無用動作皆被拒收且零請求，旅客身分不能借用商家操作', async () => {
   const ui = new Interaction();
-  await ui.connect(api({}), 'owner');
-  for (const group of ['outcomes', 'plan']) {
+  const calls = [];
+  const service = application(async path => {
+    calls.push(path);
+    if (path === '/v1/context') return response(merchant);
+    return response({ work_id: 'work', status: 'RUNNING' });
+  });
+  await ui.connect(service, 'owner');
+  const retiredGroups = ['outcomes', 'plan', 'knowledge', 'source', 'relationships',
+    'quote', 'package', 'conversation', 'voice', 'aftercare'];
+  for (const group of retiredGroups) {
+    assert.equal(Object.hasOwn(groups, group), false);
     assert.throws(() => ui.open({ group, id: 'id' }), { code: 'INVALID_ROUTE' });
+    await assert.rejects(service.read(merchant, { group, id: 'id' }), { code: 'CAPABILITY_UNAVAILABLE' });
+    await assert.rejects(service.command(merchant, { group, id: 'id' }, { action: 'verify', body: {} }),
+      { code: 'CAPABILITY_UNAVAILABLE' });
   }
-  // 旅客身分不能從注入的假選項借用商家的會話操作。
+  const deadActions = [
+    ['work', 'verify', { operation: 'op-1' }],
+    ['work', 'report', { result: 'ok' }],
+    ['decision', 'clarify', { message: 'why' }],
+    ['decision', 'alternative', { message: 'other' }],
+    ['notifications', 'markRead', {}],
+    ['thread', 'stop', {}],
+  ];
+  for (const [group, action, body] of deadActions) {
+    assert.equal(Object.hasOwn(groups[group], action), false);
+    assert.throws(() => validate(group, action, body), { code: 'INVALID_REQUEST' });
+    await assert.rejects(service.command(merchant, { group, id: 'work' }, { action, body }),
+      { code: 'CAPABILITY_UNAVAILABLE' });
+  }
+  assert.deepEqual(calls, ['/v1/context']);
+  // 旅客身分不能借用商家會話操作。
   for (const action of ['ask', 'correct', 'attach', 'human', 'resume']) {
-    const ui = new Interaction();
-    await ui.connect({ context: async () => traveler, read: async () => view({}, [action]) }, 'guest');
-    await ui.open({ group: 'traveler', id: 'work' });
-    assert.equal(ui.state.error?.code, 'INVALID_RESPONSE');
-    assert.deepEqual(ui.state.actions, []);
-  }
-});
-
-test('已淘汰的假領域群組不再存在於表單與路由中', () => {
-  for (const legacy of ['knowledge', 'source', 'relationships']) {
-    assert.equal(Object.hasOwn(groups, legacy), false);
-    assert.throws(() => validate(legacy, 'correct', { value: 'x' }), { code: 'INVALID_REQUEST' });
+    const guestUi = new Interaction();
+    await guestUi.connect({ context: async () => traveler, read: async () => ({ data: {}, actions: [action], version: '1' }) }, 'guest');
+    await guestUi.open({ group: 'traveler', id: 'work' });
+    assert.equal(guestUi.state.error?.code, 'INVALID_RESPONSE');
+    assert.deepEqual(guestUi.state.actions, []);
   }
 });
 
@@ -427,10 +694,11 @@ test('受管來源投影、限期補充與題庫衝突經預設入口驗證並�
 test('同登入的並行請求回報失效，已開啟的新內容也須清除', async () => {
   const ui = new Interaction();
   const result = deferred();
-  await ui.connect(api({ conversation, work: { read: () => result.promise } }), 'staff');
-  const old = ui.open({ group: 'work', id: 's' });
+  await ui.connect(client(path => path === '/v1/works' ? result.promise : response(timeline())), 'staff');
+  const old = ui.open({ group: 'works' });
   await ui.open(route);
-  result.reject({ status: 401 });
+  assert.equal(ui.state.phase, 'READY');
+  result.resolve(response({}, 401));
   await old;
   assert.equal(ui.state.phase, 'EXPIRED');
   assert.equal(ui.state.data, undefined);
@@ -438,16 +706,14 @@ test('同登入的並行請求回報失效，已開啟的新內容也須清除',
 
 test('失敗可重讀原草稿，無識別的不同案件不得共享草稿', async () => {
   const ui = new Interaction();
-  await ui.connect(api({ conversation: { ...conversation, command: async () => {
-    throw { status: 409, code: 'OWNER_CHANGED' };
-  } } }), 'staff');
+  await ui.connect(team('A', () => response({ code: 'OWNER_CHANGED' }, 409)), 'staff');
   await ui.open(route);
-  ui.edit(ui.state.token, 'reply', { message: '待補件' });
+  ui.edit(ui.state.token, 'reply', reply('待補件'));
   await ui.submit(ui.state.token, 'reply');
   assert.equal(ui.state.error.code, 'OWNER_CHANGED');
   await ui.refresh();
-  assert.equal(ui.draft('reply').message, '待補件');
-  assert.throws(() => ui.open({ group: 'conversation' }));
+  assert.equal(ui.draft('reply').text, '待補件');
+  assert.throws(() => ui.open({ group: 'thread' }));
 });
 
 const onboardingManager = { ...merchant, available_views: ['onboarding'] };
@@ -564,27 +830,25 @@ test('導入使用現有商家範圍，唯讀無命令，未授權不讀資料�
 
 test('切店未取得目標範圍時重新驗證原店，成功才載入新店總覽', async () => {
   const ui = new Interaction();
-  const shops = tenant_id => api({ conversation, home: {
-    read: async () => view({ items: [tenant_id] }, []),
-  } }, { ...merchant, tenant_id });
+  const shops = team;
   await ui.connect(shops('A'), 'staff');
   await ui.open(route);
-  ui.edit(ui.state.token, 'note', { message: '內部' });
+  ui.edit(ui.state.token, 'reply', reply('內部'));
   await ui.switchStore(shops('C'), 'B');
   assert.equal(ui.state.context.tenant_id, 'A');
   assert.equal(ui.state.switchError, 'STORE_MISMATCH');
-  assert.equal(ui.draft('note').message, '內部');
+  assert.equal(ui.draft('reply').text, '內部');
   await ui.switchStore(shops('B'), 'B');
   assert.equal(ui.state.context.tenant_id, 'B');
-  assert.deepEqual(ui.state.data.items, ['B']);
+  assert.equal(ui.state.data.items[0].tenant_id, 'B');
   assert.throws(() => ui.back());
   await ui.open(route);
-  assert.equal(ui.draft('note'), undefined);
+  assert.equal(ui.draft('reply'), undefined);
 });
 
 test('切換尚未完成就登出，不得再恢復店家', async () => {
   const ui = new Interaction();
-  await ui.connect(api({}), 'staff');
+  await ui.connect(team(), 'staff');
   const waiting = deferred();
   const request = ui.switchStore({ context: () => waiting.promise }, 'B');
   assert.equal(ui.state.context, undefined);
@@ -594,55 +858,68 @@ test('切換尚未完成就登出，不得再恢復店家', async () => {
   assert.equal(ui.state.phase, 'SIGNED_OUT');
 });
 
-test('J-09 四分項改版後，舊同意及竄改版本皆不得送出，等待通知不結案', async () => {
+test('J-09 四分項改版後，舊同意及竄改版本皆不得送出，等待確認仍維持部分確認', async () => {
   const ui = new Interaction();
   const sent = [];
-  const items = [
-    { service: '住宿', price: 10400, state: '已確認' },
-    { service: '交通', price: 3600, state: '詢價' },
-    { service: '體驗', price: 3200, state: '已確認' },
-    { service: '票券', price: 1400, state: '已確認' },
-  ];
-  let current = view({ quote: 'v2', total: 18600, currency: 'TWD', items }, ['consent'], 'r2');
-  await ui.connect(api({ package: {
-    read: async () => current,
-    command: async (_, c) => { sent.push(c); return { accepted: true }; },
-  } }), 'agent');
-  await ui.open({ group: 'package', id: 'bundle' });
+  let rev = 2;
+  let hash = 'b'.repeat(64);
+  let nonce = 'pkg-nonce-2';
+  let status = 'REQUESTED';
+  let consent_status = 'PENDING';
+  let quoteId = 'pkg-v2';
+  await ui.connect(client((path, options = {}) => {
+    if (path === '/v1/bookings/bundle/challenge') {
+      return response({ id: 'pkg-dec', work_id: 'bundle', revision: rev, payload_hash: hash,
+        ...(consent_status === 'PENDING' ? { nonce } : {}), quote_id: quoteId, consent_status,
+        expires_at: futureAt, quote: agencyQuote(rev, rev === 2 ? '3600' : '3900', status) });
+    }
+    if (path === '/v1/bookings/bundle/confirm') {
+      sent.push({ headers: options.headers, body: JSON.parse(options.body) });
+      consent_status = 'ACCEPTED';
+      return response({ work_id: 'bundle', consent_status: 'ACCEPTED', status: 'WAITING_SUPPLY' });
+    }
+    assert.equal(path, '/v1/traveler/works/bundle');
+    return response({ work_id: 'bundle', status: 'WAITING_EXTERNAL',
+      booking: { quote_id: quoteId, consent_status, expires_at: futureAt, quote: agencyQuote(rev, '3900', status) } });
+  }, travelerContactContext), 'guest');
+  await ui.open({ group: 'traveler', id: 'bundle' });
   const old = ui.state;
-  ui.edit(old.token, 'consent', { quote: 'v2' });
-  items[1] = { service: '交通', price: 3900, state: '新報價' };
-  current = view({ quote: 'v3', total: 18900, currency: 'TWD', items }, ['consent'], 'r3');
+  assert.equal(old.data.booking.quote.lines.transfer.amount, '3600');
+  ui.edit(old.token, 'accept', { quote: 'pkg-v2' });
+  rev = 3;
+  hash = 'c'.repeat(64);
+  nonce = 'pkg-nonce-3';
+  quoteId = 'pkg-v3';
   await ui.refresh();
-  assert.equal(old.data.items[1].price, 3600);
-  assert.equal(ui.state.data.items[1].price, 3900);
-  assert.equal(ui.draft('consent'), undefined);
-  await assert.rejects(ui.submit(old.token, 'consent', { quote: 'v2' }));
-  await assert.rejects(ui.submit(ui.state.token, 'consent', { quote: 'v2' }));
-  await ui.submit(ui.state.token, 'consent', { quote: 'v3' });
-  assert.deepEqual(sent.map(c => [c.version, c.body.quote]), [['r3', 'v3']]);
-  items[1].state = '待供應回覆';
-  current = { ...view({ items, notification: '未送達', completed: false }, ['followUp'], 'r4'), view_state: 'PARTIAL' };
-  await ui.refresh();
-  assert.deepEqual(ui.state.data.items, items);
-  assert.equal(ui.state.data.completed, false);
-  assert.deepEqual(ui.state.actions, ['followUp']);
+  assert.equal(old.data.booking.quote.lines.transfer.amount, '3600');
+  assert.equal(ui.state.data.booking.quote.lines.transfer.amount, '3900');
+  assert.equal(ui.draft('accept'), undefined);
+  await assert.rejects(ui.submit(old.token, 'accept', { quote: 'pkg-v2' }));
+  await assert.rejects(ui.submit(ui.state.token, 'accept', { quote: 'pkg-v2' }));
+  await ui.submit(ui.state.token, 'accept', { quote: 'pkg-v3' });
+  assert.deepEqual(sent.map(c => [c.headers['X-Approval-Nonce'], c.body.revision, c.body.payload_hash]),
+    [['pkg-nonce-3', 3, hash]]);
+  status = 'WAITING_SUPPLIER';
+  await ui.open({ group: 'travelerWork', id: 'bundle' });
+  assert.equal(ui.state.data.booking.quote.lines.transfer.status, 'WAITING_SUPPLIER');
+  assert.equal(ui.state.data.booking.quote.supply_label, '部分確認');
+  assert.notEqual(ui.state.data.status, 'COMPLETED');
 });
 
-test('無動作版本的投影不接受寫入，未接通的能力不顯示成功', async () => {
+test('沒有對話版本或未啟用服務時不提供寫入', async () => {
   const ui = new Interaction();
-  await ui.connect(api({ conversation: { read: async () => ({ data: {}, actions: ['reply'] }) } }), 'staff');
+  const data = timeline();
+  delete data.header.revision;
+  await ui.connect(client(() => response(data)), 'staff');
   await ui.open(route);
   assert.equal(ui.state.error.code, 'MISSING_VERSION');
+  assert.deepEqual(ui.state.actions, []);
   await ui.open({ group: 'settings' });
   assert.equal(ui.state.error.code, 'CAPABILITY_UNAVAILABLE');
   assert.deepEqual(ui.state.actions, []);
 });
 
 test('切店找不到本人、登入過期或無法查回原店讀權時不恢復舊頁', async () => {
-  const team = (tenant_id = 'A') => api({ conversation, home: {
-    read: async () => view({ items: [tenant_id] }, []),
-  } }, { ...merchant, tenant_id });
   for (const [first, fallback, expected] of [
     [response({ ...merchant, actor_id: undefined, tenant_id: 'B' }), undefined, 'DENIED'],
     [response({ ...merchant, tenant_id: 'B', subject_kind: 'PARTNER' }), undefined, 'DENIED'],
@@ -662,7 +939,7 @@ test('切店找不到本人、登入過期或無法查回原店讀權時不恢�
     });
     await ui.connect(team(), 'staff');
     await ui.open(route);
-    const draft = { message: '只供本人續填' };
+    const draft = reply('只供本人續填');
     ui.edit(ui.state.token, 'reply', draft);
     await ui.connect(managed, 'staff');
     await ui.switchStore(managed, 'B');
@@ -736,9 +1013,6 @@ test('受管選店拒絕重複或格式不符的目錄，所有讀寫都用發�
 });
 
 test('受管選店回應晚於登出及再次登入，不能載入舊目的店', async () => {
-  const team = tenant_id => api({ conversation, home: {
-    read: async () => view({ items: [tenant_id] }, []),
-  } }, { ...merchant, tenant_id });
   const ui = new Interaction();
   const pending = deferred();
   const paths = [];
@@ -890,7 +1164,8 @@ for (const partial of [false, true]) {
   });
 }
 
-test('三組受管功能無視注入 domains，未授權零請求並拒絕舊失效動作', async () => {
+test('application 只收 fetchSession，無視任何額外參數，未授權零請求並拒絕舊失效動作', async () => {
+  assert.equal(application.length, 1);
   const fake = { read: async () => assert.fail('不可呼叫注入 read'), command: async () => assert.fail('不可呼叫注入 command') };
   const calls = [];
   const client = application(async (path, options = {}) => {
@@ -899,8 +1174,11 @@ test('三組受管功能無視注入 domains，未授權零請求並拒絕舊失
     if (path === '/v1/rules') return storeJson({ rules: [] });
     if (path === '/v1/settings') return storeJson({ version: 'v1', members: [], audit: [], can_recover: false });
     if (path === '/v1/connection') return storeJson({ accounts: [] });
+    if (path === '/v1/workbench/works/w/status') return storeJson({ work_id: 'w', status: 'RUNNING' });
+    if (path === '/v1/bookings/d/challenge') return storeJson({ ...card, work_id: 'd' });
+    if (path === '/v1/threads/case/timeline') return storeJson(timeline());
     throw new Error('unexpected ' + path);
-  }, { rules: fake, settings: fake, connection: fake });
+  }, { work: fake, decision: fake, thread: fake, home: fake, notifications: fake, rules: fake, settings: fake, connection: fake });
   for (const group of ['rules', 'settings', 'connection']) {
     await assert.rejects(() => client.read(storeMerchant, { group }), { code: 'CAPABILITY_UNAVAILABLE' });
   }
@@ -911,7 +1189,13 @@ test('三組受管功能無視注入 domains，未授權零請求並拒絕舊失
     await ui.open({ group });
     assert.equal(ui.state.phase, group === 'settings' ? 'READY' : 'EMPTY');
   }
-  assert.deepEqual(calls.map(c => c.path), ['/v1/context', '/v1/rules', '/v1/settings', '/v1/connection']);
+  await ui.open({ group: 'work', id: 'w' });
+  await ui.open({ group: 'decision', id: 'd' });
+  await ui.open(route);
+  assert.deepEqual(calls.map(c => c.path), [
+    '/v1/context', '/v1/rules', '/v1/settings', '/v1/connection',
+    '/v1/workbench/works/w/status', '/v1/bookings/d/challenge', '/v1/threads/case/timeline',
+  ]);
   for (const [group, action] of [
     ['connection', 'connect'], ['connection', 'inspect'], ['connection', 'reconcile'],
     ['settings', 'correct'], ['settings', 'erase'], ['settings', 'notify'], ['settings', 'dispute'],

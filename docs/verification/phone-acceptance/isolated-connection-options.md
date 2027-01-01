@@ -21,7 +21,7 @@
 ### 缺口 2（已補齊，正式模式拒絕）：測試入口注入 `Authorization: Bearer` 合成登入
 
 - **既有狀況**：[thread-workbench.html](../../../clients/full_v1/thread-workbench.html) 第 53 行的 `fetch` 不帶憑證，[services/application/http.py](../../../services/application/http.py) 的 `StaticSessionResolver` 只認 `Authorization: Bearer`；未注入時回 `401`（「登入逾時」）。
-- **DEV-70 補齊內容**：由 `SameOriginWorkbenchWSGI` 僅在明確允許、非正式環境變數、`ThreadRuntime.environment == "MOCK"`、`StaticSessionResolver`、`bind_host == "127.0.0.1"` 與 `FV1_PROVIDER_MODE == "offline"` 全部成立時，對未帶 `Authorization` 的 `/v1/*` 請求注入合成測試帳號憑證；正式模式與 `--no-synthetic-login` 一律拒絕，前端程式碼仍不含任何憑證。
+- **DEV-70 補齊內容（`FV1-RETIRE-DUPLICATES` 收斂）**：已移除舊 `SameOriginWorkbenchWSGI` 類別，統一由 `create_same_origin_workbench_wsgi` 直接讀取程序環境並核對回環位址（`127.0.0.1`）、離線模式（`offline`）與 `MOCK` `ThreadRuntime`。只有隔離 CLI 明確傳入 `allow_synthetic_login=True`（預設 `False`）、使用 `StaticSessionResolver` 且測試帳號有效時，才對未帶 `Authorization` 的 `/v1/*` 請求套用 `phone-staff`；空白或無效明確憑證仍由原登入服務拒絕，`--no-synthetic-login` 關閉自動登入，前端程式碼不含任何憑證。
 
 > [!WARNING]
 > **注入合成登入後的信任邊界（必讀）**

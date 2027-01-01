@@ -477,7 +477,6 @@ def _serve_phone_acceptance(
         lease_hours=cfg["lease_hours"],
         bind_host=cfg["host"],
         provider_mode="offline",
-        env=os.environ,
         allow_synthetic_login=allow_synthetic_login,
         control_token=control_token,
         port=cfg["port"],

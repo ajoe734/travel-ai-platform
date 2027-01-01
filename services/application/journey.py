@@ -1,6 +1,5 @@
 """從同店 Work 回到案件。案件關聯與工作證據分開投影。"""
 import json
-from uuid import UUID
 
 from db.repository import billing_repository, ops_repository, remedy_repository, voice_repository
 from services.authorization.temporal import is_at_or_before
@@ -191,40 +190,6 @@ def trace(conn, tenant, work_id):
         role = _responsible_kind(owner)
         view["owner"] = {"actor_kind": role} if role else None
     return view
-
-
-class Journey:
-    def __init__(self, repository, store):
-        self.repository, self.store = repository, store
-
-    def __call__(self, context, work_id, action, body, key):
-        tenant, actor = context.tenant_id, context.actor["actor_id"]
-        if tenant != self.store["store"]:
-            raise PermissionError
-        try:
-            if str(UUID(work_id)) != work_id:
-                raise ValueError
-        except ValueError:
-            raise InvalidApplicationRequest("工作識別無效") from None
-        with self.repository.short_tx(tenant) as conn:
-            if action != "trace" and not conn.execute(
-                """SELECT 1 FROM store_membership WHERE tenant_id=%s AND actor_id=%s
-                   AND store_role IN ('MANAGER','OPERATOR')""", (tenant, actor)
-            ).fetchone():
-                raise PermissionError
-            if action == "trace":
-                return dict(trace(conn, tenant, work_id), synthetic_intake=work_id == self.store["work"])
-            if work_id != self.store["work"]:
-                raise WorkNotFoundError("非合成行程")
-            if action not in {"call", "end", "text", "complain"}:
-                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
-            _, _, _, _, now = _open(conn, tenant, work_id, self.store["case"])
-            binding, digest, prior = _request(conn, tenant, actor, "dev.journey." + action, work_id, body, key)
-            if prior:
-                return prior
-            from .channels import apply
-            receipt = apply(conn, self.store, context, action, body, key, now)
-            return _save(conn, binding, digest, receipt)
 
 
 def _open(conn, tenant, work, case=None):

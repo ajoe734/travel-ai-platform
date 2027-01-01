@@ -2,7 +2,7 @@ import { memberSettings, channelConnections, rulesView, overlappingRules } from 
 import { onboardingReceipt, onboardingView } from './onboarding.mjs';
 import {
   ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
-  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, TERM_ACTIONS, currentQuote, fields, identifier, instant, object,
+  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, TERM_ACTIONS, currentQuote, fields, groups, identifier, instant, object,
   scheduleCommands, storeChange, storeChangeAllowed, supportSession, text,
   travelerMessageAction, validate,
 } from './forms.mjs';
@@ -371,7 +371,7 @@ export function revisionCard(context, id, data) {
 // 目前狀態與登入者可以提出的 Thread 操作，對照 services/conversations/ownership.py 的 transition_lease()
 // 與 threads.py 的 reply、transfer。畫面與送出都只看這份清單。這裡只避免提出必然被拒的操作，是否成立仍由
 // 伺服器判定。租約到期、停用、結束或不存在時 lease_active 為 false。轉接不需要租約，因此只看會話狀態。
-export function threadActions(context, data) {
+function threadActions(context, data) {
   if (!context.capabilities.includes('workbench:write')) return [];
   const { state, owner, lease_active } = data.header.ownership ?? {};
   const mine = text(context.actor_id) && owner?.id === context.actor_id;
@@ -398,10 +398,7 @@ function verifiedStore(context) {
 }
 
 // fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
-export function application(fetchSession, domains = {}) {
-  // 旅客動作、支援單次查閱與商家受管功能（含導入）只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
-  const domainFor = group => ['traveler', 'travelerWork', 'travelerContent', 'settings', 'connection', 'rules', 'onboarding', 'metrics', 'support'].includes(group)
-    ? undefined : domains[group];
+export function application(fetchSession) {
   async function send(path, body, headers = {}, { signal, verify, audio } = {}) {
     const activeSignal = signal || AbortSignal.timeout(15_000);
     const response = await fetchSession('/v1/' + path, body === undefined ?
@@ -458,33 +455,24 @@ export function application(fetchSession, domains = {}) {
         requireAccess(context, 'PARTNER', 'workbench:read');
       } else requireAccess(context, 'MERCHANT_USER', 'workbench:read');
 
-      if (group === 'travelerContent') {
-        requireAccess(context, 'TRAVELER', 'traveler:contact:read');
-        requireAccess(context, 'TRAVELER', 'traveler:contact:message');
+      // 媒體只存放在當次檢視元件。旅客只能從本人工作讀取正文，商家另按 Thread 查核。
+      if (group === 'travelerContent' || group === 'threadContent') {
         const { event, kind } = query;
-        check(Object.keys(query).length === 2 && kind === 'text' && identifier(event), 'UNSUPPORTED_FILTER');
-        const path = 'traveler/works/' + segment(id) + '/events/' + segment(event) + '/text';
-        const data = await request(path, undefined, {}, { signal, verify });
-        if (!verify) check(data.event_id === event && text(data.text), 'INVALID_RESPONSE');
-        return { data, actions: [] };
-      }
-
-      // 媒體只存放在當次檢視元件，不能進入 Interaction 的路由歷史或草稿。
-      if (group === 'threadContent') {
-        const { event, kind } = query;
-        check(Object.keys(query).length === 2 && ['text', 'audio'].includes(kind), 'UNSUPPORTED_FILTER');
-        const path = 'threads/' + segment(id) + '/content/' + segment(event) + '/' + kind;
+        let path;
+        if (group === 'travelerContent') {
+          requireAccess(context, 'TRAVELER', 'traveler:contact:read');
+          requireAccess(context, 'TRAVELER', 'traveler:contact:message');
+          check(Object.keys(query).length === 2 && kind === 'text' && identifier(event), 'UNSUPPORTED_FILTER');
+          path = 'traveler/works/' + segment(id) + '/events/' + segment(event) + '/text';
+        } else {
+          check(Object.keys(query).length === 2 && ['text', 'audio'].includes(kind), 'UNSUPPORTED_FILTER');
+          path = 'threads/' + segment(id) + '/content/' + segment(event) + '/' + kind;
+        }
         const data = await request(path, undefined, {}, { signal, verify, audio: kind === 'audio' });
         if (!verify && kind === 'text') check(data.event_id === event && text(data.text), 'INVALID_RESPONSE');
         return { data, actions: [] };
       }
 
-      const domain = domainFor(group);
-      if (domain) {
-        const result = await domain.read(route);
-        if (result.actions?.length) check(text(result.version), 'MISSING_VERSION');
-        return result;
-      }
       const canWrite = context.capabilities.includes('workbench:write');
       const page = new URLSearchParams(query);
       let data, actions = [];
@@ -564,32 +552,13 @@ export function application(fetchSession, domains = {}) {
           check(id === undefined && (!page.size || reportPeriod(query)), 'UNSUPPORTED_FILTER');
           return metricsView(context, query, await request(page.size ? 'metrics?' + page : 'metrics'));
         }
-        case 'quote':
-        case 'package':
-        case 'conversation':
-        case 'voice':
-        case 'aftercare':
-          data = await request('journeys/' + segment(id) + '/trace');
-          check(data.work_id === id && text(data.case_id) && text(data.work_status), 'INVALID_RESPONSE');
-          if (group === 'voice') {
-            data.status_text = data.voice.at(-1)?.status ?? '尚無語音工作階段';
-            data.requirement_text = data.objective;
-            data.result_text = data.view_state === 'PARTIAL' ? '仍有待確認項目' : data.work_status;
-          }
-          if (canWrite && data.synthetic_intake && group === 'quote') actions = ['inquire', 'book'];
-          if (canWrite && ['voice', 'conversation'].includes(group)) actions = ['take-over', 'return-to-ai'];
-          if (canWrite && data.synthetic_intake) {
-            if (group === 'conversation') actions.push('text');
-            if (group === 'aftercare') actions.push('complain', 'refund');
-            if (group === 'voice') actions.push(data.voice.at(-1)?.status === 'ACTIVE' ? 'end' : 'call');
-          }
-          return { data, actions, version: String(data.revision), view_state: data.view_state };
         case 'thread': {
           // FV1-INTERACTION-TIMELINE：受管入口禁止 query，見 specs/full_v1/application/README.md。
           check(!Object.keys(query).length, 'UNSUPPORTED_FILTER');
           data = await request('threads/' + segment(id) + '/timeline');
           check(data.header?.tenant_id === context.tenant_id && data.header.thread?.id === id &&
             data.header.thread.tenant_id === context.tenant_id, 'INVALID_RESPONSE');
+          check(Number.isSafeInteger(data.header.revision) && data.header.revision >= 1, 'MISSING_VERSION');
           return { data, actions: threadActions(context, data), version: String(data.header.revision), view_state: data.view_state };
         }
         // 唯讀分支：伺服器既有 _READS（audio／citations／receipts）本卡才接線，用於分層錄音存取、
@@ -709,12 +678,14 @@ export function application(fetchSession, domains = {}) {
     async command(context, route, command, approval, isCurrent = () => true) {
       const request = scoped(context);
       const { action, body, key } = route.group === 'onboarding' ? structuredClone(command) : command;
-      const domain = domainFor(route.group);
+      const evidence = route.group === 'thread' &&
+        ['lease-evidence', 'transfer-evidence', 'takeover-evidence'].includes(action);
+      check(evidence || (Object.hasOwn(groups, route.group) && Object.hasOwn(groups[route.group], action)),
+        'CAPABILITY_UNAVAILABLE');
       const travelerRoute = ['traveler', 'travelerWork'].includes(route.group) ||
         (route.group === 'workspace' && action === 'verify') ||
         (route.group === 'support' && action === 'inspect');
       if (!travelerRoute) requireAccess(context, 'MERCHANT_USER', 'workbench:write');
-      if (domain && !(route.group === 'workspace' && action === 'verify')) return domain.command(route, command);
       // 唯讀核對動作（lease-evidence／transfer-evidence／takeover-evidence）不經過 Interaction.submit()，沒有
       // Idempotency-Key 可帶（本身不是會寫入或觸發操作的命令，不需要去重）；key 為 falsy 時
       // 不送出這個標頭，不送出字面 "undefined"。
@@ -901,10 +872,6 @@ export function application(fetchSession, domains = {}) {
           receipt.sequence === body.sequence + 1 && (body.control !== 'EXTEND' || receipt.end === body.end),
         'INVALID_RESPONSE');
         return fields(receipt, ['work_id', 'proposal_id', 'revision', 'control', 'sequence', 'end', 'replayed']);
-      }
-      if (['quote', 'voice', 'conversation', 'aftercare'].includes(route.group) &&
-          ['inquire', 'book', 'text', 'call', 'end', 'complain', 'refund'].includes(action)) {
-        return request('journeys/' + segment(route.id) + '/' + action, body, headers);
       }
       if (route.group === 'onboarding' && action === 'onboard') {
         requireAccess(context, 'MERCHANT_USER', 'workbench:read');

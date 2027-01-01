@@ -251,7 +251,6 @@ class Application:
                  booking: Callable | None = None,
                  refunds: Any | None = None,
                  store: Any | None = None,
-                 journey: Callable | None = None,
                  threads: Any | None = None,
                  workspace: Any | None = None) -> None:
         self._sessions, self._workbench, self._clock = sessions, workbench, clock
@@ -266,7 +265,6 @@ class Application:
             if not (callable(self._choices) and callable(self._select)
                     and callable(getattr(store, "selected_store", None))):
                 raise ValueError("選店須由同一登入服務提供目錄、切換和原始選店範圍")
-        self._journey = journey
         self._threads = threads
         self._workspace = workspace
 
@@ -499,11 +497,21 @@ class Application:
             rows = [row for row in rows if term in str(row.get("objective", "")).casefold()]
         return self._page(rows, query)
 
+    def _offline_workspace(self):
+        if self._threads is None and isinstance(self._sessions, StaticSessionResolver):
+            from .channels import OfflineWorkspace
+            if isinstance(self._workspace, OfflineWorkspace):
+                return self._workspace
+        return None
+
     def _work_trace(self, context: AuthenticatedContext, work_id: str, *, detail: bool = False) -> dict[str, Any]:
         from . import complaints
         from .traveler import TravelerWork
         if self._threads is None:
-            raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝工作追蹤")
+            offline = self._offline_workspace()
+            if offline is None:
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝工作追蹤")
+            return offline.work_trace(context, work_id)
         view = self._threads.work_trace(context, work_id)
         if view.get("complaints") and isinstance(self._traveler_work, TravelerWork):
             view["complaints"] = complaints.merchant_view(
@@ -514,18 +522,18 @@ class Application:
 
     def _work(self, context: AuthenticatedContext, work_id: str) -> dict[str, Any]:
         self._require(context, "workbench:read")
-        if self._journey or self._threads:
+        if self._threads is not None:
             _require_work_id(work_id)
-        if self._journey:
-            # 隔離旅程先查核歸屬，跨店查無工作時不得透過第二個讀取洩露識別。
-            view = self._journey(context, work_id, "trace", {}, "")
-            def read_trace(_context, _work):
-                return view
-        elif self._threads:
             def read_trace(ctx, wid):
                 return self._work_trace(ctx, wid, detail=True)
         else:
-            return self._workbench.get_work_status(context.tenant_id, work_id, context=context)
+            offline = self._offline_workspace()
+            if offline is None:
+                return self._workbench.get_work_status(context.tenant_id, work_id, context=context)
+            # 隔離旅程先查核歸屬，跨店查無工作時不得透過第二個讀取洩露識別。
+            view = offline.work_trace(context, work_id)
+            def read_trace(_context, _work):
+                return view
         detail = self._workbench.get_work_status(context.tenant_id, work_id, context=context, read_trace=read_trace)
         if self._store and detail.get("work_type") == "IMPROVEMENT" and detail.get("improvements"):
             detail["can_track"] = self._store.can_track(context, work_id)
@@ -724,34 +732,32 @@ class Application:
                     self._require(context, "workbench:write", subject=_MERCHANT)
             if query:
                 raise InvalidApplicationRequest("不接受額外案件參數")
-            if parts[3] == "complain" and (traveler_claim or not self._journey):
-                from . import complaints
-                from .traveler import TravelerWork
-                if traveler_claim:
-                    for capability in ("traveler:work:read", complaints.READ, complaints.REOPEN):
-                        self._require(context, capability, subject="TRAVELER")
-                if not isinstance(self._traveler_work, TravelerWork):
-                    raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝客訴服務")
-                body, key = self._body(environ), environ.get("HTTP_IDEMPOTENCY_KEY", "")
-                if traveler_claim:
-                    return 200, self._traveler_work.reopen(context, parts[2], body, key)
-                return 200, complaints.merchant_change(self._traveler_work, context, parts[2], body, key)
+            if method == "GET":
+                return 200, self._work_trace(context, parts[2])
+            key = environ.get("HTTP_IDEMPOTENCY_KEY", "")
             if parts[3] == "refund":
                 if self._refunds is None:
                     raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝原路退款服務")
-                return 200, self._refunds.preview(context, parts[2], self._body(environ),
-                                                  environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+                return 200, self._refunds.preview(context, parts[2], self._body(environ), key)
             if parts[3] in {"inquire", "book"}:
                 if self._booking is None:
                     raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝訂位服務")
-                return 200, self._booking.intake(context, parts[2], parts[3], self._body(environ),
-                                                 environ.get("HTTP_IDEMPOTENCY_KEY", ""))
-            if self._journey is None:
-                if parts[3] == "trace":
-                    return 200, self._work_trace(context, parts[2])
+                return 200, self._booking.intake(context, parts[2], parts[3], self._body(environ), key)
+            if not traveler_claim and (offline := self._offline_workspace()) is not None:
+                return 200, offline.apply(context, parts[2], parts[3], self._body(environ), key)
+            if parts[3] != "complain":
                 raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝案件服務")
-            body = self._body(environ) if method == "POST" else {}
-            return 200, self._journey(context, parts[2], parts[3], body, environ.get("HTTP_IDEMPOTENCY_KEY", ""))
+            from . import complaints
+            from .traveler import TravelerWork
+            if traveler_claim:
+                for capability in ("traveler:work:read", complaints.READ, complaints.REOPEN):
+                    self._require(context, capability, subject="TRAVELER")
+            if not isinstance(self._traveler_work, TravelerWork):
+                raise _HttpError(422, "CAPABILITY_UNAVAILABLE", "未組裝客訴服務")
+            body = self._body(environ)
+            if traveler_claim:
+                return 200, self._traveler_work.reopen(context, parts[2], body, key)
+            return 200, complaints.merchant_change(self._traveler_work, context, parts[2], body, key)
         if method == "GET" and parts in {("v1", "workbench", "home"), ("v1", "works")}:
             self._require(context, "workbench:read", subject=_MERCHANT)
             if set(query) - {"limit", "cursor"}:

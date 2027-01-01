@@ -170,25 +170,32 @@
 
 ## 5. 舊入口退役盤點
 
-**目前不可退役，全部維持相容。** 仍有直接 caller，也沒有現場零流量與零未決證據。逐項 caller、在途資料與取證步驟見 [DEV-3 盤點](./full-v1-recovery.md#fv1-recovery-canary-dev-3舊入口退役前覆核)。下表是在 `d9a28c0510aed18d6169f4d4422cda7addbf1ceb` 重查的現況，本卡沒有增加或移除舊入口的 caller。
+2027-01-02 `FV1-RETIRE-DUPLICATES` 接續 `origin/dev@9ffb51b8`（含 `#624`、`#626`、`#629`–`#638`、`#641`、`#655`、`#667`、`#668`）實修與重查，完成下列內部重複路徑退役：
+
+- 移除 `services/application/journey.py::Journey`、`Application._journey` 及 `create_application` 的獨立 `journey`/`booking`/`refunds` 合成注入參數；隔離據點改由 `services/application/channels.py::OfflineWorkspace` 經 `mock_workspace` 單一注入，並拒絕混用受管對話、旅客綁定或其他收件來源。受管工作詳情與 `trace` 皆經 `ThreadRuntime.work_trace`。
+- 移除 `services/application/__main__.py::SameOriginWorkbenchWSGI` 及 `create_same_origin_workbench_wsgi`／`PhoneAcceptanceHarness` 的可偽造 `env` 參數；`allow_synthetic_login` 預設改為 `False`，無登入模式仍核對 `os.environ`、`127.0.0.1`、`offline` 與 `MOCK`。錯誤訊息不再輸出原始環境變數值。**模組路徑 `services/application/__main__.py` 暫予保留**，因範圍外檔案 `tests/db/full_v1_booking/test_demand_revision.py:16` 仍匯入 `services.application.__main__.create_dev_application`。
+- `services/conversations/text.py` 移除重複的 `_NEXT_ACTION_BY_STATUS`（改由 `connectors.messaging.text` 匯入），改自 `services.conversations.inbound` 匯入 `_canonical_hash`，並整併 `apply_text_delivery_receipt` 重複的 `TextDeliveryResult` 分支。
+- 工作台前端（`clients/full_v1/`）移除 `application(fetchSession, domains)` 的 `domains` 參數、`domainFor` 與兩處注入分支（僅保留網路邊界 `fetchSession`）；移除無畫面的五組舊群組 `quote`、`package`、`conversation`、`voice`、`aftercare`（連同 `journeys:offline` 放寬條件、`resolved_key`、`consent`）與四個零呼叫動作 `work.verify`／`work.report`、`decision.clarify`／`decision.alternative`；補齊 `thread` `header.revision` 守門與 `command()` 群組動作白名單；`threadActions` 改私有，移除未使用的 `Interaction.remember()`、`recheck-verify` 及分散分支；`mount(doc, ...)` 以 `WeakSet` 拒絕重複掛載；`Interaction` 的 `travelerMessageAllowed` 統一涵蓋 `submit`、`resend` 與 `#load`；`ERROR` 狀態明確提供 `canGoBack`。
+- 測試呼叫端 `tests/full_v1/integration/session.mjs` 已遷至 `GET /v1/workbench/works/{id}/status`（`group: 'work'`），`tests/full_v1_interaction/interaction.test.mjs` 已移除所有假 `domains` 注入並改走 `thread`、`work`、`traveler`、`travelerWork`、`decision` 正式路徑。
+- 以下舊外部／跨模組入口**目前不可退役，維持相容**：仍有直接 caller，且缺乏逐租戶、逐渠道現場 `RUNTIME` 零流量、零在途與 `PENDING`／`UNKNOWN` 清零證據。逐項取證與回復步驟見 [DEV-3 盤點](./full-v1-recovery.md#fv1-recovery-canary-dev-3舊入口退役前覆核)。
 
 ```bash
-rev=d9a28c0510aed18d6169f4d4422cda7addbf1ceb
-git grep -nE 'journeys|channels\.apply|inbound_event|run_worker_tick|dispatch_due_notifications|VoiceContinuationRequested' "$rev" -- clients services scripts
-git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inbound|TextChannelAdapter|prepare_text_ai_reply_event|record_text_human_reply_event|apply_text_delivery_receipt|queue_customer_reply|VoiceService|VoiceGatewayBoundary|booking_confirmation|receive_asynchronous_media|verify_consent' "$rev" -- services scripts
+git grep -nE 'journeys|OfflineWorkspace|inbound_event|run_worker_tick|dispatch_due_notifications|VoiceContinuationRequested' -- clients services scripts
+git grep -nE 'receive_(verified_text_inbound|inbound_message)|ingest_text_inbound|TextChannelAdapter|prepare_text_ai_reply_event|record_text_human_reply_event|apply_text_delivery_receipt|queue_customer_reply|VoiceService|VoiceGatewayBoundary|booking_confirmation|receive_asynchronous_media|verify_consent' -- services scripts
 ```
 
-| 入口 | 直接與間接 caller | 在途資料 | 遷移與回退依據 | 判定 |
+| 入口 | 直接與間接 caller（2027-01-02 重查） | 在途資料 | 遷移與回退依據 | 判定 |
 | --- | --- | --- | --- | --- |
-| `POST /v1/journeys/{work}/{action}` | `clients/full_v1/application.mjs` → `http.py` → `journey.py` → `channels.py` 的 `apply` | `work_event`、`inbox_event`、`voice_session`、`outbox_event` | 限合成 `TEST` 租戶。核對原 `Idempotency-Key` 後才切換 | 保留，有直接 caller |
-| `receive_inbound_message` | `channels.py`、`threads.py` 的 `_Ingress.persist_inbound`、`ingress.py` 的 `receive_verified_text_inbound` | `inbox_event`、`conversation_event` | 新入口仍委派它，依 `source_event_id` 與 `raw_hash` 去重 | 保留，核心函式 |
+| `POST /v1/journeys/{work}/{action}` | **產品呼叫端**：`clients/full_v1/application.mjs` 僅餘客訴 `POST /v1/journeys/{id}/complain`（`travelerWork.reopen`、`work.follow-up`／`resolve`），已移除 `/trace` 與離線 `inquire`／`book`／`text`／`call`／`end`／`refund` 呼叫。**測試呼叫端**：`tests/db/full_v1_integration/test_application_journey.py` 與 `tests/full_v1/application/*` 直呼 HTTP（`session.mjs` 已遷至 `GET /v1/workbench/works/{id}/status`，不再是 `/v1/journeys` caller）。後端由 `http.py` → `channels.py` 的 `OfflineWorkspace.apply` 承接 | `work_event`、`inbox_event`、`voice_session`、`outbox_event` | 客訴入口保留；離線動作限合成 `TEST` 租戶與 `journeys:offline`。重播前重驗據點、權限與原 `Idempotency-Key` | 保留客訴與後端隔離測試端點；前端舊五組與 `/trace` caller 已歸零 |
+| `services/application/__main__.py` | `scripts/run_full_v1.py` 及範圍外 `tests/db/full_v1_booking/test_demand_revision.py:16` | 無 | 須待跨範圍任務同步更新匯入後才能更名／移除模組路徑 | 暫留模組路徑，實作已去重 |
+| `receive_inbound_message` | `channels.py`、`threads.py` 的 `_Ingress.persist_inbound`、`traveler.py`、`ingress.py` 的 `receive_verified_text_inbound` | `inbox_event`、`conversation_event` | 新入口仍委派它，依 `source_event_id` 與 `raw_hash` 去重 | 保留，核心函式 |
 | `receive_verified_text_inbound` | `thread_channels.py`、`scripts/full_v1_recovery.py` | `inbox_event`、`conversation_event`、`outbox_event` | ADR 0007 的標準入口 | 保留，現行標準 |
-| 文字回覆 `record_text_human_reply_event`、`queue_customer_reply` | 前者由 `threads.py` 的 `reply` 呼叫，後者只見測試 caller | `conversation_event`、`outbox_event`、`reply_lease` | 綁定 `owner_epoch`，回退前核對未派送回覆 | 保留。無靜態 caller 不等於零流量 |
-| 語音 `VoiceService`、`VoiceContinuationRequested` | `channels.py`、`gateway_store.py`、`booking.py`、`continuation.py` | `voice_session`、`voice_transfer`、`outbox_event` | `0016_voice_transport`。斷線不取消未完成工作 | 保留，有直接 caller |
+| 文字回覆 `record_text_human_reply_event`、`queue_customer_reply` | 前者由 `threads.py` 的 `reply` 呼叫，後者見於測試與相容路徑 | `conversation_event`、`outbox_event`、`reply_lease` | 綁定 `owner_epoch`，回退前核對未派送回覆 | 保留。無靜態 caller 不等於零流量 |
+| 語音 `VoiceService`、`VoiceContinuationRequested` | `channels.py`、`gateway_store.py`、`booking.py`、`continuation.py`、`__main__.py` | `voice_session`、`voice_transfer`、`outbox_event` | `0016_voice_transport`。斷線不取消未完成工作 | 保留，有直接 caller |
 | `POST /v1/conversations/inbound` | `http.py` → `__main__.py` → `WorkbenchService` → `engine.py` 的 `process_inbound_event` | `inbox_event`、`execution_task`、`execution_attempt` | 這是執行結果回呼，不是旅客訊息，停寫時仍須保留以查核 | 保留，查核必要 |
 | `run_worker_tick`、`dispatch_due_notifications` | `runtime.py`、`receipts.py`，由 `scripts/run_full_v1.py` 排程 | `execution_task`、`notification_condition`、`outbox_event` | 未裝配 `RecoveryWorker`，不能推定已停寫 | 保留，有直接 caller |
 
-送人工覆核前，部署端須以獨立清冊通過 [assess_retirement_inventory](../../services/ops/retirement.py)。該函式只判定證據，不會刪除入口。
+送人工覆核與正式下線前，部署端須以獨立清冊通過 [assess_retirement_inventory](../../services/ops/retirement.py)，並完成母卡 `VOICE-E2E-TRAVEL-01` 的 `canary_recovery` 現場證據。該函式只判定證據，不會刪除入口。
 
 ## 6. 驗收與證據對照（AI Collaboration Guide §0.7）
 

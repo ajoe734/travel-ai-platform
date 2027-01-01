@@ -380,10 +380,11 @@ export class Scenario {
     const fault = this.faults[action];
     if (fault) {
       delete this.faults[action];
-      if (fault.apply) this.respond(method, path, key, body, nonce);
+      const applied = fault.apply ? this.respond(method, path, key, body, nonce) : undefined;
       await fault.gate;
       if (fault.cut) return { cut: true };
       if (fault.response) return fault.response;
+      if (applied) return applied;
     }
     return this.respond(method, path, key, body, nonce);
   }

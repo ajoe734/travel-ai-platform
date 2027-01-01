@@ -3,6 +3,7 @@
 import { resolveObjectURL } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ID, Scenario } from '../full_v1_browser/server.mjs';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
 import { documentEntry, documentFixture, documentRef, versionedDocument, sourceReceipt, environment, fillProposal, improvementFixture, onboardingFixture, reportFixture } from './workbench_dom.mjs';
 
@@ -291,6 +292,61 @@ test('入口沒有接通決定服務時顯示原因，不當成沒有待辦', as
   await flush();
   assert.ok(x.e('threadApp').innerHTML.includes('尚未接通訂位與退款決定'));
   assert.ok(!x.e('threadApp').innerHTML.includes('目前沒有需要您決定'));
+});
+
+test('一份文件只能掛載一次，登入與重繪後開啟清單各送一次請求', async () => {
+  const x = environment();
+  const srv = server(), calls = [];
+  srv.addRoute('/v1/works', () => json({ items: [] }));
+  const { render } = mount(x.doc, (path, options) => {
+    calls.push(path);
+    return srv.fetchSession(path, options);
+  });
+  assert.throws(() => mount(x.doc, srv.fetchSession), /工作台已掛載/);
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  render();
+  await x.click('open-works');
+  assert.deepEqual(calls, ['/v1/context', '/v1/works']);
+  assert.ok(x.doc.getElementById('works-heading'));
+});
+
+test('瀏覽器替身延遲回傳已套用的接手，原請求只處理一次', async t => {
+  const scenario = new Scenario();
+  const respond = t.mock.method(scenario, 'respond');
+  let release;
+  scenario.fault('claim', { apply: true, gate: new Promise(resolve => { release = resolve; }) });
+  const key = crypto.randomUUID();
+  const pending = scenario.handle('POST', `/v1/threads/${ID.thread}/claim`, key, { expected_epoch: 2 });
+  assert.deepEqual(scenario.applied.map(row => row.event_id), [key]);
+  release();
+  const result = await pending;
+  assert.equal(result.status, 200);
+  assert.deepEqual(result.json, { state: 'HUMAN_ACTIVE', owner_epoch: 3 });
+  assert.equal(respond.mock.callCount(), 1);
+});
+
+test('切店後首頁讀取失敗，沒有上一頁時只提供查核和登出，子頁仍可返回原店首頁', async () => {
+  const x = environment(), srv = server();
+  const { ui } = mount(x.doc, srv.fetchSession);
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  srv.addRoute('/v1/context', () => json({ ...TENANT_A, tenant_id: 'B' }));
+  srv.addRoute('/v1/workbench/home', () => json({}, 503));
+  x.input('switch-tenant-input', 'B');
+  await x.click('switch-store');
+  assert.equal(ui.state.phase, 'ERROR');
+  assert.equal(ui.state.context.tenant_id, 'B');
+  assert.equal(x.doc.getElementById('back-btn'), undefined);
+  assert.ok(x.doc.getElementById('logout-btn'));
+  srv.addRoute('/v1/workbench/home', () => json({ items: [] }));
+  await x.click('recheck');
+  assert.equal(ui.state.route.group, 'home');
+  await x.click('open-decisions');
+  assert.equal(ui.state.phase, 'ERROR');
+  await x.click('back');
+  assert.equal(ui.state.route.group, 'home');
+  assert.equal(ui.state.context.tenant_id, 'B');
 });
 
 test('首頁標題之後先到 Thread ID，必要處理事項在開啟 Thread 之後，不改變手機實測包 B05 與 B06 的按鍵次數', async () => {
@@ -1313,7 +1369,7 @@ test('交代遇到明確拒絕可修正，撤權後原店重新登入也讀不�
 
 for (const retry of [false, true]) test(`切店${retry ? '失敗補讀原店' : '取得目標店'}時換人，清除舊頁與草稿並要求重新登入`, async () => {
   const timeline = {
-    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 't1' },
+    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 't1' }, revision: 1,
       identity: { status: 'VERIFIED', method: 'OTP' },
       ownership: { state: 'HUMAN_ACTIVE', owner: { id: 'staff-1' }, owner_epoch: 1, lease_active: true, human_connected: true },
       active_case: { id: 'c1' }, active_case_status: 'OPEN', active_work: null, active_work_status: 'NONE' },
@@ -1361,7 +1417,7 @@ test('語音轉接跟催唯讀呈現歷史安排並驗證原通話與案件綁�
   const info = { tenant_id: 'A', work_id, case_id, session_id: 's1', reason: 'TRANSFER_FAILED',
     responsible_kind: 'AI_AGENT', mode: 'IN_SESSION_ONLY', next_action: 'ORIGINAL_CALL' };
   const timeline = {
-    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 'tr-1' },
+    header: { tenant_id: 'A', environment: 'MOCK', thread: { tenant_id: 'A', id: 'tr-1' }, revision: 1,
       identity: { status: 'VERIFIED', method: 'OTP' },
       ownership: { state: 'HUMAN_ACTIVE', owner: { id: 'staff-1' }, owner_epoch: 2, lease_active: true, human_connected: true },
       active_case: { id: case_id }, active_case_status: 'OPEN', active_work: null, active_work_status: 'NONE' },
@@ -1556,7 +1612,12 @@ for (const end of ['登出', '401']) for (const action of ['transfer', 'stop', '
       return;
     }
     if (action === 'transfer') {
+      assert.equal(html().match(/data-act="recheck"/g)?.length, 1);
+      const beforeCheck = srv.requests.length;
       await x.click('recheck');
+      assert.deepEqual(srv.requests.slice(beforeCheck).map(r => r.path),
+        ['/v1/threads/t1/timeline', '/v1/threads/t1/transfer-evidence']);
+      assert.equal(html().match(/data-act="recheck"/g)?.length, 1);
       assert.deepEqual(srv.requests.at(-1).body, { case_id: 'c1', session_id: 'call', attempt_id: first.key });
       srv.addRoute(first.path, () => json({ state: 'REQUESTED', attempt_id: first.key }));
       await x.click('resend-transfer');
@@ -1680,6 +1741,28 @@ for (const act of ['claim', 'release']) test(`受管切店 ${act} 失聯後只�
     case_id: 'c1', ...detail, expected_lease: { thread_id: 't1', attempt_id: 'attempt-1', owner_epoch: 4 },
   }]]);
   assert.equal(calls('/v1/threads/t1/' + act).length, 1);
+});
+
+test('受管轉接收據缺原操作或原通話案件時保留未接通狀態，不提供無法執行的查核', async () => {
+  for (const missing of ['attempt', 'case']) {
+    const { srv, x, open, timeline, html } = await managedDesk();
+    if (missing === 'case') srv.addRoute('/v1/threads/t1/timeline', async () => {
+      const data = await timeline().json();
+      delete data.sessions[0].case;
+      return json(data);
+    });
+    srv.addRoute('/v1/threads/t1/transfer', options => json({ state: 'REQUESTED', transfer_id: 'remote',
+      attempt_id: missing === 'attempt' ? undefined : options.headers['Idempotency-Key'] }));
+    await open('transfer');
+    x.input('transfer-session', 'call');
+    await x.click('transfer');
+    assert.match(html(), /已送出轉接請求（transfer_id remote），尚未接通/);
+    assert.doesNotMatch(html(), /data-act="check-transfer"/);
+    assert.match(html(), /缺少查核資料/);
+    await x.emit('click', { target: { dataset: { act: 'check-transfer' } } });
+    assert.equal(srv.requests.filter(r => r.path.endsWith('/transfer-evidence')).length, 0);
+    assert.equal(srv.requests.filter(r => r.key).length, 1);
+  }
 });
 
 test('受管切店同編號 Thread 的轉接收據各自保留，舊快照的晚到拒絕不能撤銷新畫面', async () => {
@@ -3830,6 +3913,62 @@ test('旅客可執行詢問、更正、受管補件、文字語音接續與按�
   assert.doesNotMatch(d.html(), /本人已授權正文/);
 });
 
+test('旅客正文只查本人事件，收起後晚到的查核也不可再發出', async t => {
+  const id = '11111111-1111-4111-8111-111111111111';
+  const work = contactWork();
+  work.contact.events = [{ event_id: id, sequence: 1, event_type: 'AI_RESPONSE',
+    channel_type: 'WEB', occurred_at: sourceAt, content_available: true }];
+  const d = await openTraveler(work, { ...contactContext,
+    capabilities: [...contactContext.capabilities, 'traveler:contact:message'] });
+  const path = `${guestWork}/events/${id}/text`;
+  d.srv.addRoute(path, () => json({ event_id: id, text: '旅客正文' }));
+  let recheck;
+  t.mock.method(globalThis, 'setTimeout', (fn, ms) => { if (ms === 2000) recheck = fn; return 1; });
+  const start = d.calls.length;
+  await d.m.handle('event-text', id);
+  await d.m.handle('event-audio', id);
+  await d.click('traveler-event-text', id);
+  assert.equal(d.e('traveler-event-content-' + id).textContent, '旅客正文');
+  assert.doesNotMatch(JSON.stringify(d.m.ui.state), /旅客正文/);
+  await recheck();
+  await d.click('traveler-event-text', id);
+  assert.equal(d.e('traveler-event-content-' + id).textContent, '');
+  assert.equal(d.e('traveler-open-text-' + id)['aria-expanded'], 'false');
+  await recheck();
+  assert.deepEqual(d.calls.slice(start).map(row => [row.method, row.path, row.cache]),
+    [['GET', path, 'no-store'], ['HEAD', path, 'no-store']]);
+});
+
+test('旅客補件失聯時依原附件與用途查核，不能改用另一份授權重送', async () => {
+  const original = { attachment_id: crypto.randomUUID(), purpose: 'COMPLAINT_EVIDENCE', media_kind: 'IMAGE', label: '收據照片' };
+  const work = contactWork({ attachments: [original], available_actions: ['attach'] });
+  const d = await openTraveler(work, { ...contactContext,
+    capabilities: [...contactContext.capabilities, 'traveler:contact:message'] });
+  const { ui } = d.m;
+  const sent = () => d.calls.filter(r => r.path === guestWork + '/attach');
+  d.srv.addRoute(guestWork + '/attach', () => json({}, 504));
+  d.input('traveler-attach-id', original.attachment_id);
+  d.input('traveler-attach-note', '原始收據');
+  await d.click('attach');
+  const [first] = sent();
+  const key = first.headers['Idempotency-Key'];
+  for (const changed of [{ attachment_id: crypto.randomUUID() }, { purpose: 'INQUIRY_ATTACHMENT' }]) {
+    work.contact.attachments = [{ ...original, ...changed }];
+    await d.click('recheck');
+    assert.equal(ui.state.pending.key, key);
+    assert.equal(ui.state.canRetry, false);
+    assert.doesNotMatch(d.html(), /resend-attach/);
+    await assert.rejects(ui.resend(ui.state.token), { code: 'STALE_FORM' });
+    assert.equal(sent().length, 1);
+  }
+  work.contact.attachments = [original];
+  await d.click('recheck');
+  work.contact.receipts = [{ event_id: key, occurred_at: sourceAt }];
+  await d.click('resend-attach');
+  assert.deepEqual(sent(), [first, first]);
+  assert.equal(ui.state.pending, undefined);
+});
+
 test('F6/F8 回歸：無受管附件不顯示補件表單；跨登入查無原訊息可解除且不封鎖要求真人', async () => {
   const ctx = { tenant_id: 'A', actor_id: 'guest-a', subject_kind: 'TRAVELER',
     capabilities: ['traveler:work:read', 'traveler:contact:read', 'traveler:contact:message', 'traveler:contact:human'] };
@@ -3986,7 +4125,7 @@ test('F11 回歸：verify 回 500 且首次重讀仍未授權時顯示查核鈕�
 
   // 透過查核鈕發現已具讀取權限 -> 解除待查並顯示工作編號輸入
   linked = true;
-  await d.click('recheck-verify');
+  await d.click('recheck');
   assert.equal(m.ui.state.pending, undefined);
   assert.ok(html().includes('id="traveler-work-id"'));
   assert.ok(!html().includes('id="recheck-verify-btn"'));

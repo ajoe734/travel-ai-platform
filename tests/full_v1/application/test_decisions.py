@@ -25,7 +25,7 @@ def test_pending_list_boundary(token, path, expected):
                                         ("merchant", "confirm")])
 def test_refund_steps_stay_with_their_own_subject(token, step):
     target = app()
-    target._journey = SimpleNamespace()  # 沒有 store 與 repository，越過邊界就會失敗。
+    target._refunds = SimpleNamespace()  # 越過角色檢查就會呼叫不存在的操作。
     status, problem, _ = call(target, "POST", f"/v1/refunds/x/{step}", token=token, body={})
     assert (status, problem["code"]) == (403, "SCOPE_DENIED")
 
