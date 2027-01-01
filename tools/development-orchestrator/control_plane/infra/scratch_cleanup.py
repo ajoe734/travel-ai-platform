@@ -41,12 +41,14 @@ import sys
 import tarfile
 import tempfile
 import time
+from bisect import bisect_left
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
+from common import atomic_write_text, canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 
 RUN_DIR_PREFIX = "orch-"
@@ -454,55 +456,40 @@ def resolve_referenced_paths(
     base_roots: Iterable[Path] = (),
     allow_bare_name: bool = True,
 ) -> set[Path]:
-    resolved: set[Path] = set()
-    bases: list[Path] = []
-    seen_bases: set[str] = set()
-    for base in base_roots:
-        base_str = str(base)
-        if base_str not in seen_bases:
-            seen_bases.add(base_str)
-            bases.append(base)
-        try:
-            base_res = base.resolve(strict=False)
-        except (OSError, RuntimeError):
-            continue
-        base_res_str = str(base_res)
-        if base_res_str not in seen_bases:
-            seen_bases.add(base_res_str)
-            bases.append(base_res)
+    tokens = _reference_tokens(texts, allow_bare_name=allow_bare_name)
+    return _resolve_tokens(tokens, base_roots)
 
-    seen_tokens: set[str] = set()
-    for text in texts:
-        if not text:
-            continue
-        for token in extract_path_tokens_from_text(text, allow_bare_name=allow_bare_name):
-            if token in seen_tokens:
+
+def _reference_tokens(texts: Iterable[str], *, allow_bare_name: bool = True) -> set[str]:
+    return {
+        token for text in texts if text
+        for token in extract_path_tokens_from_text(text, allow_bare_name=allow_bare_name)
+    }
+
+
+def _resolve_tokens(tokens: Iterable[str], base_roots: Iterable[Path]) -> set[Path]:
+    resolved: set[Path] = set()
+    bases = set(base_roots)
+    for base in tuple(bases):
+        try:
+            bases.add(base.resolve(strict=False))
+        except (OSError, RuntimeError):
+            pass
+    for token in tokens:
+        if token.startswith(("/", "~/")):
+            try:
+                candidates = (Path(token).expanduser(),)
+            except (OSError, RuntimeError):
                 continue
-            seen_tokens.add(token)
-            if token.startswith("/"):
-                try:
-                    resolved.add(Path(token).resolve(strict=False))
-                except (OSError, RuntimeError):
+        else:
+            candidates = tuple(base / token for base in bases)
+        for candidate in candidates:
+            try:
+                if "/" not in token and not os.path.lexists(candidate):
                     continue
-            elif token.startswith("~/"):
-                try:
-                    resolved.add(Path(token).expanduser().resolve(strict=False))
-                except (OSError, RuntimeError):
-                    continue
-            elif bases:
-                is_bare = "/" not in token
-                for base in bases:
-                    candidate = base / token
-                    if is_bare:
-                        try:
-                            if not os.path.lexists(candidate):
-                                continue
-                        except OSError:
-                            continue
-                    try:
-                        resolved.add(candidate.resolve(strict=False))
-                    except (OSError, RuntimeError):
-                        continue
+                resolved.add(candidate.resolve(strict=False))
+            except (OSError, RuntimeError):
+                continue
     return resolved
 
 
@@ -532,13 +519,13 @@ def resolved_paths_reference_target(
         for target_res in target_resolved_set:
             if path_is_within_resolved(ref_res, target_res):
                 return True
-            if match_ancestors:
+            if match_ancestors and path_is_within_resolved(target_res, ref_res):
                 if ancestor_limit is not None and not path_is_within_resolved(ref_res, ancestor_limit):
                     continue
                 if is_too_broad_ancestor(ref_res, forbidden_roots=forbidden_ancestor_roots):
                     continue
                 try:
-                    if ref_res.is_dir() and path_is_within_resolved(target_res, ref_res):
+                    if ref_res.is_dir():
                         return True
                 except OSError:
                     continue
@@ -1211,15 +1198,64 @@ def socket_in_use_reason(path: Path, *, proc: Path = Path("/proc")) -> tuple[str
     return None, None
 
 
+class _ReferenceIndex:
+    """同一組文字只切詞一次。刪除前仍要重新解析可能已換目標的路徑。"""
+
+    def __init__(self, texts: tuple[str, ...], repo_root: Path) -> None:
+        self.texts = texts
+        self.literal = "\0".join(texts)
+        self.repo_root = repo_root
+
+    @cached_property
+    def tokens(self) -> set[str]:
+        return _reference_tokens(self.texts)
+
+    @cached_property
+    def paths(self) -> list[Path]:
+        return sorted(_resolve_tokens(self.tokens, (self.repo_root,)))
+
+    def matches(self, targets: tuple[Path, ...], forbidden: tuple[Path, ...], *, fresh: bool) -> bool:
+        if not self.tokens:
+            return False
+        if fresh:
+            return resolved_paths_reference_target(
+                _resolve_tokens(self.tokens, (self.repo_root,)), targets, forbidden_ancestor_roots=forbidden,
+            )
+        # Path 依路徑元件排序，子路徑緊跟在其父目錄之後。
+        for target in targets:
+            try:
+                target = target.resolve(strict=False)
+            except (OSError, RuntimeError):
+                pass
+            index = bisect_left(self.paths, target)
+            if index < len(self.paths) and self.paths[index].is_relative_to(target):
+                return True
+            for parent in target.parents:
+                index = bisect_left(self.paths, parent)
+                if index < len(self.paths) and self.paths[index] == parent:
+                    if not is_too_broad_ancestor(parent, forbidden_roots=forbidden) and parent.is_dir():
+                        return True
+        return False
+
+
+@dataclass
+class _LiveDocument:
+    stamp: tuple[int, ...]
+    text: str
+    data: dict[str, Any]
+    open_texts: tuple[str, ...]
+
+
 class Sweep:
     def __init__(
         self,
         settings: dict[str, Any],
         *,
         repo_root: Path,
-        state: dict[str, Any],
+        state: dict[str, Any] | None = None,
         state_file: Path | None = None,
         status_file: Path | None = None,
+        cursor_file: Path | None = None,
         documents: Iterable[str] = (),
         open_documents: Iterable[str] = (),
         apply: bool = False,
@@ -1232,11 +1268,23 @@ class Sweep:
         self.repo_root = repo_root
         self.state_file = Path(state_file) if state_file is not None else None
         self.status_file = Path(status_file) if status_file is not None else None
+        self.cursor_file = cursor_file if apply else None
         self.apply = apply
         self.proc = proc
         self.record = record
         self.uid = os.getuid()
         self.deadline = time.monotonic() + float(settings["max_runtime_seconds"])
+        self._live_files: dict[Path, _LiveDocument] = {}
+        # 同輪只保留近期版本，避免看板持續更新使快取無限成長。
+        self._references = lru_cache(maxsize=12)(_ReferenceIndex)
+        if state is None:
+            if self.state_file is None or self.status_file is None:
+                raise ValueError("missing state or live files")
+            runtime = self._read_live(self.state_file)
+            board = self._read_live(self.status_file)
+            state = runtime.data
+            documents = (runtime.text, board.text)
+            open_documents = board.open_texts
         self.documents = tuple(documents)
         self.open_documents = tuple(open_documents)
         archive_root = settings.get("archive_root")
@@ -1261,15 +1309,28 @@ class Sweep:
 
     # -- evidence that something still needs an entry
 
-    def _reference_base_roots(self) -> tuple[Path, ...]:
-        roots: list[Path] = [self.repo_root]
-        try:
-            resolved = self.repo_root.resolve(strict=False)
-            if resolved != self.repo_root:
-                roots.append(resolved)
-        except (OSError, RuntimeError):
-            pass
-        return tuple(roots)
+    @staticmethod
+    def _file_stamp(path: Path) -> tuple[int, ...]:
+        info = path.stat()
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+    def _read_live(self, path: Path, *, fresh: bool = False) -> _LiveDocument:
+        stamp = self._file_stamp(path)
+        cached = self._live_files.get(path)
+        if cached is not None and not fresh and cached.stamp == stamp:
+            return cached
+        # 最後一次檢查一律讀內容，連原地等長覆寫都不能沿用舊版。
+        text = path.read_text(encoding="utf-8")
+        if cached is not None and cached.text == text:
+            cached.stamp = stamp
+            return cached
+        data = json.loads(text)
+        if not isinstance(data, dict):
+            raise ValueError(f"{path.name} is not a JSON object")
+        open_texts = open_task_texts(data) if path == self.status_file else ()
+        doc = _LiveDocument(stamp, text, data, open_texts)
+        self._live_files[path] = doc
+        return doc
 
     def _entry_target_paths(self, name: str) -> tuple[Path, ...]:
         targets = [self.root / name]
@@ -1294,32 +1355,14 @@ class Sweep:
         board is written in Chinese, where "。" or "（" follows a path directly.
         Also resolves symlink and repo-relative aliases when `resolve_aliases` is True.
         """
-        if self._literal_refers_to(text, name):
-            return True
-        if not resolve_aliases or not text:
-            return False
-        resolved_refs = resolve_referenced_paths((text,), base_roots=self._reference_base_roots())
-        if not resolved_refs:
-            return False
-        return resolved_paths_reference_target(
-            resolved_refs,
-            self._entry_target_paths(name),
-            match_ancestors=True,
-            forbidden_ancestor_roots=self._forbidden_ancestor_roots(),
-        )
+        if not resolve_aliases:
+            return self._literal_refers_to(text, name)
+        return self._texts_refer_to((text,), name)
 
-    def _texts_refer_to(self, texts: Iterable[str], name: str) -> bool:
-        materialized = tuple(texts)
-        if any(self._literal_refers_to(text, name) for text in materialized):
-            return True
-        resolved_refs = resolve_referenced_paths(materialized, base_roots=self._reference_base_roots())
-        if not resolved_refs:
-            return False
-        return resolved_paths_reference_target(
-            resolved_refs,
-            self._entry_target_paths(name),
-            match_ancestors=True,
-            forbidden_ancestor_roots=self._forbidden_ancestor_roots(),
+    def _texts_refer_to(self, texts: Iterable[str], name: str, *, fresh: bool = False) -> bool:
+        index = self._references(tuple(texts), self.repo_root)
+        return self._literal_refers_to(index.literal, name) or index.matches(
+            self._entry_target_paths(name), self._forbidden_ancestor_roots(), fresh=fresh,
         )
 
     @staticmethod
@@ -1332,16 +1375,19 @@ class Sweep:
             return False
         return True
 
-    def _state_protects_entry(self, state_obj: dict[str, Any], name: str) -> bool:
-        def contains_ref(value: Any) -> bool:
+    def _state_protects_entry(self, state_obj: dict[str, Any], name: str, *, fresh: bool = False) -> bool:
+        def strings(value: Any) -> Iterable[str]:
             if isinstance(value, str):
-                return self.refers_to(value, name)
-            if isinstance(value, dict):
-                return any(contains_ref(k) or contains_ref(v) for k, v in value.items())
-            if isinstance(value, list):
-                return any(contains_ref(item) for item in value)
-            return False
+                yield value
+            elif isinstance(value, dict):
+                for key, item in value.items():
+                    yield key
+                    yield from strings(item)
+            elif isinstance(value, list):
+                for item in value:
+                    yield from strings(item)
 
+        references = []
         workers = state_obj.get("workers") or {}
         if isinstance(workers, dict):
             for run_id, worker in workers.items():
@@ -1351,12 +1397,11 @@ class Sweep:
                 if status in ACTIVE_WORKER_STATUSES or self._pid_is_alive(worker.get("pid")):
                     if run_scratch_dir(self.root, run_id).name == name:
                         return True
-                    if contains_ref(worker):
-                        return True
+                    references.append(worker)
         for lease_key in ("leases", "worker_leases", "active_leases", "locks"):
             lease_data = state_obj.get(lease_key)
-            if lease_data and contains_ref(lease_data):
-                return True
+            if lease_data:
+                references.append(lease_data)
         queue_events = (state_obj.get("queue") or {}).get("events") if isinstance(state_obj.get("queue"), dict) else None
         if isinstance(queue_events, dict):
             for record in queue_events.values():
@@ -1364,39 +1409,44 @@ class Sweep:
                     continue
                 if str(record.get("status") or "").strip().lower() in {"completed", "failed", "done"}:
                     continue
-                if contains_ref(record):
-                    return True
-        return False
+                references.append(record)
+        return self._texts_refer_to(strings(references), name, fresh=fresh)
 
-    def _refresh_live_protection(self, name: str, *, protected: bool = False) -> str | None:
-        """Re-read board, state, and lease files right before removing an entry."""
+    def _refresh_live_protection(
+        self, name: str, *, protected: bool = False, fresh: bool = False,
+    ) -> str | None:
+        """最終移除前以 fresh=True 複查即時看板、worker 與租約。"""
         if (self.root / name / ".orchestrator-session").exists():
             return "session_claimed"
         if self.status_file is not None:
             try:
-                status_text = self.status_file.read_text(encoding="utf-8")
-                board = json.loads(status_text)
-                fresh_open = open_task_texts(board)
+                board = self._read_live(self.status_file, fresh=fresh)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.errors.append(f"{name}: unreadable status_file: {exc}"[:240])
                 return "open_task_unreadable"
-            if self._texts_refer_to(fresh_open, name):
+            if self._texts_refer_to(board.open_texts, name, fresh=fresh):
                 return "open_task"
-            if protected and self.refers_to(status_text, name, resolve_aliases=True):
+            if protected and self._texts_refer_to((board.text,), name, fresh=fresh):
                 return "mentioned"
         if self.state_file is not None:
             try:
-                state_text = self.state_file.read_text(encoding="utf-8")
-                fresh_state = json.loads(state_text)
-                if not isinstance(fresh_state, dict):
-                    raise ValueError("runtime state is not a JSON object")
+                runtime = self._read_live(self.state_file, fresh=fresh)
             except (OSError, ValueError, TypeError, KeyError) as exc:
                 self.errors.append(f"{name}: unreadable state_file: {exc}"[:240])
                 return "state_unreadable"
-            if self._state_protects_entry(fresh_state, name):
+            if self._state_protects_entry(runtime.data, name, fresh=fresh):
                 return "active_run"
-            if protected and self.refers_to(state_text, name, resolve_aliases=True):
+            if protected and self._texts_refer_to((runtime.text,), name, fresh=fresh):
                 return "mentioned"
+        if fresh:
+            # 查別名或另一份文件時若又換版，這次不刪，下個項目會讀取新版。
+            for path, doc in self._live_files.items():
+                try:
+                    if doc.stamp != self._file_stamp(path):
+                        return "changed"
+                except OSError as exc:
+                    self.errors.append(f"{name}: {path.name}: {exc}"[:240])
+                    return "changed"
         return None
 
     def _in_use_reason(self, name: str, *, fresh: bool = False) -> str | None:
@@ -1735,7 +1785,7 @@ class Sweep:
         git_entry: Path,
         entry: Path,
     ) -> bool:
-        """Require exact per-repo attestation written by pytest session finish."""
+        """Require exact per-repo attestation frozen by pytest at the end of the case."""
         del entry
         manifest = self._load_pytest_provenance(ctx.pytest_run_dir)
         if manifest is None:
@@ -2023,7 +2073,7 @@ class Sweep:
                     return False
         # Verify refs/replace empty and project isolation. Note: working-tree
         # dirtiness, staged changes, untracked/ignored files, and stash are
-        # permitted ONLY when attested verbatim by pytest's session-finish
+        # permitted ONLY when attested verbatim by pytest's per-case
         # provenance manifest verified in `_verify_pytest_repo_provenance`.
         try:
             replace_refs = subprocess.run(
@@ -2227,8 +2277,56 @@ class Sweep:
             self.errors.append(f"{name}: {err}"[:240])
         return reason
 
-    def consider(self, path: Path, name: str, idle_hours: float) -> None:
-        """Remove `path` when nothing needs it. `name` is relative to the root."""
+    def _pytest_busy(self, path: Path) -> bool:
+        """留下活著的 pytest 與無法判讀的鎖。中斷留下的舊 PID 不構成自建證明。"""
+        if path.is_symlink() or not path.is_dir():
+            return False
+        if path.parent == self.root and RUN_DIR_PATTERN.fullmatch(path.name):
+            base = path / f"pytest-of-{getpass.getuser()}"
+            if base.is_symlink() or not base.is_dir():
+                return False
+            return any(self._pytest_busy(child) for child in base.iterdir() if re.fullmatch(r"pytest-\d+", child.name))
+        if path.parent.name != f"pytest-of-{getpass.getuser()}":
+            return False
+        lock = path / ".lock"
+        try:
+            info = lock.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != self.uid or info.st_size > 32:
+                return True
+            pid = int(lock.read_bytes())
+            return pid <= 0 or _pid_still_exists(pid)
+        except FileNotFoundError:
+            return False
+        except (ValueError, OverflowError, OSError):
+            return True
+
+    def _reclaim_fixture_runs(
+        self, worker: Path, repos: list[Path], real_repos: list[Path], idle_hours: float,
+    ) -> None:
+        """只分拆完整可證明的 pytest-N。父層仍是使用中、租約與看板檢查的範圍。"""
+        if worker.parent != self.root or not RUN_DIR_PATTERN.fullmatch(worker.name):
+            return
+        # 不切開工作樹、共用物件庫或可能屬於另一倉庫的目錄。
+        for repo in real_repos:
+            if repo.is_symlink() or not repo.is_dir() or any(
+                os.path.lexists(repo / marker)
+                for marker in ("commondir", "worktrees", "objects/info/alternates")
+            ):
+                return
+        candidates = {self._pytest_run_root(worker, repo) for repo in set(repos).difference(real_repos)}
+        checkouts = [repo.parent if repo.name == ".git" else repo for repo in real_repos]
+        # pytest-current 指向最新編號，驗證較早的目錄時仍需要該目標存在。
+        runs = (path for path in candidates if path is not None)
+        for run in sorted(runs, key=lambda path: int(path.name.removeprefix("pytest-"))):
+            if any(repo.is_relative_to(run) or run.is_relative_to(repo) for repo in checkouts):
+                continue
+            if self._out_of_time():
+                return
+            self._pytest_provenance_cache.pop(run, None)
+            self.consider(run, worker.name, idle_hours, fixture_only=True)
+
+    def consider(self, path: Path, name: str, idle_hours: float, *, fixture_only: bool = False) -> None:
+        """檢查 name 指向的整個範圍。混合目錄只移除其中獨立驗證過的 path。"""
         now = time.time()
         if self._texts_refer_to(self.open_documents, name):
             return self.keep("open_task")
@@ -2251,18 +2349,27 @@ class Sweep:
             return self.keep(sock_reason)
         if any(self.linked_worktree(repo, path) for repo in repos):
             return self.keep("git_worktree")
-        protected = newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
-        if protected and self._texts_refer_to(self.documents, name):
+        protected = fixture_only or newest > now - float(self.settings["protected_idle_hours"]) * 3600.0
+        if protected and any(self._texts_refer_to((doc,), name) for doc in self.documents):
             return self.keep("mentioned")
         live_reason = self._refresh_live_protection(name, protected=protected)
         if live_reason:
             return self.keep(live_reason)
-        real_repos = [repo for repo in repos if not self.is_pytest_fixture_git(repo, path)]
+        guard = self.root / name
+        real_repos = [repo for repo in repos if not self.is_pytest_fixture_git(repo, guard)]
+        if fixture_only and (not repos or real_repos or (path / ".orchestrator-session").exists()):
+            return self.keep("changed")
         pytest_fixture_repos = len(repos) - len(real_repos)
         unsaved = any(self.unsaved_git(repo) for repo in real_repos)
         if unsaved and protected:
-            return self.keep("unsaved_git")
-        entry = {"name": name, "bytes": size, "idle_hours": round((now - newest) / 3600, 1)}
+            self.keep("unsaved_git")
+            if pytest_fixture_repos:
+                self._reclaim_fixture_runs(path, repos, real_repos, idle_hours)
+            return
+        entry = {
+            "name": str(path.relative_to(self.root)), "bytes": size,
+            "idle_hours": round((now - newest) / 3600, 1),
+        }
         if not unsaved and pytest_fixture_repos > 0:
             entry["pytest_fixture_git"] = pytest_fixture_repos
         archive: Path | None = None
@@ -2299,11 +2406,15 @@ class Sweep:
         # Any change since the first look has a newer ctime than all it saw.
         if reason is None and repos and self.inspect(path, cutoff) != seen:
             reason = "changed"
+        if reason is None and self._pytest_busy(guard):
+            reason = "in_use"
+        if reason is None and self.holds_mount(guard):
+            reason = "mount"
         # Re-read live board, state, and session claims AFTER expensive proc,
         # socket, and full-tree scans, immediately before logging/removal.
         if reason is None:
-            reason = self._refresh_live_protection(name, protected=protected)
-        if reason is None and self.status_file is None and self._texts_refer_to(self.open_documents, name):
+            reason = self._refresh_live_protection(name, protected=protected, fresh=True)
+        if reason is None and self.status_file is None and self._texts_refer_to(self.open_documents, name, fresh=True):
             reason = "open_task"
         if reason:
             if archive:
@@ -2357,17 +2468,31 @@ class Sweep:
         # As text: rmtree hands its own argument back to `retry` unchanged.
         shutil.rmtree(str(path), onexc=retry)
 
-    def _pytest_runs(self, base: Path) -> None:
+    def _pytest_runs(self, base: Path) -> list[Path]:
         runs = sorted(
             (path for path in base.iterdir()
              if re.fullmatch(r"pytest-\d+", path.name) and path.is_dir() and not path.is_symlink()),
             key=lambda path: int(path.name.partition("-")[2]),
             reverse=True,
         )
-        for path in runs[max(1, int(self.settings["pytest_keep_runs"])):]:
-            if self._out_of_time():
-                return
-            self._guarded(path, f"{base.name}/{path.name}", float(self.settings["pytest_idle_hours"]))
+        return runs[max(1, int(self.settings["pytest_keep_runs"])):]
+
+    def _resume_at(self, entries: list[tuple[int, Path]]) -> int:
+        """游標只改變順序。每輪依實際目錄重新選取並檢查項目。"""
+        if self.cursor_file is None:
+            return 0
+        try:
+            cursor = json.loads(self.cursor_file.read_text(encoding="utf-8"))
+            if cursor["root"] != str(self.root):
+                return 0
+            name, stamp = cursor["next"], int(cursor["mtime_ns"])
+            for index, (_, path) in enumerate(entries):
+                if str(path.relative_to(self.root)) == name:
+                    return index
+            # 下一項已消失時，由同一時間位置續掃。
+            return bisect_left(entries, stamp, key=lambda entry: entry[0])
+        except (OSError, ValueError, TypeError, KeyError):
+            return 0
 
     def _guarded(self, path: Path, name: str, idle_hours: float) -> None:
         try:
@@ -2393,8 +2518,8 @@ class Sweep:
                 self._remove(self.archive_root / ".partial")  # Of a sweep that was killed.
             except OSError:
                 pass  # Archiving will fail and say why; the rest can still go.
-        # Oldest first, so a sweep that runs out of time still makes progress.
-        found: list[tuple[float, Path]] = []
+        # 首輪由最舊開始。pytest 子目錄也各有位置，避免長串保留項目擋住後面的工作。
+        found: list[tuple[int, Path]] = []
         for child in os.scandir(self.root):
             try:
                 info = child.stat(follow_symlinks=False)
@@ -2404,15 +2529,26 @@ class Sweep:
                 stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
             ):
                 continue
-            found.append((info.st_mtime, Path(child.path)))
+            found.append((info.st_mtime_ns, Path(child.path)))
         pytest_base = f"pytest-of-{getpass.getuser()}"
-        for _mtime, path in sorted(found):
+        entries = []
+        for stamp, path in sorted(found):
+            if path.name != pytest_base:
+                entries.append((stamp, path))
+            elif path.is_dir() and not path.is_symlink():
+                entries.extend((stamp, run) for run in self._pytest_runs(path))
+        start = self._resume_at(entries)
+        for stamp, path in entries[start:] + entries[:start]:
             if self._out_of_time():
+                if self.cursor_file is not None:
+                    atomic_write_text(self.cursor_file, json.dumps({
+                        "root": str(self.root), "next": str(path.relative_to(self.root)), "mtime_ns": stamp,
+                    }))
                 break
             name = path.name
-            if name == pytest_base:
-                if path.is_dir() and not path.is_symlink():
-                    self._pytest_runs(path)
+            if path.parent != self.root:
+                if path.parent.is_dir() and not path.parent.is_symlink() and path.is_dir() and not path.is_symlink():
+                    self._guarded(path, f"{pytest_base}/{name}", float(self.settings["pytest_idle_hours"]))
                 continue
             if any(fnmatch.fnmatchcase(name, pattern) for pattern in self.settings["exclude"]):
                 self.keep("excluded")
@@ -2423,6 +2559,9 @@ class Sweep:
                     self._guarded(path, name, float(self.settings["run_dir_idle_hours"]))
             else:
                 self._guarded(path, name, float(self.settings["idle_hours"]))
+        else:
+            if self.cursor_file is not None:
+                self.cursor_file.unlink(missing_ok=True)
         return self.report()
 
     def report(self) -> dict[str, Any]:

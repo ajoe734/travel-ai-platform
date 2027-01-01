@@ -1,17 +1,9 @@
-"""Record per-repo attestation for git repositories created inside pytest tmp_path.
+"""記錄 pytest 透過 tmp_path、tmpdir 或 tmp_path_factory 自建的 Git 倉庫。
 
-The development orchestrator's scratch cleanup tool must never delete a real
-manual git repository or post-exit commit just because it sits under a
-`pytest-of-<user>/pytest-<n>` directory. At each test case's teardown (before
-`pytest_runtest_logfinish`), this hook inspects only that case's own `tmp_path`
-/ `tmpdir` (without following symlinks, never touching repository files, and
-never calling `getbasetemp()` if no `tmp_path` was allocated) and freezes
-per-repo content/state digests in memory. At session finish, it ONLY writes
-those already-frozen proofs to `.pytest-fixture-git-provenance.json` without
-rescanning `basetemp`.
-
-No raw file contents, environment variables, remote URLs, or credentials are
-written into the manifest.
+只處理觀測到安全 git init 的 checkout，依初始化時的 inode 和內容核對。
+每個案例完成即凍結本次新增倉庫的證明，原子寫入同一份 v2 manifest。
+後續案例與 sessionfinish 不會重簽既有倉庫，也不掃描整個 basetemp。
+不記錄檔案內容、環境變數、遠端 URL 或憑證。
 """
 from __future__ import annotations
 
@@ -44,8 +36,8 @@ _GIT_ENV_STRIP = {
     "GIT_ALTERNATE_OBJECT_DIRECTORIES",
 }
 _ATTESTED_REPOS_KEY = pytest.StashKey[dict[str, dict[str, Any]]]()
-_SEALED_CASE_DIRS_KEY = pytest.StashKey[set[Path]]()
-_CASE_START_NS_KEY = pytest.StashKey[dict[Path, int]]()
+_PENDING_REPOS_KEY = pytest.StashKey[set[Path]]()
+_CASE_DIRS_KEY = pytest.StashKey[dict[Path, tuple[int, int, int]]]()
 _CREATED_GIT_REPOS_KEY = pytest.StashKey[dict[Path, dict[str, int]]]()
 _ACTIVE_CONFIG_STACK: list[pytest.Config] = []
 _ORIG_RUN = subprocess.run
@@ -504,6 +496,7 @@ def _finalize_git_init_watch(watch: tuple[Any, ...] | None, returncode: int | No
             "git_dir_ino": git_st.st_ino,
             "init_recorded_ns": init_recorded_ns,
         }
+        config.stash[_PENDING_REPOS_KEY].add(target_resolved)
     except Exception:
         return
 
@@ -797,57 +790,35 @@ def _compute_repo_proof(checkout: Path, git_dir: Path, uid: int) -> dict[str, An
     }
 
 
-def _scan_case_dir_for_repo_proofs(
-    case_dir: Path,
+def _fixture_repo_proof(
+    checkout: Path,
     basetemp: Path,
     uid: int,
-    *,
-    case_start_ns: int,
-    created_repos: dict[Path, dict[str, int]],
-) -> dict[str, dict[str, Any]]:
-    repos: dict[str, dict[str, Any]] = {}
-    pending = [case_dir]
-    while pending:
-        directory = pending.pop()
-        try:
-            with os.scandir(directory) as it:
-                for child in it:
-                    child_path = Path(child.path)
-                    info = child.stat(follow_symlinks=False)
-                    if stat.S_ISLNK(info.st_mode) or info.st_uid != uid:
-                        continue
-                    if child.name == ".git":
-                        if not stat.S_ISDIR(info.st_mode):
-                            continue
-                        checkout = child_path.parent
-                        init_rec = created_repos.get(checkout.resolve(strict=False))
-                        if init_rec is None:
-                            continue
-                        if not _git_dir_created_after(child_path, case_start_ns, uid):
-                            continue
-                        proof = _compute_repo_proof(checkout, child_path, uid)
-                        if proof is not None:
-                            if (
-                                proof["checkout_dev"] != init_rec["checkout_dev"]
-                                or proof["checkout_ino"] != init_rec["checkout_ino"]
-                                or proof["git_dir_dev"] != init_rec["git_dir_dev"]
-                                or proof["git_dir_ino"] != init_rec["git_dir_ino"]
-                            ):
-                                continue
-                            proof["case_created_ns"] = case_start_ns
-                            proof["init_checkout_dev"] = init_rec["checkout_dev"]
-                            proof["init_checkout_ino"] = init_rec["checkout_ino"]
-                            proof["init_git_dir_dev"] = init_rec["git_dir_dev"]
-                            proof["init_git_dir_ino"] = init_rec["git_dir_ino"]
-                            proof["init_recorded_ns"] = max(case_start_ns, init_rec["init_recorded_ns"])
-                            rel_key = checkout.relative_to(basetemp).as_posix()
-                            repos[rel_key] = proof
-                        continue
-                    if stat.S_ISDIR(info.st_mode):
-                        pending.append(child_path)
-        except OSError:
-            continue
-    return repos
+    case_dirs: dict[Path, tuple[int, int, int]],
+    init_rec: dict[str, int],
+) -> dict[str, Any] | None:
+    relative = checkout.relative_to(basetemp)
+    if not relative.parts or ".git" in relative.parts:
+        return None
+    case_dir = basetemp / relative.parts[0]
+    identity = case_dirs.get(case_dir)
+    git_dir = checkout / ".git"
+    if identity is None or not _ancestors_owned_non_symlinks(git_dir, basetemp, uid, require_exist=True):
+        return None
+    dev, ino, case_start_ns = identity
+    info = case_dir.lstat()
+    if (info.st_dev, info.st_ino) != (dev, ino) or not _git_dir_created_after(git_dir, case_start_ns, uid):
+        return None
+    proof = _compute_repo_proof(checkout, git_dir, uid)
+    if proof is None:
+        return None
+    for key in ("checkout_dev", "checkout_ino", "git_dir_dev", "git_dir_ino"):
+        if proof[key] != init_rec[key]:
+            return None
+        proof[f"init_{key}"] = init_rec[key]
+    proof["case_created_ns"] = case_start_ns
+    proof["init_recorded_ns"] = max(case_start_ns, init_rec["init_recorded_ns"])
+    return proof
 
 
 def _write_provenance_manifest(
@@ -888,85 +859,71 @@ def _write_provenance_manifest(
 
 
 def _seal_item_case_dirs(item: pytest.Item) -> None:
+    stash = item.config.stash
+    pending = stash.get(_PENDING_REPOS_KEY, None)
+    if not pending:
+        return
+    # 即使本次無法證明，也不能在後續案例把變動後的內容當成本次產物。
+    stash[_PENDING_REPOS_KEY] = set()
     try:
-        attested_repos = item.config.stash.get(_ATTESTED_REPOS_KEY, None)
-        sealed_dirs = item.config.stash.get(_SEALED_CASE_DIRS_KEY, None)
-        case_starts = item.config.stash.get(_CASE_START_NS_KEY, None)
-        created_repos = item.config.stash.get(_CREATED_GIT_REPOS_KEY, None)
-        if attested_repos is None or sealed_dirs is None or case_starts is None or created_repos is None:
-            return
         factory = getattr(item.config, "_tmp_path_factory", None)
         basetemp = getattr(factory, "_basetemp", None)
-        if basetemp is None:
-            return
-        basetemp_path = Path(basetemp)
         uid = os.getuid()
-        if not _valid_basetemp(basetemp_path, uid):
+        if basetemp is None or not _valid_basetemp(basetemp, uid):
             return
-        basetemp_resolved = basetemp_path.resolve(strict=False)
-        funcargs = getattr(item, "funcargs", None) or {}
-        for arg_name in ("tmp_path", "tmpdir"):
-            raw_tmp = funcargs.get(arg_name)
-            if raw_tmp is None:
-                continue
-            case_dir = Path(str(raw_tmp))
+        base = basetemp.resolve(strict=True)
+        attested = stash[_ATTESTED_REPOS_KEY]
+        before = len(attested)
+        for checkout in pending:
             try:
-                info = case_dir.lstat()
-            except OSError:
+                proof = _fixture_repo_proof(
+                    checkout, base, uid, stash[_CASE_DIRS_KEY], stash[_CREATED_GIT_REPOS_KEY][checkout],
+                )
+            except (OSError, ValueError):
                 continue
-            if not stat.S_ISDIR(info.st_mode) or stat.S_ISLNK(info.st_mode) or info.st_uid != uid:
-                continue
-            case_resolved = case_dir.resolve(strict=False)
-            if case_resolved == basetemp_resolved or basetemp_resolved not in case_resolved.parents:
-                continue
-            if case_resolved in sealed_dirs:
-                continue
-            case_start_ns = case_starts.get(case_resolved)
-            if case_start_ns is None:
-                continue
-            sealed_dirs.add(case_resolved)
-            for rel_key, proof in _scan_case_dir_for_repo_proofs(
-                case_dir,
-                basetemp_path,
-                uid,
-                case_start_ns=case_start_ns,
-                created_repos=created_repos,
-            ).items():
-                if rel_key not in attested_repos:
-                    attested_repos[rel_key] = proof
+            if proof is not None:
+                attested.setdefault(checkout.relative_to(base).as_posix(), proof)
+        if len(attested) != before:
+            _write_provenance_manifest(base, uid, attested)
     except Exception:
         pass
 
 
+@pytest.hookimpl(trylast=True)
 def pytest_configure(config: pytest.Config) -> None:
     global _SUBPROCESS_HOOK_INSTALLED
     config.stash[_ATTESTED_REPOS_KEY] = {}
-    config.stash[_SEALED_CASE_DIRS_KEY] = set()
-    config.stash[_CASE_START_NS_KEY] = {}
+    config.stash[_PENDING_REPOS_KEY] = set()
+    config.stash[_CASE_DIRS_KEY] = {}
     config.stash[_CREATED_GIT_REPOS_KEY] = {}
     if not _SUBPROCESS_HOOK_INSTALLED:
         subprocess.run = _wrapped_run  # type: ignore[assignment]
         subprocess.call = _wrapped_call  # type: ignore[assignment]
         _SUBPROCESS_HOOK_INSTALLED = True
 
+    # session fixture 可能在 tests/ 的 hook 範圍外建立。沿用 pytest 已配置的同一個實例。
+    factory = getattr(config, "_tmp_path_factory", None)
+    if factory is None:
+        return
+    # tmp_path 和 tmpdir 也透過同一個 factory 配置。只記錄本次真正配出的目錄，
+    # 不為了查證呼叫 getbasetemp()，也不接受僅有相似名稱的目錄。
+    original = factory.mktemp
+    case_dirs = config.stash[_CASE_DIRS_KEY]
 
-@pytest.hookimpl(hookwrapper=True)
-def pytest_fixture_setup(fixturedef: pytest.FixtureDef[Any], request: pytest.FixtureRequest) -> Any:
-    outcome = yield
-    try:
-        if fixturedef.argname not in ("tmp_path", "tmpdir"):
-            return
-        case_starts = request.config.stash.get(_CASE_START_NS_KEY, None)
-        if case_starts is None:
-            return
-        result = outcome.get_result()
-        case_dir = Path(str(result))
-        case_resolved = case_dir.resolve(strict=False)
-        if case_resolved not in case_starts:
-            st = case_dir.lstat()
-            case_starts[case_resolved] = min(st.st_ctime_ns, st.st_mtime_ns)
-    except Exception:
-        pass
+    def mktemp(basename: str, numbered: bool = True) -> Path:
+        path = original(basename, numbered=numbered)
+        try:
+            info = path.lstat()
+            if numbered and stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
+                case_dirs[path.resolve(strict=True)] = (
+                    info.st_dev, info.st_ino, min(info.st_ctime_ns, info.st_mtime_ns),
+                )
+        except (OSError, RuntimeError):
+            pass
+        return path
+
+    factory.mktemp = mktemp
+    config.add_cleanup(lambda: setattr(factory, "mktemp", original))
 
 
 @pytest.hookimpl(hookwrapper=True)
