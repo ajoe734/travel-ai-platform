@@ -173,7 +173,7 @@
 | --- | --- | --- | --- |
 | 第 1 輪 `a592d9fa` | 直接呼叫索引或撤回，不帶通知函式，仍完成且沒有題庫事件 | 仍失敗 | 兩個函式改為預設拒絕，量測與低階測試明示排除 |
 | 第 2 輪 `762c1a50` | 依賴測試設定的全域通知 | 已由 DEV-3 解決 | 沿用不可變的派送器 |
-| 第 3 輪 `bbe7b8f2` | 派送器沒有正式呼叫端，`__main__.py` 使用 `Onboarding({})` | 已由 DEV-3 至 DEV-5 解決，但缺少從預設入口的驗證 | 不建立假協作器。新增預設入口測試，證明已有索引時的導入、索引、撤回與重播共 7 種操作都回 422，且不留紀錄 |
+| 第 3 輪 `bbe7b8f2` | 派送器沒有正式呼叫端，`__main__.py` 使用 `Onboarding({})` | 已由 DEV-3 至 DEV-5 解決，但缺少從預設入口的驗證 | 不建立假協作器。新增預設入口測試，證明已有索引時的導入、索引、撤回與重播共 7 種操作都回 422，且不留紀錄。協作器改由產品組裝，見[受管組裝](#受管組裝) |
 
 另由正式入口找到下列缺口，均已修正：
 
@@ -190,13 +190,13 @@
 
 | 驗收項 | 位置與測試 | 修正前 → 修正後 |
 | --- | --- | --- |
-| 1. 核准並索引後自動產生 | `reconcile_document_index`、`withdraw_source_document`、`SourceIngestionDispatcher`；`test_managed_source_notification`、`test_default_dev_entry_refuses_every_source_operation`、`test_reconcile_requires_index_change_before_transaction_or_io`、`test_withdraw_requires_index_change_before_transaction_or_io` | 後兩例失敗 → 通過。前兩例在基線已通過 |
+| 1. 核准並索引後自動產生 | `reconcile_document_index`、`withdraw_source_document`、`SourceIngestionDispatcher`；`test_managed_source_notification`、`test_default_dev_entry_refuses_every_source_operation`、`test_reconcile_requires_index_change_before_transaction_or_io`、`test_withdraw_requires_index_change_before_transaction_or_io` | 後兩例失敗 → 通過。前兩例在基線已通過。協作器由產品建立的整條鏈另由 `test_managed_assembly_runs_index_revision_withdrawal_and_replay_with_formal_components` 核對，見[受管組裝](#受管組裝) |
 | 2. 五類題目附來源版本與依據 | `_targets`；`test_five_kinds_follow_revision_and_withdrawal_through_managed_commands` | 基線已符合，補上從 HTTP 入口走索引、換版與撤回的案例 |
 | 3. 獨立標註，不一致轉補問 | `_judge`、`_merchant_question`、`OnboardingQuestionBank.__call__`；`test_disagreement_returns_a_merchant_question_without_scoring_or_source_text`、`test_malicious_question_labelled_as_conflict_asks_to_review_the_document` | 失敗 → 通過。測試替身使用 #645 的 `EvidenceVerdict`（含原句），正式判證器未修改 |
 | 4. 只更新受影響題目並重測 | `_bank_verticals`、`Bank.held`；`test_withdrawing_an_unbound_document_retests_the_bank_it_started`、`test_requested_vertical_never_rebinds_a_bank_registered_to_another`、`test_every_document_in_a_bank_uses_the_registered_vertical`、`test_documents_registered_to_different_verticals_never_share_a_bank`、`test_suspending_every_source_keeps_questions_and_results`、`test_projection_requires_refresh_after_the_business_changes` | 失敗 → 通過 |
 | 5. 獨立標示，不作正式證據 | `scripts/ragflow_holdout.py` 未修改；`test_auto_generated_annotations_are_scored_but_never_eligible`、`test_cli_auto_generated_scores_with_pinned_engine_but_never_live_eligible`、`test_changing_engine_retests_everything_and_never_mixes_results`、`test_ingest_polling_explicitly_excludes_automatic_question_bank` | 基線已符合。未量測的題目留在分母，正式收證工具拒收 |
-| 6. 跨租戶與原文零洩漏 | `StoreSession`、RLS、`merchant_projection`；PG `test_managed_onboarding_pg_replay_withdrawal_and_cross_tenant_isolation` | 補上兩店補問內容的檢查。本機沒有 PostgreSQL，由完整 CI 實跑 |
-| 7. 兩種正式驗收做法的比較 | [比較頁](question-bank-acceptance-options.md) | #540 已完成，本次未修改 |
+| 6. 跨租戶與原文零洩漏 | `StoreSession`、RLS、`merchant_projection`；PG `test_managed_onboarding_pg_replay_withdrawal_and_cross_tenant_isolation` | 補上兩店補問內容的檢查，並改由產品組裝執行，兩店共用一組連線。本機沒有 PostgreSQL，由完整 CI 實跑 |
+| 7. 兩種正式驗收做法的比較 | [比較頁](question-bank-acceptance-options.md) | #540 已完成。本次只補上現行判定器的量測結果，方案與驗收條件未修改 |
 | 8. 同候選 CI 與獨立審查 | 由候選流程記錄 | 候選 SHA 與結果記於 PR 與任務交接 |
 
 修前與修後使用同一組測試檔。修前將測試檔放入 `e391ed11` 的匯出目錄執行：
@@ -229,16 +229,49 @@ python3 -m pytest -q tests/full_v1/application/test_onboarding_question_bank_wir
 全部 `knowledge_search` 呼叫已逐一核對：`test_ragflow_sync_unit.py` 都有帶 `clock`，
 PostgreSQL 測試與實機量測腳本沒有帶，但來源有效期從執行當下起算 30 天，不受固定日期影響。
 
-### 等待 `dev` 的測試時鐘修正
+### 受管組裝
 
-`66e152bb` 的[快速檢查](https://github.com/ajoe734/travel-ai-platform/actions/runs/53106845064)失敗 23 項，全是上表的商家登入時刻案例，
-由 [#654](https://github.com/ajoe734/travel-ai-platform/pull/654) 修正。#654 的完整檢查已通過，但合併前試合被派工器測試的固定日期擋下，
-改由 [#649](https://github.com/ajoe734/travel-ai-platform/pull/649) 一併帶入。這些檔案不在本卡寫入範圍，本卡等修正進入 `dev` 後再同步並交審。
+`78b888a8` 的受管入口會呼叫協作器，但產品碼沒有任何地方以正式元件建立協作器，只有測試會建。
+這是組裝缺口，不是既有行為的錯誤，因此沒有「舊版失敗」的行為重現，以靜態核對與改壞產品碼的結果為證。
 
-| 組合 | 範圍 | 結果 |
-| --- | --- | --- |
-| `66e152bb` | `tests/full_v1/onboarding`、`tests/full_v1/source_context`、`test_onboarding_question_bank_wiring.py`、`tests/test_ragflow_live_measurement.py` | 1,229 通過，退出 0 |
-| `66e152bb` 與 #654 的 `59dc60af` 試合併，沒有衝突 | 上列目錄、`tests/full_v1/application` 與 `tests/test_ragflow_live_measurement.py` | 2,053 通過 |
+| 呼叫鏈 | 位置 |
+| --- | --- |
+| 組裝 | `managed_onboarding` 以 `QuestionBankProviders` 建立 `QuestionAuthor`、`EvidenceJudge` 與 `RegisteredRetrieval` 工廠，交給 `Onboarding` |
+| 入口 | `create_application(onboarding=...)` → `build_onboarding_runtime` 核對派送器與協作器為同一組 |
+| 命令 | `POST /v1/onboarding/commands` → `StoreServices.onboard` → `Onboarding.change_with_question_bank` → `SourceIngestionDispatcher` |
+| 事件 | 索引、撤回或重播提交後 → `OnboardingQuestionBank.__call__` → `index_change_hook` → `FREEZE`、`MEASURE_START`、`MEASURE_RESULT` |
+
+`test_managed_assembly_runs_index_revision_withdrawal_and_replay_with_formal_components` 從 HTTP 入口執行這條鏈，
+只替換登入、SQL、模型用戶端、引擎傳輸、快照與憑證。逐步核對事件順序、檢索次數與量測題數相等，
+早餐文件不受接駁文件的新增、換版與撤回影響，重播不增加任何呼叫。PostgreSQL 隔離測試改用同一組裝，兩店共用一組連線。
+
+將產品碼逐一改壞後執行，對應測試都失敗：
+
+| 改壞的位置 | 失敗的測試 |
+| --- | --- |
+| `SourceIngestionDispatcher._hook` 不呼叫協作器 | 上列受管組裝測試 |
+| `_affected` 一律視為受影響 | 同上，早餐題被重新標註 |
+| 檢索使用錯誤語言 | 同上 |
+| 不檢查出題與盲標的模型名稱 | `test_managed_assembly_rejects_missing_or_shared_providers` |
+| 可回答題不比對依據版本 | `test_stuck_revision_is_notified_and_only_superseded_cleanup_may_skip` |
+
+倉庫內的 `create_application` 呼叫端只有 `create_dev_application` 與 `PhoneAcceptanceHarness`，都是離線隔離環境。
+`run_full_v1.py` 禁止對外連線，合成登入也沒有受管寫入權，因此預設入口維持 422，不掛載協作器。
+正式部署程式不在倉庫內，由部署端以真實連線呼叫 `managed_onboarding`。
+
+### 同步 `dev` 後的重驗
+
+合併 `origin/dev` 的 `2691206b`，沒有衝突。#654 的三個測試檔與 `dev` 逐位元組相同。
+`66e152bb` 與 `78b888a8` 快速檢查中的商家登入失敗不再出現。Python 3.12.3、pytest 8.3.4、psycopg 3.2.3。
+
+| 命令 | 結果 |
+| --- | --- |
+| `python3 -m pytest -q tests/full_v1/onboarding tests/full_v1/source_context tests/full_v1/application tests/test_ragflow_live_measurement.py`，於合併提交 `e85f1352` | 2,053 通過，退出 0，含原失敗的 23 項 |
+| `python3 -m pytest -q tests --ignore=tests/db`，於加入受管組裝後的 `8c539777` | 10,377 通過，退出 0 |
+| 上節同一組測試檔。`78b888a8` 的測試檔放入 `2691206b` 的匯出目錄，對照加入受管組裝後的 `8c539777` | `2691206b` 為 11 失敗、286 通過，退出 1。`8c539777` 為 299 通過，退出 0，多出的 2 項是受管組裝測試 |
+| `python3 -m unittest discover -s tests/full_v1/source_context -p 'test_ragflow_holdout.py'` | 22 通過，退出 0 |
+| `python3 scripts/validate_repository.py`、`scripts/check_secret_hygiene.py`、`scripts/full_v1_inventory.py` | 各退出 0 |
+| `tests/db/full_v1_onboarding`、`tests/db/full_v1_source_context` | 本機沒有 PostgreSQL，96 跳過，不計為通過。由同版完整檢查實跑，結果記於 PR |
 
 ### 草稿比對
 
@@ -247,7 +280,7 @@ PostgreSQL 測試與實機量測腳本沒有帶，但來源有效期從執行當
 
 - `service.py` 的差異。#643 合併前該檔不得修改，上述修正都在題庫協作器內完成。
 - 撤回回執的並行處理、索引期間變更登記的檢查，以及模型用戶端介面檢查。這些與題庫通知無關，本卡沒有重現失敗。
-- 快照讀取器、選用包裝器與組裝工廠。正式路徑沒有呼叫端。
+- 快照讀取器與選用包裝器。正式路徑沒有呼叫端。組裝改以較小的 `managed_onboarding` 完成，沒有沿用草稿。
 
 ### 已知限制
 
@@ -255,4 +288,4 @@ PostgreSQL 測試與實機量測腳本沒有帶，但來源有效期從執行當
 - 盲標一次送出該範圍的全部片段，沒有分批。文件很多時可能超過模型上限，會列為缺口而不是截斷。
 - `scope_event` 不可刪除，因此撤回後問句仍會保留在稽核紀錄中，但不含原文。若需要到期清除，須另建資料表與遷移，這超出本卡的寫入範圍。
 - 多業態據點的文件都沒有登記歸屬，也沒有原題庫時，通知會失敗並列出 `index_change_error`。商家以 `SOURCE` 指定業態後即可補建。
-- 倉庫內沒有部署端的模型與快照組裝，因此沒有真實模型、真實 RAGFlow 或真實商家文件的結果。
+- 倉庫內沒有正式部署程式，模型連線、核准快照的讀取與憑證須由部署端提供給 `managed_onboarding`。因此沒有真實模型、真實 RAGFlow 或真實商家文件的結果。
