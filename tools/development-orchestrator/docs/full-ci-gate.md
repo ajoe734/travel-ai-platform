@@ -49,6 +49,33 @@ PR 更新仍先跑快速檢查，核准後才由派工器對該 head 加一次 `
 - 同一 PR 的部分重跑、缺項或查詢失敗維持 `in_progress / failure` 並保留原快照。已見的取消不能被更早的成功取代。必要工作流出現真正失敗便停止恢復，交回負責人處理。關閉或衝突由 `reconcile-candidate` 撤銷交審。
 - 只有完整閘門啟用且最新必要執行、工作和整體檢查均成功，才經 `reconcile-candidate` 恢復 `integrating / success`。合併請求仍需獨立核准及既有合併檢查。原卡 `CI-FAST-THEN-FULL-20261227` 若已撤銷交審，須待正式換版後依原流程解除阻塞、重新交審。
 
+### 完整 CI 失敗後已推送續修提交（DEV-FIX-92ACCFF336A5EDB2）
+
+已審候選 A 的完整 CI 失敗後，負責人可能先推送提交 B，才發現範圍不足而登錄阻塞。Supervisor 以管理交易執行
+`resume-blocked` 時，`confirmed_candidate_failure` 仍以 A 自己的完整 CI 為準。PR head 等於 A 時，判定與原本相同。
+head 不同時，須依序通過下列檢查，任一項不符或查不到就拒絕，看板與活動紀錄不變。
+
+1. **來源**　PR 仍為 `OPEN`、非草稿、非跨庫、未合併，網址、來源分支與目標分支都與原候選相符。
+2. **直系後繼**　compare `A...B` 的每一頁都是 `ahead`、`behind_by=0`，`base_commit` 與 `merge_base_commit` 皆為 A。
+   提交筆數等於 `total_commits`，最後一筆是 B，且從 B 沿第一父提交可走回 A。
+3. **提交歸屬**　第一父鏈上的每筆提交只能有一行 `Task-ID`，且等於本卡。重複、缺漏、並列他卡或只寫在標題都不算。
+4. **同步 `dev` 的合併提交**　須同時符合以下條件。
+   - 恰有兩個父提交，第一父提交在本卡的鏈上。先切到 `dev` 再合併回來、一次合併多個分支的都不接受。
+   - 第二父提交已在目標分支的歷史內，以 compare `<第二父提交>...dev` 為 `ahead` 或 `identical` 確認。
+     由它帶入的提交已合併進 `dev`，可以屬於別卡。
+   - 訊息有一行本卡的 `Task-ID`。沒有 `Task-ID` 時，標題須是 git 的預設格式，例如
+     `Merge remote-tracking branch 'origin/dev' into <候選分支>`。
+   - 其餘新增提交都能由這些同步點到達。
+5. **A 的完整 CI**　依 A 的 SHA 重讀執行紀錄，再讀完整執行最新一輪的工作，核對 SHA、執行編號、輪次與總筆數。
+   必要工作流依 `dev...A` 的變更檔案判定。這份資料交給未修改的 `evaluate_full_ci_gate` 和既有失敗比對，
+   須已完成、結論為 `FAILURE`，並與原卡 `ci_run_url` 相符。取消、逾時、執行中或缺項都不成立。
+
+B 的快速檢查、執行紀錄與合併衝突不屬於 A 的證據，不影響這項判定。負責人仍須在新版解決衝突，合併閘門也照原規則擋下。
+compare 最多列出 300 個變更檔案，A 的差異達到 300 檔時無法確認清單完整，會維持拒絕。
+
+放行只把原卡接回原分支。候選、核准、CI 失敗與阻塞紀錄都保留，B 沒有取得核准，仍須重新 `handoff`、獨審並通過完整 CI。
+自動合併與 `observe_candidate_drift` 的規則不變。
+
 ## 2. 核准後單次觸發方式比較
 
 | 比較項目 | PR Label（`ci-full` → `pull_request: labeled`） | `workflow_dispatch` |
@@ -234,3 +261,36 @@ print(len(loaded), len(inputs - loaded), sorted(missing))
 assert not missing
 PY
 ```
+
+## 8. 已推送續修提交的復工驗收（DEV-FIX-92ACCFF336A5EDB2）
+
+原卡是 `FV1-UI-OPERATIONS-DEV-9`，原交付與外部驗收不變。規則見 §1「完整 CI 失敗後已推送續修提交」。
+開工時 `origin/dev@e391ed11` 沒有同一修正。舊版指該基線的 `github_bus.py`。
+
+| 驗收項 | 程式與測試 | 舊版與修正結果 | 驗證範圍 |
+| --- | --- | --- | --- |
+| 1. A 失敗、head 已是 B 時可以復工 | `confirmed_candidate_failure`、`_superseded_candidate_observation`。[隔離看板](../test_ai_status.py)的 `test_owner_push_after_reviewed_failure_resumes_on_the_original_branch` 走 `supervisor-plan` 內的 `resume-blocked` | 同一批測試搭配舊版，復工遭拒並報錯。修正後為 `in_progress`，`execution_branch` 是原分支 | 另以唯讀查詢核對 #647。候選 `9837b1b1`、head `cbbbba6a`，舊版回傳 `None`，修正版回傳 `52968885617` 的 `validate` 失敗工作 `163999724209`。沒有對原卡執行復工 |
+| 2. 只接受同卡直系後繼，並以 A 的完整 CI 為準 | `_is_owned_successor`、`_candidate_jobs_as_checks`。[判定測試](../test_github_bus.py)的 `test_owner_repair_after_push_uses_the_reviewed_candidates_own_failure`、`..._accepts_only_verified_dev_syncs`、`..._reads_the_latest_full_run_of_the_candidate` | 舊版對後繼一律回傳 `None`。修正版接受單筆、多筆、分頁及三種同步 `dev` 的合併 | B 的快速檢查失敗、執行中、尚無檢查，以及 A 的快速檢查被取消，都不影響結果 |
+| 3. 其他情況維持拒絕 | `..._relation_and_old_result_matrix` 對照五種關係（相同、後繼、分岔、落後、混入他卡）和四種結果（失敗、取消、逾時、執行中）。另有 `..._needs_one_matching_task_id_on_every_commit`、`..._refuses_incomplete_or_changed_evidence` | 20 種組合只有「相同＋失敗」和「後繼＋失敗」放行 | `test_owner_push_without_proof_leaves_board_and_log_unchanged` 以 11 種情境確認看板、活動紀錄與摘要檔不變 |
+| 4. 保留歷史，新版重新交審 | 同驗收 1 的隔離看板測試 | 候選、核准、CI 失敗及回執逐欄相同，阻塞改為已解決。重送 A 遭拒，交審 B 後舊核准與舊 CI 結果清除 | 交審時的本機 SHA 解析以替身提供 |
+| 5. 既有行為不變 | `test_owner_repair_needs_the_latest_completed_same_pr_failure`、`FullCiGateAndTriggerTests` 及候選差異測試 | 沒有刪改原有斷言。`evaluate_full_ci_gate` 和 `observe_candidate_drift` 沒有修改 | 派工器整套 `unittest` |
+| 6. 同版完整 CI 與獨審 | 本卡交審紀錄 | 交審 SHA 與本機結果以交審紀錄為準 | 待 Antigravity 獨審，核准後才觸發完整 CI |
+
+單元測試只替換 GitHub 查詢的回傳內容，判定與看板交易都是正式程式。從庫根執行：
+
+```bash
+python3 -B -m unittest discover -s tools/development-orchestrator -p 'test_*.py'
+python3 scripts/validate_repository.py
+```
+
+2027-01-01 合併 `origin/dev@2691206b` 後的版本是 `c34082b4`，在本機直接執行的結果如下。
+
+- 派工器整套 1,638 項全部通過，退出 0。先前因磁碟用量超過 85% 而失敗的情況，已由 `DEV-FIX-FFE34B01C7AA0E9A`（#649）隔離，不必再替換磁碟讀值。
+- `validate_repository.py` 通過，退出 0。
+- `5a0a0676` 的快速檢查 `53026229634` 有 23 項商家測試失敗，原因是測試時刻過期，已由 `DEV-FIX-9EDC5C2523458903`（#654）修正。
+  以 `db/requirements.txt` 的套件重跑所屬三個測試檔，106 項全部通過，包含原本失敗的 23 項。
+- 新測試搭配 `2691206b` 的 `github_bus.py` 時，相關 20 項有 6 個失敗與 1 個錯誤，隔離看板的 `resume-blocked` 遭拒。修正版 20 項全部通過。
+- 再次唯讀查詢 #647，舊版仍回傳 `None`，修正版仍回傳 `163999724209`。
+
+**接回原卡。** 合併並換版後，由 Supervisor 對 `FV1-UI-OPERATIONS-DEV-9` 重送管理交易內的 `resume-blocked`，
+同時補上連線檔的寫入範圍。原卡的連線檔缺口和 4 項資料庫失敗仍由原負責人處理。

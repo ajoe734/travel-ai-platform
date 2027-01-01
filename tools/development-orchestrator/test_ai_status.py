@@ -1478,6 +1478,74 @@ class ReviewedFailureResumeTests(unittest.TestCase):
         self.seed()
         self.assert_refused(lambda: self.resume(lambda s: s["blockers"][0].update(message="管理交易內已換阻塞")))
 
+    def seed_successor(self, *commits, **run_updates):
+        """#647 的情境。候選完整 CI 失敗，負責人已推送續修提交後才登錄阻塞。"""
+        self.seed()
+        run_id = int(self.task["ci_run_url"].rsplit("/", 1)[1])
+        self.world = self.fixture._successor_world(
+            *(commits or [self.fixture._commit("b" * 40, self.task["candidate_sha"], task=self.task["id"])]), **run_updates)
+        run = self.world["runs"][self.task["candidate_sha"]][0]
+        run.update(id=run_id, html_url=self.task["ci_run_url"])
+        for job in self.world["jobs"][101][0]["jobs"]:
+            job.update(run_id=run_id, html_url=job["html_url"].replace("/101/", f"/{run_id}/"))
+        self.world["jobs"] = {run_id: self.world["jobs"][101]}
+        self.reads.side_effect = lambda args: self.fixture._successor_reply(self.world, args)
+
+    def test_owner_push_after_reviewed_failure_resumes_on_the_original_branch(self):
+        self.seed_successor()
+        self.resume()
+        result = json.loads(self.path.read_text())
+        task = result["tasks"][0]
+        self.assertEqual((task["status"], task["execution_branch"]), ("in_progress", self.task["candidate_branch"]))
+        for key in ("owner", "reviewer", "candidate_sha", "candidate_branch", "candidate_generation", "reviewed_sha",
+                    "ci_status", "ci_run_url", "ci_sha", "pr_url", "worker_outcomes"):
+            self.assertEqual(task[key], self.task[key])
+        self.assertEqual(task["candidate_ci_repair"]["failed_job"], self.task["ci_run_url"] + "/job/1010")
+        self.assertEqual(result["blockers"], [{**self.board["blockers"][0], "status": "resolved",
+                                               "resolved_at": result["blockers"][0]["resolved_at"]}])
+        self.assertFalse(result["handoffs"])
+        # 後繼提交沒有取得核准。原候選不能重送，新版要沿原 PR 與分支重新交審。
+        executor = ai_status.TaskBoardCommandExecutor(ai_status._command_runtime())
+        for sha, accepted in ((self.task["candidate_sha"], False), ("b" * 40, True)):
+            with (mock.patch.dict(os.environ, AI_NAME=self.task["owner"], CANDIDATE_SHA=sha,
+                                  CANDIDATE_BRANCH=self.task["candidate_branch"], PR_URL=self.task["pr_url"]),
+                  mock.patch.object(ai_status, "resolve_full_commit_sha", return_value=sha)):
+                handoff = lambda: executor.execute("handoff", [self.task["id"], self.task["reviewer"], "新版交審"])
+                handoff() if accepted else self.assert_refused(handoff)
+        task = json.loads(self.path.read_text())["tasks"][0]
+        self.assertEqual((task["status"], task["candidate_sha"]), ("review", "b" * 40))
+        for key in ("reviewed_sha", "ci_sha", "ci_status", "ci_run_url", "candidate_ci_repair"):
+            self.assertFalse(task.get(key), key)
+
+    def test_owner_push_without_proof_leaves_board_and_log_unchanged(self):
+        commit, sha = self.fixture._commit, self.task["candidate_sha"]
+        own, other = dict(task=self.task["id"]), dict(task="OTHER-CARD")
+        cases = {
+            "foreign_head": ([commit("b" * 40, sha, **other)], {}),
+            "foreign_middle": ([commit("b" * 40, sha, **other), commit("c" * 40, "b" * 40, **own)], {}),
+            "no_task_id": ([commit("b" * 40, sha, task=None)], {}),
+            "cancelled": ([], dict(conclusion="cancelled")),
+            "timed_out": ([], dict(conclusion="timed_out")),
+            "running": ([], dict(status="in_progress", conclusion=None)),
+            "job_cancelled": ([], dict(job_updates=dict(conclusion="cancelled"))),
+            "diverged": ([], {}), "behind": ([], {}), "truncated": ([], {}), "job_page_missing": ([], {}),
+        }
+        for mode, (commits, updates) in cases.items():
+            with self.subTest(mode=mode):
+                self.seed_successor(*commits, **updates)
+                compare = self.world["compare"][0]
+                if mode == "diverged":
+                    compare.update(status="diverged", behind_by=1)
+                elif mode == "behind":
+                    compare.update(status="behind", behind_by=1, total_commits=0, commits=[])
+                elif mode == "truncated":
+                    compare.update(total_commits=251)
+                elif mode == "job_page_missing":
+                    next(iter(self.world["jobs"].values()))[0].update(total_count=9)
+                self.assert_refused(self.resume)
+                self.assertTrue(self.reads.called)
+        self.assertFalse(self.log.exists())
+
     def test_runtime_lease_pause_queue_and_new_lease_during_ci_check(self):
         runtime = self.root / "state.json"
         task_id = self.task["id"]
