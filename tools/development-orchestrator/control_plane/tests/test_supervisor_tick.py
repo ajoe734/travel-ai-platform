@@ -23,7 +23,7 @@ from control_plane.infra.runtime_repo import (
     update_runtime_state,
 )
 from control_plane.runtime import supervisor_runtime as supervisor
-from orchestrator_test_support import DiskUsageIsolation
+from orchestrator_test_support import DiskUsageIsolation, ResourceGuardInputIsolation
 from control_plane.usecases import supervisor_tick
 from control_plane.usecases.supervisor_tick import (
     SupervisorTickOptions,
@@ -240,12 +240,13 @@ def held_event() -> dict[str, Any]:
     }
 
 
-class PersistedTickProgressTests(unittest.TestCase):
+class PersistedTickProgressTests(DiskUsageIsolation, ResourceGuardInputIsolation, unittest.TestCase):
     """What another process can read from state.json while a tick is still inside
     a slow call. Runs the shipped run_once and state repository; only the clock
     and the calls named in each test are replaced."""
 
     def setUp(self) -> None:
+        super().setUp()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.config, _ = write_config(Path(tmp.name))
@@ -843,15 +844,21 @@ class PersistedTickProgressTests(unittest.TestCase):
             with self.subTest(max_entries=max_entries, cooldown_count=cooldown_count):
                 self.setUp()
                 self.config["supervisor"]["max_worker_history"] = max_entries
+                # Synchronize record timestamps with the actual UTC clock read by
+                # poll_workers (300s stall check) and trim_worker_history (cooldown).
+                judge_now = datetime.now(timezone.utc).replace(microsecond=0)
+                alive_event_at = (judge_now - timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+                recent_event_at = judge_now.isoformat().replace("+00:00", "Z")
+                cooldown_until = (judge_now + timedelta(hours=1)).isoformat().replace("+00:00", "Z")
                 state = load_runtime_state(self.config)
-                state["workers"]["alive"]["last_event_at"] = "2026-12-31T23:59:00Z"
+                state["workers"]["alive"]["last_event_at"] = alive_event_at
                 state["workers"]["done-new"] = {
                     "run_id": "done-new",
                     "task_id": "T-EXITED",
                     "agent_id": "claude",
                     "provider": "claude",
                     "status": "completed",
-                    "last_event_at": "2027-01-01T00:00:00Z",
+                    "last_event_at": recent_event_at,
                 }
                 for i in range(cooldown_count):
                     state["workers"][f"cool-{i}"] = {
@@ -861,8 +868,8 @@ class PersistedTickProgressTests(unittest.TestCase):
                         "provider": "claude2",
                         "status": "completed",
                         "terminal_outcome": "progress",
-                        "redispatch_after": "2099-01-01T00:00:00Z",
-                        "last_event_at": "2027-01-01T00:00:00Z",
+                        "redispatch_after": cooldown_until,
+                        "last_event_at": recent_event_at,
                     }
                 save_runtime_state(self.config, state)
                 seen: list[dict[str, Any]] = []

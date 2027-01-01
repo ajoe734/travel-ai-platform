@@ -17,7 +17,12 @@ from unittest import mock
 
 from adapters.base import DeliveryResult
 from control_plane.runtime import supervisor_runtime as supervisor
-from orchestrator_test_support import DiskUsageIsolation, DispatchEnvironmentIsolation, EvidenceOutputIsolation
+from orchestrator_test_support import (
+    DiskUsageIsolation,
+    DispatchEnvironmentIsolation,
+    EvidenceOutputIsolation,
+    ResourceGuardInputIsolation,
+)
 from common import load_rotation_cooldowns
 from test_worktree_maintenance import _isolated_proc_dir, _live_child_proc, _unreadable_proc
 from worker_tree_guard import _worker_tree_guard_matches, worker_tree_guard_settings
@@ -1950,7 +1955,7 @@ class ExecutionWorkspaceTests(DiskUsageIsolation, unittest.TestCase):
             self.assertTrue(notice_present(r4.message), "report/evidence review missing VM restriction")
 
 
-class RunOnceSupervisorStateTests(DiskUsageIsolation, unittest.TestCase):
+class RunOnceSupervisorStateTests(DiskUsageIsolation, ResourceGuardInputIsolation, unittest.TestCase):
     def test_mode_occupancy_does_not_count_active_queue_event_as_pending(self) -> None:
         state = {
             "workers": {
@@ -11077,6 +11082,59 @@ class DiskUsageIsolationTests(unittest.TestCase):
                 self.assertEqual(supervisor.disk_usage_snapshot(Path(".")), custom_snapshot)
             sample.doCleanups()
             self.assertEqual(shutil.disk_usage("."), high)
+
+    def test_resource_guard_input_isolation_is_reentrant_overridable_and_restores_host_probes(self) -> None:
+        from control_plane.domain import resource_admission
+
+        fake_cgroup = Path("/fake/cgroup")
+
+        class _Sample(ResourceGuardInputIsolation, unittest.TestCase):
+            def runTest(self) -> None:
+                pass
+
+        with (
+            mock.patch.object(supervisor, "_current_cgroup_path", return_value=fake_cgroup),
+            mock.patch.object(supervisor, "_host_available_memory_bytes", return_value=128 * 1024 ** 2),
+            mock.patch.object(supervisor, "_read_memory_pressure_avg10", return_value=95.0),
+        ):
+            sample = _Sample()
+            # Reentrant setUp() calls (matching subTest loops) must not stack/leak patches.
+            sample.setUp()
+            sample.setUp()
+            sample.setUp()
+            self.assertIsNone(supervisor._current_cgroup_path())
+            self.assertEqual(
+                supervisor._host_available_memory_bytes(),
+                ResourceGuardInputIsolation.HEALTHY_HOST_AVAILABLE_BYTES,
+            )
+            self.assertEqual(
+                supervisor._read_memory_pressure_avg10(fake_cgroup),
+                ResourceGuardInputIsolation.HEALTHY_MEMORY_PRESSURE_AVG10,
+            )
+            state: dict[str, object] = {"workers": {}}
+            cfg = {"supervisor": {"resource_guard": {"enabled": True, "dispatch_pressure_avg10": 60.0}}}
+            supervisor.maintain_resource_guard(cfg, state)
+            guard = state["resource_guard"]
+            self.assertEqual(guard["worker_memory_current_bytes"], 0)
+            self.assertEqual(
+                guard["host_available_bytes"],
+                ResourceGuardInputIsolation.HEALTHY_HOST_AVAILABLE_BYTES,
+            )
+            self.assertEqual(guard["memory_pressure_some_avg10"], 0.0)
+            self.assertTrue(resource_admission.decide(cfg, state).allowed)
+            with (
+                mock.patch.object(supervisor, "_read_memory_pressure_avg10", return_value=82.5),
+                mock.patch.object(supervisor, "_host_available_memory_bytes", return_value=256 * 1024 ** 2),
+            ):
+                override_state: dict[str, object] = {"workers": {}}
+                supervisor.maintain_resource_guard(cfg, override_state)
+                self.assertEqual(override_state["resource_guard"]["memory_pressure_some_avg10"], 82.5)
+                self.assertEqual(override_state["resource_guard"]["host_available_bytes"], 256 * 1024 ** 2)
+                self.assertFalse(resource_admission.decide(cfg, override_state).allowed)
+            sample.doCleanups()
+            self.assertEqual(supervisor._current_cgroup_path(), fake_cgroup)
+            self.assertEqual(supervisor._host_available_memory_bytes(), 128 * 1024 ** 2)
+            self.assertEqual(supervisor._read_memory_pressure_avg10(fake_cgroup), 95.0)
 
 
 if __name__ == "__main__":
