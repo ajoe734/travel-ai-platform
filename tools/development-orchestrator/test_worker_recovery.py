@@ -10,10 +10,10 @@ from pathlib import Path
 from unittest import mock
 
 from control_plane.runtime import supervisor_runtime as supervisor
-from orchestrator_test_support import EvidenceOutputIsolation
+from orchestrator_test_support import DiskUsageIsolation, EvidenceOutputIsolation
 
 
-class PollWorkersRecoveryTests(EvidenceOutputIsolation, unittest.TestCase):
+class PollWorkersRecoveryTests(DiskUsageIsolation, EvidenceOutputIsolation, unittest.TestCase):
     def _coordination_worker_config(self) -> dict:
         return {
             "schema": {
@@ -2224,7 +2224,7 @@ class TrimWorkerHistoryTests(unittest.TestCase):
         self.assertEqual(set(state["workers"]), {"rotated-open", "unknown-status"})
 
 
-class PollWorkersAllowLaunchTests(EvidenceOutputIsolation, unittest.TestCase):
+class PollWorkersAllowLaunchTests(DiskUsageIsolation, EvidenceOutputIsolation, unittest.TestCase):
     def _config(self) -> dict:
         return {
             "schema": {
