@@ -34,7 +34,11 @@ function environment() {
   });
   const doc = {
     getElementById: id => (id === 'threadApp' || renderedIds.has(id)) ? element(elements, id) : undefined,
-    addEventListener(kind, fn) { if (kind === 'click') clickHandler = fn; },
+    addEventListener(kind, fn) {
+      if (kind !== 'click') return;
+      assert.equal(clickHandler, null, '同一工作台重複註冊 click');
+      clickHandler = fn;
+    },
   };
   return {
     doc, e: id => element(elements, id),
@@ -146,7 +150,7 @@ test('登入前顯示登入表單；登入後進入可輸入 Thread ID 的工作
   assert.ok(x.e('threadApp').innerHTML.includes('Thread ID'));
 });
 
-async function openThread(srv, overrides) {
+async function openThread(srv) {
   const x = environment();
   const m = mount(x.doc, (path, options) => srv.fetchSession(path, options));
   x.e('login-owner').value = 'staff';

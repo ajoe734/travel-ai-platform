@@ -705,7 +705,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                        traveler_binding=None, traveler_brands=None, mock_traveler_authorization=None,
                        booking_source=None, refund_source=None, reporting=None,
                        complaint_deadline=None, traveler_verifier=None, traveler_attachments=None,
-                       booking=None, refunds=None, journey=None, inbound_event=None):
+                       mock_workspace=None, inbound_event=None):
     """沿用同一應用入口。預設要求受管登入，只有明確的隔離環境才能載入合成依賴。"""
     from collections.abc import Mapping
     from functools import partial
@@ -725,6 +725,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
     if (not isinstance(repository, PostgresWorkbenchRepository) or not repository._actor_id
             or not connector or not callable(getattr(sessions, "resolve", None))):
         raise ValueError("需要正式登入與對話授權")
+    booking = refunds = None
     if environment == "MOCK":
         import os
         from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
@@ -736,16 +737,23 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                 or _production_account(connector)
                 or (threads is not None and getattr(threads, "environment", None) != "MOCK")):
             raise ValueError("隔離組裝需要合成登入與測試依賴")
+        if mock_workspace is not None:
+            from .channels import OfflineWorkspace
+            if (not isinstance(mock_workspace, OfflineWorkspace) or mock_workspace.repository is not repository
+                    or mock_workspace.store["store"] != getattr(connector.account, "tenant_id", None)
+                    or any(dep is not None for dep in (threads, traveler_binding, inbound_event))):
+                raise ValueError("隔離據點不能混用受管對話、身分或其他收件來源")
+            booking, refunds = mock_workspace.booking, mock_workspace.refunds
     elif (environment != "PRODUCTION" or isinstance(sessions, StaticSessionResolver)
           or not _production_account(connector) or getattr(threads, "environment", None) != "PRODUCTION"
           or not callable(getattr(threads, "authorize", None)) or not callable(getattr(threads, "provider_allowed", None))
-          or any(dep is not None for dep in (journey, booking, refunds, inbound_event, mock_traveler_authorization))):
+          or any(dep is not None for dep in (mock_workspace, inbound_event, mock_traveler_authorization))):
         raise ValueError("需要正式登入與對話授權")
 
     refund_review = None
     if booking_source is not None or refund_source is not None:
         if (not callable(traveler_binding) or not threads or not callable(threads.authorize)
-                or any(dep is not None for dep in (journey, booking, refunds, mock_traveler_authorization))):
+                or mock_traveler_authorization is not None):
             raise ValueError("訂退需要受管來源、對話與逐次核對的旅客目錄")
         if booking_source is not None:
             booking = Booking(repository, threads, booking_source, partial(traveler_binding, purpose="BOOK"))
@@ -840,7 +848,7 @@ def create_application(*, sessions, repository, connector, threads, source_reade
             raise PermissionError
         return connector
 
-    workspace = Workspace(repository, threads, environment)
+    workspace = mock_workspace if mock_workspace is not None else Workspace(repository, threads, environment)
     workbench = (ManagedWorkbench(repository, connector, store=store, threads=threads,
                                   connector_resolver=ordinary_publication) if store and threads
                  else WorkbenchService(repository, connector, store=store, threads=threads))
@@ -849,6 +857,6 @@ def create_application(*, sessions, repository, connector, threads, source_reade
                        threads=threads,
                        source_reader=source_reader, ai_owner=ai_owner,
                        onboarding_command=store.onboard if store else None,
-                       traveler_work=traveler_work, booking=booking, refunds=refunds, journey=journey,
+                       traveler_work=traveler_work, booking=booking, refunds=refunds,
                        store=store,
                        workspace=workspace, inbound_event=inbound_event)

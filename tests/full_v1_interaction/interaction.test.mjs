@@ -133,13 +133,11 @@ test('搜尋保留篩選位置，鍵盤返回觸發點或備援，晚到資料�
       decision: { read: async () => view(card, ['choose']) },
       notifications: { read: () => late.promise } }), 'staff');
     await ui.open(search);
-    ui.remember({ row: 4, unread: true });
     await ui.open({ group: 'decision', id: 'd' }, focus);
     assert.equal(ui.state.focus, 'title');
     assert.deepEqual(ui.state.data, card);
     await ui.back(() => !removed);
     assert.equal(ui.state.focus, removed ? 'results' : 'result-4');
-    assert.deepEqual(ui.state.route.position, { row: 4, unread: true });
     assert.deepEqual(ui.state.data.query, search.query);
     const request = ui.open({ group: 'notifications', id: 'w' }, focus);
     await ui.back();

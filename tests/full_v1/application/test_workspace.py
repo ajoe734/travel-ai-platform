@@ -144,9 +144,11 @@ def test_work_lists_do_not_silently_discard_search_conditions(workspace):
 
 
 def test_offline_journey_does_not_bypass_the_workspace_search(workspace):
-    from services.application.journey import Journey
-
-    workspace.app._journey = Journey(workspace.config["repository"], {"store": TENANT})
+    merchant = workspace.users["Bearer merchant"]
+    workspace.users["Bearer merchant"] = replace(merchant, capabilities=merchant.capabilities | {"journeys:offline"})
+    assert call(workspace.app, "GET", "/v1/search?order_ref=Brief-1")[0] == 403
+    assert not workspace.reads
+    workspace.users["Bearer merchant"] = merchant
     status, page, _ = call(workspace.app, "GET", "/v1/search?order_ref=missing")
     assert status == 200 and page["items"] == []
     status, page, _ = call(workspace.app, "GET", "/v1/search?order_ref=Brief-1&channel=WEB&date=2026-12-31")

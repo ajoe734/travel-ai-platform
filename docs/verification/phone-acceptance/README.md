@@ -31,7 +31,8 @@
 ### 前置缺口確認（兩項本機隔離入口已補齊；實際手機連線與實機收證仍待人工安排）
 
 - [x] **缺口 1（同源工作台執行入口）已補齊（`127.0.0.1` 隔離測試入口）**：已於 [scripts/run_full_v1.py](../../../scripts/run_full_v1.py) 新增 `phone-acceptance` 子指令，並於 [services/application/__main__.py](../../../services/application/__main__.py) 新增 `create_same_origin_workbench_wsgi`、`workbench_assets` 與 `PhoneAcceptanceHarness`（委派共用 `create_application(environment="MOCK", ...)`，與瀏覽器測試共用靜態資產回應）。單一指令即可綁定 `127.0.0.1` 固定埠（預設 `8090`），同時提供 `clients/full_v1/` 靜態檔與正式 `Application`＋`ThreadRuntime`＋拋棄式 PostgreSQL 16，並備妥兩筆獨立測試 Thread（`thread_mobile_id`、`thread_keyboard_id`）及預設 4 小時租約。
-- [x] **缺口 2（測試入口合成登入注入）已補齊（正式模式嚴格拒絕）**：`SameOriginWorkbenchWSGI` 僅在隔離測試入口明確允許（`allow_synthetic_login=True`）、`ThreadRuntime.environment == "MOCK"`、`StaticSessionResolver`、`bind_host == "127.0.0.1"`、`FV1_PROVIDER_MODE == "offline"` 且無正式／預發布環境變數時，才對未帶 `Authorization` 標頭的 `/v1/*` 請求注入合成測試帳號憑證（`phone-staff`）。**正式模式、`--no-synthetic-login` 或無效明確憑證一律拒絕**；前端 `clients/full_v1/` 未寫死任何憑證。
+- [x] **缺口 2（測試入口合成登入注入）已補齊（正式模式嚴格拒絕）**：已移除舊 `SameOriginWorkbenchWSGI` 類別，統一由 `create_same_origin_workbench_wsgi` 直接讀取 `os.environ`（不接受外部偽造 `env` 參數）並核對 `127.0.0.1`、`FV1_PROVIDER_MODE == "offline"`、無正式／預發布環境變數與 `ThreadRuntime.environment == "MOCK"`。只有隔離 CLI 明確傳入 `allow_synthetic_login=True`（預設 `False`）、使用 `StaticSessionResolver` 且測試帳號有效時，才對未帶 `Authorization` 標頭的 `/v1/*` 請求注入 `phone-staff`。**正式模式、`--no-synthetic-login`、空白或無效明確憑證一律拒絕**；前端 `clients/full_v1/` 未寫死任何憑證。
+  - **停機預設保留資料**：單獨執行 `stop`（未帶 `--drop-db`）會保留測試庫，即使環境仍帶有管理員密碼；僅在明確要清除隔離庫時加上 `--drop-db`。
   - **安全提醒**：一旦啟用測試入口合成登入注入，**任何能連到該測試網址者都不需密碼，等同已登入並持有該合成帳號權限**；本機入口只綁 `127.0.0.1`，不對外開放。若人員後續決定讓實體手機連入，請務必依[隔離連線方案比較](./isolated-connection-options.md)嚴格鎖定存取邊界。
   - **證據界線**：本卡 `PHONE-ENTRY` 與 `TOUCH-PHONE` 的 Playwright 驗證僅屬**瀏覽器引擎模擬**，**不是**實機證據，也不得填入 `device_test` 或 `PHYSICAL_DEVICE_SOURCES`；詳細紀錄見 [dev-70-evidence.md](./dev-70-evidence.md)。
 

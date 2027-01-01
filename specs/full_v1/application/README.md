@@ -266,9 +266,16 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
   `Workspace`（清單、搜尋與個人通知）。未組裝之受管路由（導入、詢價、訂退確認、決定清單、報表、支援）一律回傳
   `422 CAPABILITY_UNAVAILABLE`，不退回 `404` 亦不以固定 `200` 替代。
 - **隔離邊界**：`environment="PRODUCTION"` 拒絕 `StaticSessionResolver`、離線連接器、
-  `journeys:offline`、`journey`、`booking`、`refunds`、`inbound_event` 與
+  `journeys:offline`、`mock_workspace`、`inbound_event` 與
   `mock_traveler_authorization`。`environment="MOCK"` 經 `require_non_production_environment`
   檢查回環綁定、`offline` 及無正式／預發布環境變數。
+- **2027-01-02 退役修訂（`FV1-RETIRE-DUPLICATES`）**：接續 `origin/dev@9ffb51b8`。工廠移除
+  `journey`、`booking`、`refunds` 三個獨立的合成注入參數與 `Journey` 類別；隔離店由
+  `create_dev_application` 提供同一據點的 `OfflineWorkspace`（訂位與退款一併封裝），拒絕混入
+  受管對話、旅客綁定或其他收件來源。受管工作詳情與 `trace` 皆經 `ThreadRuntime.work_trace`。
+  `SameOriginWorkbenchWSGI` 已刪除，統一由 `create_same_origin_workbench_wsgi` 直接核對
+  `os.environ`。**`services/application/__main__.py` 模組路徑暫留**，因範圍外檔案
+  `tests/db/full_v1_booking/test_demand_revision.py:16` 仍匯入 `create_dev_application`。
 - **決定清單（延續 DEV-71 與 `3c538a64`）**：`GET /v1/decisions` 逐筆先核對原工作的檢視權
   （無權項目略過且不計數），再從旅客確認收據（`BookingAuthority(..., merchant_review=True)`）或
   原 `remedy_preview` 投影。來源損壞計入 `unavailable`；渠道暫停（`422 CAPABILITY_UNAVAILABLE`）

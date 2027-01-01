@@ -162,25 +162,27 @@ function leaseNote(context, ownership) {
 // REQUESTED／FAILED，不能把 session 當下的連線狀態冒充成這次轉接的結果。transfer_id
 // （provider 端遠端編號）只用來給真人對照顯示，不是查核用的鍵。回應中斷後以原鍵查回的收據
 // 沒有這個編號，不顯示。
+function canCheckTransfer(receipt) {
+  return text(receipt?.attempt_id) && text(receipt.caseId) && text(receipt.sessionId);
+}
+
 function renderTransferReceipt(receipt) {
   if (!receipt) return '';
   const remote = receipt.transfer_id ? `transfer_id ${esc(receipt.transfer_id)}` : '';
   const only = remote && `（${remote}）`, also = remote && `，${remote}`;
   // checkError：上一次點擊「查核轉接結果」遇到暫時性失敗（逾時／5xx／網路，不是 401/403——
-  // 那會直接清空整筆 receipt，見 handle() 的 check-transfer 分支），不是查核後確定的結果，
+  // 那會直接清空整筆 receipt，見 checkTransfer()），不是查核後確定的結果，
   // 維持原本顯示的同時明確提示可以重試，不冒充成功或失敗。
   const retryHint = receipt.checkError ? '<p class="notice" role="alert">上次查核暫時失敗，請重試。</p>' : '';
-  if (receipt.evidence) {
-    const { status, connected } = receipt.evidence;
-    if (connected) return `${retryHint}<p class="muted">上次轉接結果：已查核接通${only}</p>`;
-    if (status === 'FAILED') return `${retryHint}<p class="muted">上次轉接結果：已查核未接通（失敗${also}）</p>`;
-    if (status) return `${retryHint}<p class="muted">上次轉接結果：已查核尚未接通（${esc(status)}${also}）
-      <button data-act="check-transfer" id="check-transfer-btn">重新查核轉接結果</button></p>`;
-  }
-  const label = receipt.state === 'REQUESTED' ? `已送出轉接請求${only}，尚未接通` :
+  const { status, connected } = receipt.evidence ?? {};
+  if (connected) return `${retryHint}<p class="muted">上次轉接結果：已查核接通${only}</p>`;
+  if (status === 'FAILED') return `${retryHint}<p class="muted">上次轉接結果：已查核未接通（失敗${also}）</p>`;
+  const label = status ? `已查核尚未接通（${esc(status)}${also}）` :
+    receipt.state === 'REQUESTED' ? `已送出轉接請求${only}，尚未接通` :
     receipt.state === 'FAILED' ? '轉接失敗，未接通' : esc(receipt.state);
-  const action = receipt.state === 'REQUESTED'
-    ? '<button data-act="check-transfer" id="check-transfer-btn">查核轉接結果</button>' : '';
+  const action = receipt.state !== 'REQUESTED' ? '' : canCheckTransfer(receipt)
+    ? `<button data-act="check-transfer" id="check-transfer-btn">${status ? '重新' : ''}查核轉接結果</button>`
+    : '<p class="notice">缺少查核資料，無法確認這次轉接結果。</p>';
   return `${retryHint}<p class="muted">上次轉接結果：${label}</p>${action}`;
 }
 
@@ -376,7 +378,7 @@ function renderThread(state, lastTransferReceipt, pendingConfirmation, continuat
       </div>` : '<p class="muted">目前身分或狀態沒有可操作的項目。</p>'}
     ${followup ? `<button data-act="open-work" data-item="${esc(followup)}" id="open-work-${esc(followup)}">查看未接通的跟催工作</button>` : ''}
   </section>
-  <button data-act="recheck" id="thread-refresh-btn">重新整理</button>
+  ${stuck ? '' : '<button data-act="recheck" id="thread-refresh-btn">重新整理</button>'}
   <button data-act="back" id="back-btn">返回</button>
   <button data-act="logout" id="logout-btn">登出</button>
   `;
@@ -1284,7 +1286,7 @@ function renderTraveler(state, payment, verifyNotice) {
       <input id="verify-code" type="password" autocomplete="one-time-code" maxlength="128">
       <p id="traveler-verify-status" role="status">${esc(verifyNotice?.text ?? '')}</p>
       <button data-act="verify-traveler" id="verify-traveler-btn">送出驗證</button>
-      ${pending?.action === 'verify' ? '<button data-act="recheck-verify" id="recheck-verify-btn">重新查核驗證狀態</button>' : ''}
+      ${pending?.action === 'verify' ? '<button data-act="recheck" id="recheck-verify-btn">重新查核驗證狀態</button>' : ''}
     </section>` : ''}
     ${context.capabilities.includes('traveler:work:read') ? `<section class="card">
       <label for="traveler-work-id">通知上的工作編號</label>
@@ -1461,7 +1463,7 @@ function renderError(state) {
     ['NETWORK', 'TIMEOUT'].includes(state.error?.code) ? '目前無法連線，請檢查網路後重試。' :
     esc(state.error?.code) + '：' + esc(detail)}</p>
   <button data-act="recheck" id="recheck-btn">${work || traveler || store ? '重新查核' : '重試'}</button>
-  <button data-act="back" id="back-btn">返回</button>
+  ${state.canGoBack ? '<button data-act="back" id="back-btn">返回</button>' : ''}
   <button data-act="logout" id="logout-btn">登出</button>
   `;
 }
@@ -1493,7 +1495,10 @@ function continuationRevokedNoticeFor(act) {
     `（Case／Work／Owner／epoch／狀態或權限已變動），已自動撤銷，請重新操作 ${act}。`;
 }
 
+// 事件委派的生命週期與文件相同。同一文件不能再用另一份登入與待查狀態處理相同事件。
+const mounted = new WeakSet();
 export function mount(doc, fetchSession) {
+  if (mounted.has(doc)) throw new Error('工作台已掛載');
   const ui = new Interaction();
   const api = application(fetchSession);
   const root = doc.getElementById('threadApp');
@@ -1592,21 +1597,25 @@ export function mount(doc, fetchSession) {
     }
   }
 
-  async function viewContent(kind, id) {
+  async function viewContent(act, id) {
     const state = ui.state;
     const startGen = sessionGeneration;
-    if (state.route?.group !== 'thread' || !state.context || doc.hidden) return;
-    const event = state.data?.events?.find(row => row.event_id === id);
+    const traveler = act === 'traveler-event-text';
+    const kind = act === 'event-audio' ? 'audio' : 'text';
+    if (state.route?.group !== (traveler ? 'travelerWork' : 'thread') || !state.context || doc.hidden) return;
+    const events = traveler ? state.data?.contact?.events : state.data?.events;
+    const event = events?.find(row => row.event_id === id);
     if (!event || (kind === 'audio' ? !playableRecording(event) : !event.content_available)) return;
     const active = opened.get(kind);
     closeContent(kind);
     if (active?.id === id) return;
-    const button = field(`open-${kind}-${id}`), note = field(`content-${kind}-${id}`);
+    const button = field(traveler ? `traveler-open-text-${id}` : `open-${kind}-${id}`);
+    const note = field(traveler ? `traveler-event-content-${id}` : `content-${kind}-${id}`);
     const player = kind === 'audio' ? field(`player-${id}`) : null;
     if (!button || !note || (kind === 'audio' && !player)) return;
     const current = { id, note, player, button, label: button.textContent, controller: new AbortController() };
     opened.set(kind, current);
-    const route = { group: 'threadContent', id: state.route.id, query: { event: id, kind } };
+    const route = { group: traveler ? 'travelerContent' : 'threadContent', id: state.route.id, query: { event: id, kind } };
     const owns = () => opened.get(kind) === current && sessionGeneration === startGen;
     const unavailable = kind === 'text' ? '目前無法讀取這段文字。'
       : event.content_available ? '無法播放這段錄音，可另查逐字稿。' : '無法播放這段錄音。';
@@ -1615,6 +1624,8 @@ export function mount(doc, fetchSession) {
     note.textContent = '正在查核存取權…';
 
     async function read(verify) {
+      // 內容關閉後，已排入佇列的查核也不能再發出請求。
+      if (!owns()) return;
       // 斷線、查核逾時、切店、登出和換頁都清掉原內容。晚到的回應沒有資格更新另一張卡。
       current.timer = setTimeout(() => { if (owns()) closeContent(kind, unavailable); }, 5000);
       try {
@@ -1645,6 +1656,7 @@ export function mount(doc, fetchSession) {
     await read(false);
   }
 
+  mounted.add(doc);
   doc.addEventListener('visibilitychange', () => { if (doc.hidden) clearContent(); });
   doc.defaultView?.addEventListener('pagehide', clearContent);
 
@@ -1993,33 +2005,70 @@ export function mount(doc, fetchSession) {
     if (ui.state.token === result.token && checked?.outcome === 'VERIFIED') await finishWork(route);
   }
 
+  // 查核綁定原鍵，且只能由仍在原頁的那一次請求解除。
+  async function recheckThread() {
+    const { token, route, context } = ui.state;
+    const generation = sessionGeneration;
+    const lease = currentLease();
+    const attempt = lease?.pendingLeaseAttempt;
+    if (attempt?.attempt) {
+      const result = await leaseEvidenceOutcome(route.id, context, attempt);
+      if (ui.state.token !== token || currentLease() !== lease || lease.pendingLeaseAttempt !== attempt) return;
+      if (result.outcome === 'FAILED' && ui.invalidateOn(result.error)) return;
+      if (result.outcome === 'VERIFIED') ui.forget(route, attempt.key);
+      // verified:false 和暫時故障都保留原鍵。NO_CHANNEL 僅指原始參數不足。
+      if (['VERIFIED', 'NO_CHANNEL'].includes(result.outcome)) {
+        lease.pendingLeaseAttempt = undefined;
+        if (!lease.continuation) leases.delete(ui.resourceKey());
+      }
+    }
+    const reading = ui.refresh();
+    const current = ui.state.token;
+    await reading;
+    if (current !== ui.state.token) return;
+    await checkTransfer();
+    if (generation === sessionGeneration) await maybeContinueWork();
+  }
+
   // transfer-evidence 核對的 case_id 範圍是 session 自己的 case（services/conversations/
   // timeline_projection.py 的 session.case），不是 Thread 當下的 active_case：同一個 Thread 可能有
   // 多個 Case，也可能沒有活動 Case。
   const caseOf = (data, session_id) => data?.sessions?.find(s => s.session_id === session_id)?.case?.id;
-  const transferEvidence = (context, threadId, { caseId, sessionId, attempt_id }) =>
-    api.command(context, { group: 'thread', id: threadId }, { action: 'transfer-evidence',
-      body: { case_id: caseId, session_id: sessionId, attempt_id } });
 
-  // 重讀 Thread 後，仍結果不明的轉接以原鍵查核。鍵與會話取自 Interaction 保留的原請求，案件取自
-  // 剛重讀的同一會話。查到就留下收據並釋放卡住的操作，查不到或查核失敗都維持結果不明。
-  async function checkTransfer() {
+  // 既有收據按本地 attempt_id 查核，不能使用供應商編號。回應中斷時從原鍵及原通話重建查核範圍。
+  async function checkTransfer(receipt) {
     const { route, context, token, data, pending } = ui.state;
-    if (route?.group !== 'thread' || !data || !pending?.unknown || pending.action !== 'transfer') return;
-    const receipt = { state: 'REQUESTED', attempt_id: pending.key, localAttempt: pending.key, sessionId: pending.body.session_id,
-      caseId: caseOf(data, pending.body.session_id) };
-    let evidence, failure;
-    if (receipt.caseId) { // 沒有案件就沒有完整的查核範圍，不能宣稱查過。
-      try { evidence = await transferEvidence(context, route.id, receipt); } catch (error) { failure = error; }
+    if (route?.group !== 'thread' || !data) return;
+    const key = ui.resourceKey();
+    const unresolved = !receipt;
+    if (unresolved) {
+      if (!pending?.unknown || pending.action !== 'transfer') return;
+      const sessionId = pending.body.session_id;
+      receipt = { state: 'REQUESTED', attempt_id: pending.key, localAttempt: pending.key, sessionId,
+        caseId: caseOf(data, sessionId) };
+    } else if (pending) return;
+    if (!canCheckTransfer(receipt)) {
+      if (unresolved) transferCheck = { key: pending.key, outcome: 'FAILED' };
+      return;
     }
-    // 查核期間登出、切店、離開或重新整理都會換掉 token，晚到的結果不套用。
-    if (ui.state.token !== token || (failure && ui.invalidateOn(failure))) return;
+    let evidence, failure;
+    try {
+      evidence = await api.command(context, route, { action: 'transfer-evidence',
+        body: { case_id: receipt.caseId, session_id: receipt.sessionId, attempt_id: receipt.attempt_id } });
+    } catch (error) { failure = error; }
+    // 晚到回應不能覆蓋較新的收據，也不能撤銷新登入。
+    if (ui.state.token !== token || (!unresolved && transferReceipts.get(key) !== receipt) ||
+        (failure && ui.invalidateOn(failure))) return;
+    if (!unresolved) {
+      transferReceipts.set(key, failure ? { ...receipt, checkError: true } : { ...receipt, evidence, checkError: undefined });
+      return;
+    }
     if (!evidence?.status) {
       transferCheck = { key: pending.key, outcome: evidence?.status === null ? 'NOT_FOUND' : 'FAILED' };
       return;
     }
     transferCheck = undefined;
-    transferReceipts.set(ui.resourceKey(), { ...receipt, evidence });
+    transferReceipts.set(key, { ...receipt, evidence });
     ui.forget(route, pending.key);
     await ui.refresh();
   }
@@ -2243,47 +2292,6 @@ export function mount(doc, fetchSession) {
     });
   }
 
-  async function viewTravelerContent(id) {
-    const state = ui.state;
-    const startGen = sessionGeneration;
-    if (state.route?.group !== 'travelerWork' || !state.context || doc.hidden) return;
-    const event = state.data?.contact?.events?.find(row => row.event_id === id);
-    if (!event?.content_available) return;
-    const active = opened.get('travelerText');
-    closeContent('travelerText');
-    if (active?.id === id) return;
-    const button = field(`traveler-open-text-${id}`), note = field(`traveler-event-content-${id}`);
-    if (!button || !note) return;
-    const current = { id, note, player: null, button, label: button.textContent, controller: new AbortController() };
-    opened.set('travelerText', current);
-    const route = { group: 'travelerContent', id: state.route.id, query: { event: id, kind: 'text' } };
-    const owns = () => opened.get('travelerText') === current && sessionGeneration === startGen;
-    const unavailable = '目前無法讀取這段文字。';
-    button.textContent = '收起文字';
-    button.setAttribute('aria-expanded', 'true');
-    note.textContent = '正在查核存取權…';
-
-    async function read(verify) {
-      current.timer = setTimeout(() => { if (owns()) closeContent('travelerText', unavailable); }, 5000);
-      try {
-        const { data } = await api.read(state.context, route, { signal: current.controller.signal, verify });
-        if (!owns()) return;
-        if (doc.hidden || ui.state.token !== state.token ||
-            ui.state.context?.tenant_id !== state.context.tenant_id) {
-          return closeContent('travelerText');
-        }
-        clearTimeout(current.timer);
-        if (!verify) note.textContent = data.text;
-        current.timer = setTimeout(() => read(true), 2000);
-      } catch (error) {
-        if (!owns()) return;
-        closeContent('travelerText', unavailable);
-        if (error.status === 401 && ui.invalidateOn(error)) render();
-      }
-    }
-    await read(false);
-  }
-
   async function submitTraveler(action) {
     const { token, route, data, actions, canRetry, pending } = ui.state;
     const warn = message => {
@@ -2500,8 +2508,7 @@ export function mount(doc, fetchSession) {
   }
 
   async function handle(act, item) {
-    if (act === 'event-text' || act === 'event-audio') return viewContent(act.slice(6), item);
-    if (act === 'traveler-event-text') return viewTravelerContent(item);
+    if (act === 'event-text' || act === 'event-audio' || act === 'traveler-event-text') return viewContent(act, item);
     // 送出或讀取期間畫面仍是舊的，按鈕還按得到。此時的寫入不成立，直接忽略：若照常往下走，
     // claim／release 會先覆寫還在進行的續辦記憶，續辦結果不明時就再也查核不回來。
     if (WRITES.includes(act) && !ui.state.actions.includes(act)) return;
@@ -2599,10 +2606,6 @@ export function mount(doc, fetchSession) {
         }
       });
     }
-    if (act === 'recheck-verify' && ui.state.route?.group === 'workspace' &&
-        ui.state.context?.subject_kind === 'TRAVELER') {
-      return guarded(() => recheckTravelerVerify(undefined, '驗證結果尚未確認，請重新查核。'));
-    }
     if (act === 'open-traveler-work') {
       const { route, context } = ui.state;
       if (route?.group !== 'workspace' || context?.subject_kind !== 'TRAVELER' ||
@@ -2650,11 +2653,6 @@ export function mount(doc, fetchSession) {
     }
     if (TRAVELER_WRITES.includes(act) || ['resend-human', 'resend-reopen',
       ...TRAVELER_MESSAGE_ACTIONS.map(a => 'resend-' + a)].includes(act)) return submitTraveler(act);
-    if (act === 'recheck' && ui.state.context?.subject_kind === 'TRAVELER') {
-      return guarded(() => ui.state.route?.group === 'workspace'
-        ? recheckTravelerVerify(undefined, '驗證結果尚未確認，請重新查核。')
-        : ui.refresh());
-    }
     if (act === 'switch-store') {
       const { context, route } = ui.state;
       if (!['workspace', 'home'].includes(route?.group) || route.draftId || context?.subject_kind !== 'MERCHANT_USER') return;
@@ -2753,27 +2751,14 @@ export function mount(doc, fetchSession) {
       return guarded(() => ui.open({ group: 'link', id: route.id, query: { source: 'notification' } },
         { entry: 'work-heading', trigger: `open-notified-work-${item}`, fallback: 'notifications-heading' }));
     }
-    if (act === 'recheck' && (['notifications', 'link', 'home', 'works', 'search'].includes(ui.state.route?.group) ||
-        Object.hasOwn(STORE_VIEWS, ui.state.route?.group))) {
-      return guarded(() => ui.refresh());
-    }
     if (act === 'choose' || act === 'submit') return submitDecision(act);
     if (WORK_WRITES.includes(act) || act === 'resend-complaint') return submitWork(act, item);
-    const lease = currentLease();
-    const pendingWorkContinuation = lease?.continuation;
-    if (act === 'recheck' && ui.state.route?.group === 'work') {
-      if (ui.state.phase === 'SUBMITTING') return;
-      return guarded(recheckWork);
-    }
     if (act === 'open-decision') {
       const decision = ui.state.data?.items?.find(d => d.id === item);
       if (ui.state.route?.group !== 'decisions' || !decision) return;
       return guarded(() => ui.open(
         { group: 'decision', id: decision.id, query: decision.kind === 'refund' ? { purpose: 'refund' } : {} },
         { entry: 'decision-heading', trigger: `open-decision-${decision.id}`, fallback: 'decisions-heading' }));
-    }
-    if (act === 'recheck' && ui.state.route?.group === 'decision') {
-      return guarded(() => ui.refresh());
     }
     if (act === 'view-citations' || act === 'view-receipts' || act === 'view-audio') {
       const group = { 'view-citations': 'threadCitations', 'view-receipts': 'threadReceipts', 'view-audio': 'threadAudio' }[act];
@@ -2785,48 +2770,18 @@ export function mount(doc, fetchSession) {
         { entry, trigger: `${act}-btn`, fallback: 'thread-heading' }));
     }
     if (act === 'back') return guarded(() => ui.back(id => { returnTrigger = id; return !!field(id); }));
-    // 續辦送出中不重整。查核綁定原鍵，且只能由仍在原頁的那一次請求解除。
-    if (act === 'recheck') return guarded(async () => {
-      const { token, route, context } = ui.state;
-      if (route?.group === 'thread' && !context.capabilities.includes('workbench:write')) return ui.refresh();
-      const generation = sessionGeneration;
-      const attempt = lease?.pendingLeaseAttempt;
-      if (route?.group === 'thread' && attempt?.attempt) {
-        const result = await leaseEvidenceOutcome(route.id, context, attempt);
-        if (ui.state.token !== token || currentLease() !== lease || lease.pendingLeaseAttempt !== attempt) return;
-        if (result.outcome === 'FAILED' && ui.invalidateOn(result.error)) return;
-        if (result.outcome === 'VERIFIED') ui.forget(route, attempt.key);
-        // verified:false 和暫時故障都保留原鍵。NO_CHANNEL 僅指原始參數不足。
-        if (['VERIFIED', 'NO_CHANNEL'].includes(result.outcome)) {
-          lease.pendingLeaseAttempt = undefined;
-          if (!lease.continuation) leases.delete(ui.resourceKey());
-        }
+    // 除了驗身、工作續辦及對話租約，重新查核只讀取目前頁面。
+    if (act === 'recheck') {
+      const { route, context, phase } = ui.state;
+      if (route?.group === 'work') {
+        if (phase === 'SUBMITTING') return;
+        return guarded(recheckWork);
       }
-      const reading = ui.refresh();
-      const current = ui.state.token;
-      await reading;
-      if (current !== ui.state.token) return;
-      await checkTransfer();
-      if (generation === sessionGeneration) await maybeContinueWork();
-    });
-    // 尚未查到原轉接時，真人決定以原鍵再送一次。被拒或回應又中斷時先重讀並以原鍵查核，不直接
-    // 顯示成衝突：最可能的原因就是原請求已經成立。
-    if (act === 'resend-transfer') {
-      const { token, data, pending } = ui.state;
-      const generation = sessionGeneration;
-      const identity = ui.resourceKey();
-      if (!pending?.unknown || transferCheck?.key !== pending.key || transferCheck.outcome !== 'NOT_FOUND') return;
-      const sessionId = pending.body.session_id, caseId = caseOf(data, sessionId);
-      return guarded(async () => {
-        await ui.resend(token);
-        if (generation !== sessionGeneration || ui.resourceKey() !== identity) return;
-        const { phase, receipt } = ui.state;
-        if (phase === 'RECEIVED') transferReceipts.set(identity,
-          { ...receipt, caseId, sessionId, localAttempt: pending.key });
-        else if (phase !== 'CHECK_ORIGINAL') return;
-        await ui.refresh();
-        await checkTransfer();
-      });
+      if (route?.group === 'workspace' && context?.subject_kind === 'TRAVELER') {
+        return guarded(() => recheckTravelerVerify(undefined, '驗證結果尚未確認，請重新查核。'));
+      }
+      if (route?.group === 'thread' && context.capabilities.includes('workbench:write')) return guarded(recheckThread);
+      return guarded(() => ui.refresh());
     }
     // claim 側弱證據確定生效之後、release 在 lease-evidence 未查到 verified:true 時，都交由
     // 真人明確確認才真的送出 work.take-over／return-to-ai（見 maybeContinueWork() 的說明）——
@@ -2848,6 +2803,7 @@ export function mount(doc, fetchSession) {
     // 剛重讀到的同一份投影，走既有的 thread 分支重新核對一次並自動撤銷、顯示
     // continuationRevokedNoticeFor()（撤權則落到既有的 DENIED 分支回登入提示），不是另外
     // 發明第二套判斷。
+    const pendingWorkContinuation = currentLease()?.continuation;
     const CONFIRM_ACTIONS = { 'confirm-take-over': 'claim', 'confirm-return-to-ai': 'release' };
     const ABANDON_ACTIONS = { 'abandon-take-over': 'claim', 'abandon-return-to-ai': 'release' };
     if (CONFIRM_ACTIONS[act]) {
@@ -2942,53 +2898,31 @@ export function mount(doc, fetchSession) {
         await ui.refresh();
       });
     }
-    if (act === 'transfer') {
+    if (act === 'transfer' || act === 'resend-transfer') {
+      const { token, data, pending } = ui.state;
+      const retry = act === 'resend-transfer';
+      if (retry && (!pending?.unknown || pending.action !== 'transfer' || transferCheck?.key !== pending.key ||
+          transferCheck.outcome !== 'NOT_FOUND')) return;
       const identity = ui.resourceKey();
       const generation = sessionGeneration;
-      const session_id = field('transfer-session').value;
-      const case_id = caseOf(ui.state.data, session_id);
+      const sessionId = retry ? pending.body.session_id : field('transfer-session').value;
+      const caseId = caseOf(data, sessionId);
       return guarded(async () => {
-        const sent = ui.submit(ui.state.token, 'transfer', { session_id });
+        const request = retry ? ui.resend(token) : ui.submit(token, 'transfer', { session_id: sessionId });
         const localAttempt = ui.state.pending?.key;
-        await sent;
-        // ui.state.phase === 'RECEIVED' 已確保這不是一個因為中途身分切換而被 Interaction
-        // 自己放棄（序號不符）的晚到回應——見 interaction.mjs submit() 的 serial 比對；此時
-        // state.context／route.id 必然仍是送出當下的那個身分與 Thread，用它們算出的鍵不會
-        // 把這次收據寫到別的租戶或別的 Thread 格子裡。多記住 case_id／session_id，之後才能
-        // 用 transfer-evidence 依這一次嘗試本身（不是 session 目前連線狀態）查核結果。
+        const received = await request;
         if (generation !== sessionGeneration || ui.resourceKey() !== identity) return;
-        if (ui.state.phase === 'RECEIVED') {
-          transferReceipts.set(identity,
-            { ...ui.state.receipt, caseId: case_id, sessionId: session_id, localAttempt });
-          await ui.refresh();
-        }
+        const { phase, receipt, token: current } = ui.state;
+        if (phase === 'RECEIVED' && current === received) transferReceipts.set(identity, { ...receipt, caseId, sessionId, localAttempt });
+        else if (!retry || phase !== 'CHECK_ORIGINAL') return;
+        // 原鍵重送被拒或回覆又中斷時，先重讀並查核，原轉接可能已成立。
+        await ui.refresh();
+        if (phase === 'CHECK_ORIGINAL') await checkTransfer();
       });
     }
-    // transfer-evidence 核對的是 attempt_id（送出轉接時的 Idempotency-Key），不是同一個回應裡
-    // 顯示給真人看的 transfer_id（provider 端遠端編號，兩者是不同的識別空間）；也不混用 sessions[].connection_status
-    // （逐 session、可能是轉接前既有的接通）。查核結果只更新畫面顯示，不影響任何 Interaction
-    // 的 #pending／CHECK_ORIGINAL 狀態——有收據就代表那次轉接已經確定送出，結果不明的由
-    // checkTransfer() 處理。
     if (act === 'check-transfer') {
-      const { context, token, route: { id: threadId } } = ui.state;
-      const key = ui.resourceKey();
-      const receipt = transferReceipts.get(key);
-      if (!receipt?.attempt_id || !receipt.caseId || !receipt.sessionId) return;
-      return guarded(async () => {
-        let evidence, failure;
-        try { evidence = await transferEvidence(context, threadId, receipt); } catch (error) { failure = error; }
-        // 查核期間身分或 Thread 已經換過（晚到回應），這次結果不屬於目前畫面，不套用。
-        if (ui.state.token !== token || transferReceipts.get(key) !== receipt) return;
-        if (failure) {
-          // 401/403：清除受限資料並停止續辦（含這筆殘留的轉接收據，見 render() 身分終止時
-          // 清空 transferReceipts 的既有處理）。其餘（逾時／5xx／網路）暫時性失敗，標記
-          // checkError 供畫面顯示可重試提示，不冒充查核結果。
-          if (ui.invalidateOn(failure)) return;
-          transferReceipts.set(key, { ...receipt, checkError: true });
-          return;
-        }
-        transferReceipts.set(key, { ...receipt, evidence, checkError: undefined });
-      });
+      const receipt = transferReceipts.get(ui.resourceKey());
+      if (receipt) return guarded(() => checkTransfer(receipt));
     }
   }
 

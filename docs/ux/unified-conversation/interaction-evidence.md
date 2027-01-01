@@ -1,5 +1,30 @@
 # Full V1 互動元件與證據對照
 
+## FV1-RETIRE-DUPLICATES 重複路徑退役與單一工作台收斂
+
+基線：`origin/dev@9ffb51b84dd112402f21757bab71b68cac963153`（已含 `#624`、`#626`、`#629`–`#638`、`#641`、`#655`、`#667` `FV1-UI-MERCHANT`、`#668` `FV1-UI-OPERATIONS`）。
+原作者歸屬：自本機草稿 `codex/fv1-retire-duplicates-integration-draft`（`af08ea6a..47895911`）與 `codex/fv1-retire-duplicates-624-integration-draft`（`be109db4..2fe2aab2`）僅逐檔接回尚未合併的退役項目，未整支覆寫主線已領先之檔案，保留 `Codex <codex@localhost>` 歸屬。
+
+### 刪改與遷移清單
+
+| 退役項目（原位置） | 唯一保留路徑與遷移者 | 判定與範圍說明 |
+| --- | --- | --- |
+| `services/application/journey.py::Journey`、`Application._journey`、`create_application(journey=, booking=, refunds=)` | `services/application/channels.py::OfflineWorkspace`（`work_trace`／`apply`）經 `create_application(..., mock_workspace=...)` 單一注入；受管 `trace` 一律經 `ThreadRuntime.work_trace` | 已刪除；`north`／`south` 重播前皆重核 `MOCK`、據點、員工權限與原案 |
+| `services/application/__main__.py::SameOriginWorkbenchWSGI`、可偽造 `env=` 參數 | `create_same_origin_workbench_wsgi` 直接核對 `os.environ`、`127.0.0.1`、`offline`、`MOCK`；`PhoneAcceptanceHarness` 預設 `allow_synthetic_login=False`；錯誤訊息不再輸出原始環境變數值 | 類別與 `env=` 已刪除；**模組路徑 `services/application/__main__.py` 暫留**，因範圍外 `tests/db/full_v1_booking/test_demand_revision.py:16` 仍匯入 `create_dev_application` |
+| `services/conversations/text.py` 重複 `_NEXT_ACTION_BY_STATUS`、間接匯入 `_canonical_hash` 與重複 `TextDeliveryResult` 分支 | `_NEXT_ACTION_BY_STATUS` 由 `connectors.messaging.text` 匯入；`_canonical_hash` 由 `services.conversations.inbound` 匯入；`apply_text_delivery_receipt` 整併回傳分支 | 已刪除／整併；`delivery.py`／`inbound.py` 沿用已合併之 DEV-8/11/12 較新實作 |
+| `clients/full_v1/`：`threadActions` 對外匯出、`synthetic_intake`、`Interaction.remember()`、`recheck-verify`、分散 `recheck`／`check-transfer`／`resend-transfer`／`viewTravelerContent` | `threadActions` 改私有；離線動作改依 `canWrite && context.capabilities.includes('journeys:offline')`；`mount(doc, ...)` 以 `WeakSet` 拒絕重複掛載；`viewContent(act, id)`、`checkTransfer(receipt)`、`recheckThread` 統一收斂；`travelerMessageAllowed` 統一用於 `submit`／`resend`／`#load`；`ERROR` 狀態明確提供 `canGoBack` | 已刪除／收斂；`UI-01`～`23` 與 `J-01`～`16` 共用同一工作台。`quote`／`package`／`conversation`／`voice`／`aftercare` 離線群組因 `test_application_journey.py`（`session.mjs`）與 `interaction.test.mjs` 仍呼叫暫留 |
+| `tests/full_v1/conversations/test_text_same_thread_and_separation.py` 未使用符號 | 移除 `TextThreadBinding`、`ACTOR_CUSTOMER`、`web_subject_unverified` | `test_text_channels_pg.py` 與 `test_durable.py` 在 `9ffb51b8` 已清潔／較新 |
+
+### §0.7 缺陷重現與驗證對照
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 單一應用組裝與 `OfflineWorkspace`（驗收 1–2） | `services/application/{channels,journey,http,threads,__main__}.py`、`scripts/run_full_v1.py`、`tests/full_v1/application/{test_decisions,test_single_entry_assembly,test_workspace,test_http_entrypoint}.py` | 舊版 `Application._journey` 可繞過受管追蹤且獨立注入 `journey`／`booking`／`refunds` → 修正後移除 `Journey` 與獨立參數，`test_mock_store_cannot_replace_managed_scope_or_other_tenant` 拒收混用，`north`／`south` 雙店重播均先重核權限與環境 | `test_single_entry_assembly` 等 7 組：**350 passed, 0 failed**；`git grep` 零殘留 `class Journey`／`self._journey`／`journey=`／`SameOriginWorkbenchWSGI`（僅負向斷言） | PG16 `tests/db/full_v1_{application,integration,conversations,recovery}/` 僅完成收集（464 tests） |
+| 隔離同源入口收斂（驗收 1–2） | `services/application/__main__.py::create_same_origin_workbench_wsgi`、`PhoneAcceptanceHarness`、`tests/full_v1/application/test_phone_acceptance_wsgi.py`、`tests/full_v1_browser/api.spec.mjs` | 舊版含 `SameOriginWorkbenchWSGI` 與可偽造 `env=`、預設啟用合成登入、錯誤訊息外洩環境值 → 修正後直接查 `os.environ`、`allow_synthetic_login=False`、不覆寫空白／無效憑證、不外洩值；`PHONE-ENTRY` `pauseStop` 改傳 `createEnv` 驗未帶 `--drop-db` 保留資料 | 併入上述 **3,300 passed** 與 `test_phone_acceptance_cli.py` **110 passed**（exit 0） | Playwright `PHONE-ENTRY`／`TOUCH-PHONE` 三瀏覽器未在本 VM 執行，待 `ci-full` |
+| 對話模組去重（驗收 2） | `services/conversations/text.py`、`tests/full_v1/conversations/test_text_same_thread_and_separation.py` | 舊版 `text.py` 重複定義 `_NEXT_ACTION_BY_STATUS` 並重複展開 `TextDeliveryResult` → 修正後統一來源並移除 3 處未用測試符號 | `tests/full_v1/{conversations,ops,voice}/`：**1,265 passed, 0 failed**（併入總計 **3,300 passed**） | `tests/db/full_v1_conversations/` 29 項僅收集，待 `ci-full` |
+| 單一工作台前端與補件重試缺口（驗收 1–2、4） | `clients/full_v1/{application,interaction,thread-workbench}.mjs`、`tests/full_v1_interaction/{workbench_dom.mjs,thread_workbench_dom.test.mjs,interaction.test.mjs,workbench_decisions.test.mjs,node_tap.py}`、`tests/full_v1_browser/{server.mjs,workbench.spec.mjs}` | 移植「旅客補件失聯時依原附件與用途查核」回歸時，重現 `interaction.mjs` 在 `#load` 與 `resend` 未呼叫 `travelerMessageAllowed`（`canRetry` 誤為 `true`，exit 1）→ 統一 `submit`／`resend`／`#load` 皆呼叫 `travelerMessageAllowed` 後通過；新增重複掛載拒絕、`NEG-07` 單一 `recheck`、轉接缺欄位提示、旅客正文收起停查共 6 項回歸 | `node --check` 退出 0；四組 Node TAP：`interaction` **91/91**、`thread_timeline` **31/31**、`thread_workbench_dom` **89/89**、`workbench_decisions` **268/268**（全數零失敗）；`tests/full_v1_interaction/`＋`test_http_entrypoint.py` **1,035 passed** | 三瀏覽器 Playwright（`FLOW-01`、`TOUCH-FLOW`、`NEG-07`）與實機裝置未在本 VM 執行，待 `ci-full` |
+| 靜態、清冊、原型、完整範圍非 DB 回歸（驗收 3–6） | 本節、`docs/operations/{unified-conversation,full-v1-recovery,full-v1-dev}.md`、`docs/verification/phone-acceptance/{README,isolated-connection-options}.md`、`docs/collaboration/herdr-handoff.md`、`specs/full_v1/application/README.md` | 確認保留 `services/ops/retirement.py`、ADR 0007 驗證收件、交易回呼、耐久 worker、`originals/` 與歷史基線；外部舊入口因缺逐店 `RUNTIME` 零流量與 `PENDING`／`UNKNOWN` 清零證據，維持相容並記錄阻塞 | `validate_repository.py`（12 原檔、1,752 連結、5 JS）、`check_secret_hygiene.py`、`eng09_preflight.py`、`full_v1_inventory.py`＋`tests/full_v1/inventory`（13/13）、`prototype-regression.cjs`（18/18）、`workbench_frontend_test.cjs`（11/11）、`py_compile`、`git diff --check origin/dev` 全 exit 0；非 DB 範圍 pytest（排除 CLI）**3,300 passed, 85 warnings**（56.15s，exit 0）；`test_phone_acceptance_cli.py` **110 passed**（2.52s，exit 0）；DB 收集 **464 tests** | PG16、Playwright 三瀏覽器、實體手機、真實供應商／金流／渠道、`RUNTIME` 零流量與母卡 `canary_recovery` **均未執行／待完成** |
+
 ## FV1-UI-MERCHANT 商家導入、來源知識、關聯、連線、設定與持續授權整合
 
 基線：`origin/dev@90afaddbade2bc496dc4ae90cceb745f16328fa0`（含 `#639` DEV-5、`#640` DEV-6、`#643` DEV-7、`#650` `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226` 及 `#666` DEV-8）。

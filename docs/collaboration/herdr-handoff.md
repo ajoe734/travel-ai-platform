@@ -59,7 +59,7 @@ cd travel-ai-platform
 
 - **受管環境**由部署端呼叫 [`services.application.threads.create_application`](../../services/application/threads.py)，注入正式登入解析器、綁定 actor 的 PostgreSQL repository、正式連接器與具授權及供應商檢查的 `PRODUCTION` ThreadRuntime。回傳的 [`Application`](../../services/application/http.py) 由 WSGI host 承載，拒絕靜態登入與 `journeys:offline`。
 - **隔離開發**僅限允許啟動服務的開發機。依[隔離環境操作說明](../operations/full-v1-dev.md)準備全新可拋棄的 PostgreSQL 與環境變數。在根目錄首次執行 `python3 scripts/run_full_v1.py` 初始化，清除管理員密碼變數後，以同一據點分別執行 `python3 scripts/run_full_v1.py tick`（一次背景處理）與 `python3 scripts/run_full_v1.py serve`（監聽 `127.0.0.1:8080`）。重啟沿用原庫並恢復輪詢，勿重做初始化。
-- [`python3 -m services.application`](../../services/application/__main__.py) 同樣轉入[隔離腳本](../../scripts/run_full_v1.py)的 `serve`，使用 `create_dev_application`、合成登入與離線連接器。`phone-acceptance` 的同源工作台包裝器也只接受本機、offline 與 MOCK。這些入口不能用於受管部署。
+- [`python3 -m services.application`](../../services/application/__main__.py) 同樣轉入[隔離腳本](../../scripts/run_full_v1.py)的 `serve`，使用 `create_dev_application`、`OfflineWorkspace`、合成登入與離線連接器（原 `Journey` 與 `SameOriginWorkbenchWSGI` 已退役，模組路徑 `__main__.py` 因範圍外測試匯入暫留）。`phone-acceptance` 的同源工作台工廠 `create_same_origin_workbench_wsgi` 也只接受本機 `127.0.0.1`、`offline` 與 `MOCK`，預設關閉合成登入。這些入口不能用於受管部署。
 
 ## 依賴與檢查
 

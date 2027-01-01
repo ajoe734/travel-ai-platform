@@ -318,6 +318,14 @@ result = worker.dispatch_task(tenant_id, task_id, holder="ops", now=now)
 
 接回原卡 `FV1-RECOVERY-CANARY` 的 UCV-12「回復與舊入口退役」。依原稿 `20d55580c830a55f6616b92825ba7850fe0ca8d8` 的 [UCV-12](https://github.com/ajoe734/travel-ai-platform/blob/20d55580c830a55f6616b92825ba7850fe0ca8d8/docs/collaboration/unified-conversation-implementation-tasks.md#L162-L166)，接續 #285 `579e4fff8c506419e16a47ce3a7d43690dfbe14d` 的日誌欄位與 #302 `61c0ff952063e26030b0a564e5817e04431f4393` 的發布停寫。**本版仍有直接 caller，沒有現場零流量證據，不可退役。** 跨渠道單一 owner 演練、現場取證、切換和刪除決定均留原卡。
 
+### FV1-RETIRE-DUPLICATES　工作台與隔離入口退役覆核
+
+2027-01-02 接續 `origin/dev@9ffb51b8`，依[現行路徑表](unified-conversation.md#5-舊入口退役盤點)覆核：
+
+- 原 `services/application/journey.py::Journey` 與 `Application._journey` 已刪除；隔離店改由 `OfflineWorkspace`（`services/application/channels.py`）經 `create_application(..., mock_workspace=...)` 單一注入，續用相同的 `dev.journey.*` 收據與 `journey.*` 工作事件。重播查回前必先重核據點、`MOCK` 環境、員工權限與原案。
+- `SameOriginWorkbenchWSGI` 已刪除，統一由 `create_same_origin_workbench_wsgi` 直接核對 `os.environ`、`127.0.0.1`、`offline` 與 `MOCK`；`PhoneAcceptanceHarness` 預設 `allow_synthetic_login=False`，未帶 `--drop-db` 的 `stop` 預設保留隔離庫。
+- 若需正式停用與下線任何對外契約，仍須保留原收據、inbox、outbox 與未決責任，逐租戶與渠道取得 `RUNTIME` 零流量／零在途與 `PENDING`／`UNKNOWN` 清零證據，並通過 `services/ops/retirement.py::assess_retirement_inventory` 與母卡 `canary_recovery` 覆核。
+
 ### 固定版本重查
 
 以下為合入 #303 後的原碼盤點。從專案根目錄執行，換版時重查所有引用、注入點及測試替身，再對照部署清單、排程、外部 webhook 與在用客戶端。

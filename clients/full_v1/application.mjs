@@ -371,7 +371,7 @@ export function revisionCard(context, id, data) {
 // 目前狀態與登入者可以提出的 Thread 操作，對照 services/conversations/ownership.py 的 transition_lease()
 // 與 threads.py 的 reply、transfer。畫面與送出都只看這份清單。這裡只避免提出必然被拒的操作，是否成立仍由
 // 伺服器判定。租約到期、停用、結束或不存在時 lease_active 為 false。轉接不需要租約，因此只看會話狀態。
-export function threadActions(context, data) {
+function threadActions(context, data) {
   if (!context.capabilities.includes('workbench:write')) return [];
   const { state, owner, lease_active } = data.header.ownership ?? {};
   const mine = text(context.actor_id) && owner?.id === context.actor_id;
@@ -458,22 +458,19 @@ export function application(fetchSession, domains = {}) {
         requireAccess(context, 'PARTNER', 'workbench:read');
       } else requireAccess(context, 'MERCHANT_USER', 'workbench:read');
 
-      if (group === 'travelerContent') {
-        requireAccess(context, 'TRAVELER', 'traveler:contact:read');
-        requireAccess(context, 'TRAVELER', 'traveler:contact:message');
+      // 媒體只存放在當次檢視元件。旅客只能從本人工作讀取正文，商家另按 Thread 查核。
+      if (group === 'travelerContent' || group === 'threadContent') {
         const { event, kind } = query;
-        check(Object.keys(query).length === 2 && kind === 'text' && identifier(event), 'UNSUPPORTED_FILTER');
-        const path = 'traveler/works/' + segment(id) + '/events/' + segment(event) + '/text';
-        const data = await request(path, undefined, {}, { signal, verify });
-        if (!verify) check(data.event_id === event && text(data.text), 'INVALID_RESPONSE');
-        return { data, actions: [] };
-      }
-
-      // 媒體只存放在當次檢視元件，不能進入 Interaction 的路由歷史或草稿。
-      if (group === 'threadContent') {
-        const { event, kind } = query;
-        check(Object.keys(query).length === 2 && ['text', 'audio'].includes(kind), 'UNSUPPORTED_FILTER');
-        const path = 'threads/' + segment(id) + '/content/' + segment(event) + '/' + kind;
+        let path;
+        if (group === 'travelerContent') {
+          requireAccess(context, 'TRAVELER', 'traveler:contact:read');
+          requireAccess(context, 'TRAVELER', 'traveler:contact:message');
+          check(Object.keys(query).length === 2 && kind === 'text' && identifier(event), 'UNSUPPORTED_FILTER');
+          path = 'traveler/works/' + segment(id) + '/events/' + segment(event) + '/text';
+        } else {
+          check(Object.keys(query).length === 2 && ['text', 'audio'].includes(kind), 'UNSUPPORTED_FILTER');
+          path = 'threads/' + segment(id) + '/content/' + segment(event) + '/' + kind;
+        }
         const data = await request(path, undefined, {}, { signal, verify, audio: kind === 'audio' });
         if (!verify && kind === 'text') check(data.event_id === event && text(data.text), 'INVALID_RESPONSE');
         return { data, actions: [] };
@@ -576,9 +573,10 @@ export function application(fetchSession, domains = {}) {
             data.requirement_text = data.objective;
             data.result_text = data.view_state === 'PARTIAL' ? '仍有待確認項目' : data.work_status;
           }
-          if (canWrite && data.synthetic_intake && group === 'quote') actions = ['inquire', 'book'];
+          const offline = canWrite && context.capabilities.includes('journeys:offline');
+          if (offline && group === 'quote') actions = ['inquire', 'book'];
           if (canWrite && ['voice', 'conversation'].includes(group)) actions = ['take-over', 'return-to-ai'];
-          if (canWrite && data.synthetic_intake) {
+          if (offline) {
             if (group === 'conversation') actions.push('text');
             if (group === 'aftercare') actions.push('complain', 'refund');
             if (group === 'voice') actions.push(data.voice.at(-1)?.status === 'ACTIVE' ? 'end' : 'call');

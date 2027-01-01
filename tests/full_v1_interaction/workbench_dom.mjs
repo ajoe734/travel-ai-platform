@@ -116,8 +116,8 @@ export function environment() {
   const handlers = new Map();
   const windowHandlers = new Map();
   const listen = (map, kind, fn) => {
-    if (!map.has(kind)) map.set(kind, []);
-    map.get(kind).push(fn);
+    assert.ok(!map.has(kind), `同一工作台重複註冊 ${kind}`);
+    map.set(kind, fn);
   };
   let html = '';
   let renders = 0;
@@ -140,17 +140,17 @@ export function environment() {
   };
   return {
     e, doc, renders: () => renders,
-    emit(kind, event = {}) { for (const fn of handlers.get(kind) ?? []) fn(event); },
-    emitWindow(kind, event = {}) { for (const fn of windowHandlers.get(kind) ?? []) fn(event); },
+    emit(kind, event = {}) { return handlers.get(kind)(event); },
+    emitWindow(kind, event = {}) { return windowHandlers.get(kind)(event); },
     input(id, value) {
       const target = doc.getElementById(id);
       assert.ok(target, `畫面上沒有 ${id}`);
       target.value = value;
-      for (const fn of handlers.get('input') ?? []) fn({ target });
+      handlers.get('input')({ target });
     },
     click(act, item) {
       assert.ok(html.includes(`data-act="${act}"${item ? ` data-item="${item}"` : ''}`), `畫面上沒有 ${act} ${item ?? ''}`);
-      const click = handlers.get('click')?.at(-1);
+      const click = handlers.get('click');
       return click({ preventDefault() {}, target: { closest: () => ({ dataset: { act, item } }) } });
     },
   };

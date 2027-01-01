@@ -157,6 +157,13 @@ function workReconciliation(pending, data) {
     task.schedule.sequence > expected_sequence)) return 'RESOLVED';
 }
 
+function travelerMessageAllowed(contact, action, body) {
+  if (!contact?.available_actions?.includes(action)) return false;
+  if (action === 'attach') return Boolean(contact.attachments?.some(a =>
+    a.attachment_id === body.attachment_id && a.purpose === body.purpose));
+  return true;
+}
+
 function mayRecheck(pending, action) {
   return ['verify', 'reconcile'].includes(action) || (action === 'payment-return' &&
     ['payment-handoff', 'payment-return'].includes(pending.action)) ||
@@ -379,7 +386,7 @@ export class Interaction {
     if (error.status === 401 || error.code === 'SESSION_INVALID') return this.#endSession('EXPIRED');
     if (error.status === 403 || error.code === 'SCOPE_DENIED') return this.revoke();
     this.#approval = undefined;
-    this.#state = { route: this.#state.route, phase: 'ERROR', actions: [],
+    this.#state = { route: this.#state.route, phase: 'ERROR', actions: [], canGoBack: this.#history.length > 0,
       error: { code: error.name === 'TimeoutError' ? 'TIMEOUT' : error.code ?? 'NETWORK',
         detail: error.detail, trace_id: error.trace_id, retryable: error.retryable } };
   }
@@ -392,11 +399,6 @@ export class Interaction {
       new Set([focus.entry, focus.trigger, focus.fallback]).size === 3, 'focus');
     if (this.#state.route && !replace) this.#history.push(copy({ route: this.#state.route, focus }));
     return this.#load(copy(route), focus?.entry);
-  }
-
-  remember(position) {
-    check(this.#state.route, 'INVALID_ROUTE');
-    this.#state.route.position = copy(position);
   }
 
   back(exists = () => true) {
@@ -561,8 +563,8 @@ export class Interaction {
       canMarkNotification(data, pending.action, pending.body);
     const traveler = route?.group === 'travelerWork' && ((pending?.action === 'human' &&
       version === pending.body.expected_epoch) || (pending?.action === 'reopen' && canReopen(data?.complaint, pending.body)) ||
-      (travelerMessageAction(pending?.action) && data?.contact?.available_actions?.includes(pending.action) &&
-        object(pending.body) && Object.keys(pending.body).length > 0));
+      (travelerMessageAction(pending?.action) && object(pending.body) && Object.keys(pending.body).length > 0 &&
+        travelerMessageAllowed(data?.contact, pending.action, pending.body)));
     const complaint = route?.group === 'work' && canHandleComplaint(data, pending?.action, pending.body);
     const takeover = route?.group === 'work' && pending?.action === 'take-over' &&
       text(pending.body.reason) && pending.body.expected_lease?.thread_id && data?.work_id === route.id &&
@@ -695,7 +697,8 @@ export class Interaction {
             return;
           }
           const hasBody = object(pending.body) && Object.keys(pending.body).length > 0;
-          this.#state.canRetry = Boolean(view.actions.includes(pending.action) && hasBody);
+          this.#state.canRetry = Boolean(hasBody && view.actions.includes(pending.action) &&
+            travelerMessageAllowed(view.data?.contact, pending.action, pending.body));
           this.#state.canDismissPending = !hasBody && Array.isArray(view.data?.contact?.events);
         }
         if ((route.group === 'travelerWork' && pending.action === 'reopen') ||
@@ -863,9 +866,7 @@ export class Interaction {
     validate(route.group, action, body);
     if (complaintAction(action)) check(canHandleComplaint(data, action, body), 'STALE_FORM');
     if (route.group === 'travelerWork') check(action === 'reopen' ? canReopen(data.complaint, body) :
-      action === 'attach' ? Boolean(data?.contact?.available_actions?.includes('attach') &&
-        data?.contact?.attachments?.some(a => a.attachment_id === body.attachment_id && a.purpose === body.purpose)) :
-      travelerMessageAction(action) ? Boolean(data?.contact?.available_actions?.includes(action)) :
+      travelerMessageAction(action) ? travelerMessageAllowed(data?.contact, action, body) :
         version === body.expected_epoch, 'STALE_FORM');
     if (route.group === 'notifications') check(canMarkNotification(data, action, body), 'STALE_FORM');
     if (storeChange(route.group, action)) {

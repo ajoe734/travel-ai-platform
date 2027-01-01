@@ -17,10 +17,8 @@ import threading
 from types import SimpleNamespace
 from uuid import uuid4, uuid5
 
-from .booking import Booking
-from .refunds import Refunds
 from db.seeds import full_v1 as seed
-from .journey import Journey
+from .channels import OfflineWorkspace
 from .provider import OfflinePublication
 from .runtime import require_traveler
 from .store import ReportingScope
@@ -118,15 +116,13 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
         return True
 
     def source_reader(context: AuthenticatedContext, work_id: str) -> dict:
-        if journey:
-            return {"work": journey(context, work_id, "trace", {}, "")}
+        if workspace is not None:
+            return {"work": workspace.work_trace(context, work_id)}
         return {"work": holder["app"]._workbench.get_work_status(context.tenant_id, work_id)}
 
-    journey = bookings = refunds = None
+    workspace = None
     if store_label:
-        journey = Journey(repository, store)
-        bookings = Booking.development(repository, database_url, store, "TWD" if store_label == "north" else "JPY")
-        refunds = Refunds.development(repository, database_url, store)
+        workspace = OfflineWorkspace(repository, store, database_url, "TWD" if store_label == "north" else "JPY")
     application = create_application(
         environment="MOCK", threads=None, repository=repository, connector=connector,
         sessions=StaticSessionResolver({"dev-merchant": merchant, "dev-partner": partner,
@@ -134,7 +130,7 @@ def create_dev_application(database_url: str | None = None, *, store_label: str 
         # 與受管入口共用 StoreServices 驗證，掛載協作器不會賦予合成登入寫入權。
         # 未提供協作器時，已有索引的導入以及來源索引、撤回與重播一律回 422，不會略過題庫通知。
         organization_id=organization, onboarding=onboarding if onboarding is not None else Onboarding({}),
-        booking=bookings, refunds=refunds, journey=journey,
+        mock_workspace=workspace,
         reporting={tenant: ReportingScope(store["case"], "UTC")} if store_label else None,
         mock_traveler_authorization=authorize_traveler, source_reader=source_reader,
         ai_owner={"actor_kind": "AI_AGENT", "actor_id": "00000000-0000-4000-8000-000000000005"},
@@ -191,7 +187,7 @@ def require_non_production_environment(
             continue
         normalized = value.strip().lower()
         if normalized in _BLOCKED_ENV_VALUES or normalized.startswith("prod"):
-            raise ValueError(f"正式模式禁止啟用合成登入注入：{key}={value}")
+            raise ValueError(f"正式模式禁止啟用合成登入注入 ({key})")
 
 
 def workbench_assets(client_dir: Path | None = None):
@@ -224,42 +220,6 @@ def workbench_assets(client_dir: Path | None = None):
     return respond
 
 
-class SameOriginWorkbenchWSGI:
-    """同源工作台 WSGI 入口：提供 clients/full_v1 靜態檔並將 /v1/* 交給正式 Application。
-
-    僅供 127.0.0.1 隔離測試環境使用。synthetic_login_token 只會在明確允許、
-    非正式環境、MOCK ThreadRuntime 與 StaticSessionResolver 全部成立時對未帶
-    Authorization 標頭的 /v1/* 請求注入。
-    """
-
-    def __init__(
-        self,
-        *,
-        application: Application,
-        client_dir: Path | None = None,
-        synthetic_login_token: str | None = None,
-        control_handler: Callable | None = None,
-    ) -> None:
-        self._application = application
-        self._assets = workbench_assets(client_dir)
-        self._synthetic_login_token = synthetic_login_token
-        self._control_handler = control_handler
-
-    def __call__(self, environ: Mapping[str, object], start_response: Callable[..., object]):
-        path = str(environ.get("PATH_INFO", ""))
-        if self._control_handler is not None and path.startswith("/_phone_acceptance/"):
-            return self._control_handler(environ, start_response)
-        if path == "/healthz":
-            return self._application(environ, start_response)
-        if not path.startswith("/v1/"):
-            return self._assets(environ, start_response)
-        if self._synthetic_login_token is not None and not environ.get("HTTP_AUTHORIZATION"):
-            forwarded = dict(environ)
-            forwarded["HTTP_AUTHORIZATION"] = f"Bearer {self._synthetic_login_token}"
-            return self._application(forwarded, start_response)
-        return self._application(environ, start_response)
-
-
 def create_same_origin_workbench_wsgi(
     *,
     application: Application,
@@ -268,39 +228,41 @@ def create_same_origin_workbench_wsgi(
     allow_synthetic_login: bool = False,
     bind_host: str = "127.0.0.1",
     provider_mode: str = "offline",
-    env: Mapping[str, str] | None = None,
     control_handler: Callable | None = None,
-) -> SameOriginWorkbenchWSGI:
-    """組裝同源工作台 WSGI，並在正式模式嚴格拒絕合成登入注入。"""
-    if bind_host != "127.0.0.1":
-        raise ValueError("隔離測試入口只允許綁定 127.0.0.1")
-    if provider_mode != "offline":
-        raise ValueError("隔離測試入口只允許 offline 模式")
+):
+    """組裝同源工作台 WSGI，直接核對程序環境並嚴格拒絕正式模式與合成登入混用。"""
     threads = getattr(application, "_threads", None)
     if threads is None:
         raise ValueError("同源工作台入口需要已組裝的 ThreadRuntime")
     environment = getattr(threads, "environment", None)
-    if environment != "MOCK":
-        raise ValueError("正式模式禁止啟用合成登入與隔離工作台入口")
+    require_non_production_environment(
+        os.environ,
+        environment=environment,
+        provider_mode=provider_mode,
+        bind_host=bind_host,
+    )
     if synthetic_login_token is not None:
         if allow_synthetic_login is not True:
             raise ValueError("未明確啟用 allow_synthetic_login，拒絕注入合成登入")
-        require_non_production_environment(
-            os.environ if env is None else env,
-            environment=environment,
-            provider_mode=provider_mode,
-            bind_host=bind_host,
-        )
         if not isinstance(application._sessions, StaticSessionResolver):
             raise ValueError("正式登入解析器禁止啟用合成登入注入")
         if application._sessions.resolve(f"Bearer {synthetic_login_token}") is None:
             raise ValueError("合成登入 token 不存在或已失效")
-    return SameOriginWorkbenchWSGI(
-        application=application,
-        client_dir=client_dir,
-        synthetic_login_token=synthetic_login_token,
-        control_handler=control_handler,
-    )
+    assets = workbench_assets(client_dir)
+
+    def respond(environ: Mapping[str, object], start_response: Callable[..., object]):
+        path = str(environ.get("PATH_INFO", ""))
+        if control_handler is not None and path.startswith("/_phone_acceptance/"):
+            return control_handler(environ, start_response)
+        if path.startswith("/v1/"):
+            # 明確傳入的憑證（含空值）交由原登入服務核對。
+            if synthetic_login_token is not None and "HTTP_AUTHORIZATION" not in environ:
+                environ = {**environ, "HTTP_AUTHORIZATION": f"Bearer {synthetic_login_token}"}
+        elif path != "/healthz":
+            return assets(environ, start_response)
+        return application(environ, start_response)
+
+    return respond
 
 
 def _in_process_wsgi(application: Application, method: str, path: str, *, token: str, body: dict) -> tuple[int, dict]:
@@ -335,8 +297,7 @@ class PhoneAcceptanceHarness:
         lease_hours: int = 4,
         bind_host: str = "127.0.0.1",
         provider_mode: str = "offline",
-        env: Mapping[str, str] | None = None,
-        allow_synthetic_login: bool = True,
+        allow_synthetic_login: bool = False,
         control_token: str | None = None,
         port: int = 8090,
         on_shutdown: Callable[[], None] | None = None,
@@ -347,19 +308,12 @@ class PhoneAcceptanceHarness:
             raise ValueError("store_label 必須為 north 或 south")
         if type(lease_hours) is not int or not 1 <= lease_hours <= 24:
             raise ValueError("lease_hours 必須介於 1 與 24 之間")
-        resolved_env = os.environ if env is None else env
-        require_non_production_environment(
-            resolved_env,
-            environment="MOCK",
-            provider_mode=provider_mode,
-            bind_host=bind_host,
-        )
         self.database_url = database_url
         self.store_label = store_label
         self.lease_hours = lease_hours
         self.bind_host = bind_host
         self.port = port
-        self.allow_synthetic_login = bool(allow_synthetic_login)
+        self.allow_synthetic_login = allow_synthetic_login is True
         self.control_token = control_token or secrets.token_hex(24)
         self._on_shutdown = on_shutdown
         self._lock = threading.Lock()
@@ -370,12 +324,10 @@ class PhoneAcceptanceHarness:
 
         self.store = seed.ids(seed.DEFAULT, store_label)
         other_label = "south" if store_label == "north" else "north"
-        self.other_store = seed.ids(seed.DEFAULT, other_label)
         self.actor_id = str(uuid5(seed.DEFAULT, "dev-actor"))
         self.ai_actor_id = str(seed.DEFAULT)
         self.currency = "TWD" if store_label == "north" else "JPY"
         self.scale_ref = f"iso4217-{self.currency}"
-        self.synthetic_token = "phone-staff" if self.allow_synthetic_login else None
 
         merchant = AuthenticatedContext(
             self.store["store"],
@@ -383,14 +335,8 @@ class PhoneAcceptanceHarness:
             "MERCHANT_USER",
             _THREAD_VIEW_CAPABILITIES,
         )
-        south = AuthenticatedContext(
-            self.other_store["store"],
-            {"actor_kind": "EMPLOYEE", "actor_id": self.actor_id},
-            "MERCHANT_USER",
-            _THREAD_VIEW_CAPABILITIES,
-        )
-        self.sessions = StaticSessionResolver({"phone-staff": merchant, "phone-south": south})
-        self.runtime = ThreadRuntime(
+        other = replace(merchant, tenant_id=seed.ids(seed.DEFAULT, other_label)["store"], actor=dict(merchant.actor))
+        runtime = ThreadRuntime(
             connect=self._connect,
             authorize=lambda *_: True,
             environment="MOCK",
@@ -403,8 +349,8 @@ class PhoneAcceptanceHarness:
         repository = PostgresWorkbenchRepository(self._connect, actor_id=self.actor_id)
         self.application = create_application(
             environment="MOCK",
-            sessions=self.sessions,
-            threads=self.runtime,
+            sessions=StaticSessionResolver({"phone-staff": merchant, "phone-south": other}),
+            threads=runtime,
             repository=repository,
             connector=OtaDelayedPublicationMock(),
             source_reader=lambda *_: {"price": 1800},
@@ -412,11 +358,10 @@ class PhoneAcceptanceHarness:
         )
         self.wsgi = create_same_origin_workbench_wsgi(
             application=self.application,
-            synthetic_login_token=self.synthetic_token,
+            synthetic_login_token="phone-staff" if self.allow_synthetic_login else None,
             allow_synthetic_login=self.allow_synthetic_login,
             bind_host=bind_host,
             provider_mode=provider_mode,
-            env=resolved_env,
             control_handler=self._control,
         )
         self.reset()

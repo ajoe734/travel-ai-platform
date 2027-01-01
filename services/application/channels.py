@@ -10,8 +10,13 @@ from services.voice.media import MediaPolicy
 from services.voice.service import VoiceService
 from services.voice.errors import VoiceError
 from services.billing.results import digest
-from .http import InvalidApplicationRequest
+from services.workbench.errors import WorkNotFoundError
+from . import journey
+from .booking import Booking
+from .http import InvalidApplicationRequest, _require_work_id, require_store_session
+from .refunds import Refunds
 from .runtime import identity
+from .workspace import Workspace
 
 
 class IntakeAuthority:
@@ -23,21 +28,56 @@ class IntakeAuthority:
                 and self.context.subject_kind == "MERCHANT_USER" and "workbench:write" in self.context.capabilities)
 
 
-def apply(conn, store, context, action, body, key, now):
+class OfflineWorkspace(Workspace):
+    """僅隔離據點使用同一組商家、工作與訂退來源，沒有受管對話授權。"""
+
+    def __init__(self, repository, store, url, currency):
+        super().__init__(repository, None, "MOCK")
+        self.store = store
+        self.booking = Booking.development(repository, url, store, currency)
+        self.refunds = Refunds.development(repository, url, store)
+
+    def work_trace(self, context, work_id):
+        if context.tenant_id != self.store["store"] or "journeys:offline" not in context.capabilities:
+            raise PermissionError
+        _require_work_id(work_id)
+        with self._session(context) as conn:
+            return journey.trace(conn, context.tenant_id, work_id)
+
+    def apply(self, context, work_id, action, body, key):
+        tenant, case = self.store["store"], self.store["case"]
+        if context.tenant_id != tenant:
+            raise PermissionError
+        _require_work_id(work_id)
+        with self.repository.short_tx(tenant) as conn:
+            # 重播也先核對原據點、在職權限及原案，不以舊收據作授權。
+            require_store_session(conn, context, self.repository, "MOCK", development=True)
+            if work_id != self.store["work"]:
+                raise WorkNotFoundError("非合成行程")
+            fields = {"call": set(), "end": {"session_id"}, "text": {"message"},
+                      "complain": {"message", "category", "expectation"}}
+            if action not in fields or set(body) != fields[action] or any(
+                    not isinstance(v, str) or not v.strip() or len(v) > 4000 for v in body.values()):
+                raise InvalidApplicationRequest("渠道命令內容不符")
+            *_, now = journey._open(conn, tenant, work_id, case)
+            binding, digest_value, prior = journey._request(
+                conn, tenant, context.actor["actor_id"], "dev.journey." + action, work_id, body, key)
+            if prior:
+                return prior
+            result = _receive(conn, self.store, context, action, body, key, now)
+            work_repository.append_work_event(conn, tenant_id=tenant, work_id=work_id,
+                event_type="journey." + action, schema_version="1.0", payload=result,
+                occurred_at=now.isoformat(), correlation_id=case)
+            return journey._save(conn, binding, digest_value, dict(result, work_id=work_id, case_id=case))
+
+
+def _receive(conn, store, context, action, body, key, now):
     tenant, case = store["store"], store["case"]
-    if ("journeys:offline" not in context.capabilities or context.tenant_id != tenant
-            or not conn.execute("SELECT 1 FROM tenant WHERE id=%s AND environment='TEST'", (tenant,)).fetchone()):
-        raise PermissionError
     ids = identity(store)
     subject = Subject(tenant, "DIRECT", ids.subject_id)
     resolver = PersistentIdentityResolver(conn, lambda who: ids if who == subject else None)
     if action in ("text", "call") and not resolver.current_view(subject, case):
         raise PermissionError
-    fields = {"call": set(), "end": {"session_id"}, "text": {"message"},
-              "complain": {"message", "category", "expectation"}}
-    if action not in fields or set(body) != fields[action] or any(
-            not isinstance(v, str) or not v.strip() or len(v) > 4000 for v in body.values()):
-        raise InvalidApplicationRequest("渠道命令內容不符")
     if action == "text":
         message = Message(subject, key, ids.conversation_id, "合成旅客", body["message"], case)
         raw = dict(source=body, receipt=dict(tenant_id=tenant, channel=subject.channel,
@@ -71,7 +111,4 @@ def apply(conn, store, context, action, body, key, now):
         except VoiceError as exc:
             raise InvalidApplicationRequest(exc.code) from exc
         result = dict(session_id=session["id"], status=session["status"])
-    work_repository.append_work_event(conn, tenant_id=tenant, work_id=store["work"],
-        event_type="journey." + action, schema_version="1.0", payload=result,
-        occurred_at=now.isoformat(), correlation_id=case)
-    return dict(result, work_id=store["work"], case_id=case)
+    return result

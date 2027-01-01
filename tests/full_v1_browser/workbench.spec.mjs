@@ -937,6 +937,7 @@ test('NEG-07 轉接沒有送達：查核失敗與尚未查到都不重送，真�
   for (let i = 0; i < 2; i++) {
     await redraw(page, () => press(page, 'recheck-btn'));
     await expect(app(page)).toContainText('尚未查到這次轉接的紀錄');
+    await expect(page.locator('[data-act="recheck"]')).toHaveCount(1);
     await expect(page.locator('#actions-panel button')).toHaveCount(0);
   }
   await focusIs(page, 'recheck-btn', '尚未查到');

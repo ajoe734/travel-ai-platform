@@ -3302,7 +3302,8 @@ test('PHONE-ENTRY 隔離固定埠入口、正式模式拒絕、修正前後登�
     await context.close();
     context = undefined;
 
-    const pauseStop = await phoneCli(['stop', '--port', String(port), '--state-file', stateFile], baseEnv);
+    // 建庫時的環境仍在，未帶 --drop-db 的暫停必須保留同一庫供下次登入。
+    const pauseStop = await phoneCli(['stop', '--port', String(port), '--state-file', stateFile], createEnv);
     expect(pauseStop.code, pauseStop.stderr).toBe(0);
     expect(JSON.parse(pauseStop.stdout).dropped_db).toBe(false);
 

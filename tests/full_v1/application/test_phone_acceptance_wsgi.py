@@ -13,7 +13,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
+from services.application import __main__ as application_main
 from services.application.__main__ import (
+    PhoneAcceptanceHarness,
     create_dev_application,
     create_same_origin_workbench_wsgi,
     require_non_production_environment,
@@ -21,8 +24,6 @@ from services.application.__main__ import (
 from services.application.http import Application, AuthenticatedContext, StaticSessionResolver
 from services.application.threads import ThreadRuntime, create_application
 from services.workbench.repository import PostgresWorkbenchRepository
-from services.workbench.service import WorkbenchService
-from tests.full_v1.execution.memory import InMemoryWorkbenchRepository
 
 ROOT = Path(__file__).resolve().parents[3]
 CLIENT_DIR = ROOT / "clients/full_v1"
@@ -39,11 +40,16 @@ def _mock_application(*, token: str = "phone-staff", expired: bool = False) -> t
         expires_at="2020-01-01T00:00:00Z" if expired else None,
     )
     resolver = StaticSessionResolver({token: context})
-    runtime = ThreadRuntime(lambda: None, lambda *_: True, "MOCK")
-    app = Application(
+
+    def no_io():
+        pytest.fail("工作台靜態資源與登入核對不應讀取資料庫")
+
+    app = create_application(
+        environment="MOCK",
         sessions=resolver,
-        workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()),
-        threads=runtime,
+        repository=PostgresWorkbenchRepository(no_io, actor_id=ACTOR["actor_id"]),
+        connector=OtaDelayedPublicationMock(),
+        threads=ThreadRuntime(no_io, lambda *_: True, "MOCK"),
     )
     return app, resolver
 
@@ -100,7 +106,6 @@ def test_gap2_without_injection_returns_401_and_with_test_injection_returns_200(
         allow_synthetic_login=True,
         bind_host="127.0.0.1",
         provider_mode="offline",
-        env={"FV1_PROVIDER_MODE": "offline"},
     )
     status, raw, _ = _wsgi_call(injected, "GET", "/v1/context")
     assert status == 200
@@ -108,12 +113,50 @@ def test_gap2_without_injection_returns_401_and_with_test_injection_returns_200(
     assert payload["subject_kind"] == "MERCHANT_USER"
     assert "workbench:write" in payload["capabilities"]
 
-    # 明確帶入無效憑證時仍必須拒絕，不得被合成登入覆蓋。
-    status, raw, _ = _wsgi_call(
-        injected, "GET", "/v1/context", headers={"HTTP_AUTHORIZATION": "Bearer invalid-token"}
-    )
-    assert status == 401
-    assert json.loads(raw)["code"] == "SESSION_INVALID"
+    # 明確帶入無效憑證或空值時仍必須拒絕，不得被合成登入覆蓋。
+    for authorization in ("Bearer invalid-token", ""):
+        status, raw, _ = _wsgi_call(
+            injected, "GET", "/v1/context", headers={"HTTP_AUTHORIZATION": authorization}
+        )
+        assert status == 401
+        assert json.loads(raw)["code"] == "SESSION_INVALID"
+
+
+def test_same_origin_without_login_still_requires_isolation(monkeypatch):
+    assert not hasattr(application_main, "SameOriginWorkbenchWSGI")
+    app, _ = _mock_application()
+    monkeypatch.setenv("APP_ENV", "production")
+    with pytest.raises(ValueError, match="正式模式"):
+        create_same_origin_workbench_wsgi(application=app)
+
+
+@pytest.mark.parametrize("allow", [True, False])
+def test_harness_rejects_unsafe_configuration_before_reset(monkeypatch, allow):
+    monkeypatch.setattr(PhoneAcceptanceHarness, "reset", lambda _: pytest.fail("不可先建立演練資料"))
+    monkeypatch.setenv("APP_ENV", "staging")
+    with pytest.raises(ValueError, match="正式模式"):
+        PhoneAcceptanceHarness("unused", control_token="fixture", allow_synthetic_login=allow)
+    monkeypatch.delenv("APP_ENV")
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        PhoneAcceptanceHarness("unused", control_token="fixture", allow_synthetic_login=allow, bind_host="0.0.0.0")
+
+
+@pytest.mark.parametrize("options,status", [
+    ({}, 401), ({"allow_synthetic_login": True}, 200),
+    ({"allow_synthetic_login": False}, 401), ({"allow_synthetic_login": "false"}, 401),
+])
+def test_harness_login_requires_explicit_enablement(monkeypatch, options, status):
+    monkeypatch.setattr(PhoneAcceptanceHarness, "reset", lambda _: None)
+    harness = PhoneAcceptanceHarness("unused", control_token="fixture", **options)
+    code, body, _ = _wsgi_call(harness.wsgi, "GET", "/v1/context")
+    assert code == status
+    if status == 200:
+        assert json.loads(body)["tenant_id"] == harness.store["store"]
+        code, body, _ = _wsgi_call(harness.wsgi, "GET", "/v1/context",
+                                   headers={"HTTP_AUTHORIZATION": "Bearer phone-south"})
+        assert code == 200 and json.loads(body)["tenant_id"] != harness.store["store"]
+        harness.application._sessions.revoke("phone-staff")
+        assert _wsgi_call(harness.wsgi, "GET", "/v1/context")[0] == 401
 
 
 def test_control_endpoint_never_receives_synthetic_login_header():
@@ -150,17 +193,19 @@ def test_control_endpoint_never_receives_synthetic_login_header():
         {"FV1_PROVIDER_MODE": "live"},
     ],
 )
-def test_production_env_rejects_synthetic_login_injection(env: dict[str, str]):
+def test_production_env_rejects_synthetic_login_injection(monkeypatch, env: dict[str, str]):
     app, _ = _mock_application()
-    with pytest.raises(ValueError, match="正式模式"):
+    for key, value in env.items():
+        monkeypatch.setenv(key, value)
+    with pytest.raises(ValueError, match="正式模式") as refused:
         require_non_production_environment(env, environment="MOCK", provider_mode="offline", bind_host="127.0.0.1")
+    assert not any(value in str(refused.value) for value in env.values())
     with pytest.raises(ValueError, match="正式模式"):
         create_same_origin_workbench_wsgi(
             application=app,
             client_dir=CLIENT_DIR,
             synthetic_login_token="phone-staff",
             allow_synthetic_login=True,
-            env=env,
         )
 
 
@@ -226,11 +271,8 @@ def test_production_application_and_unsafe_options_reject_synthetic_login():
     with pytest.raises(ValueError, match="ThreadRuntime"):
         create_same_origin_workbench_wsgi(application=dev_app, client_dir=CLIENT_DIR)
     # 正式 ThreadRuntime.environment 即使包在 StaticSessionResolver 也要拒絕。
-    mixed = Application(
-        sessions=StaticSessionResolver({"phone-staff": AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"}))}),
-        workbench=WorkbenchService(repository=InMemoryWorkbenchRepository()),
-        threads=replace(mock_app._threads, environment="PRODUCTION"),
-    )
+    mixed, _ = _mock_application()
+    mixed._threads = replace(mixed._threads, environment="PRODUCTION")
     with pytest.raises(ValueError, match="正式模式"):
         create_same_origin_workbench_wsgi(
             application=mixed,
@@ -241,8 +283,8 @@ def test_production_application_and_unsafe_options_reject_synthetic_login():
 
 
 def test_create_same_origin_workbench_wsgi_checks_os_environ_when_env_omitted(monkeypatch):
-    monkeypatch.setenv("ENVIRONMENT", "production")
     app, _ = _mock_application()
+    monkeypatch.setenv("ENVIRONMENT", "production")
     with pytest.raises(ValueError, match="正式模式"):
         create_same_origin_workbench_wsgi(
             application=app,

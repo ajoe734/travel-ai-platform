@@ -34,7 +34,6 @@ from services.conversations.text import (
     ReplyAuthorizationError,
     TextReplyDraft,
     TextSessionRecipientDirectory,
-    TextThreadBinding,
     apply_external_conversation_close,
     apply_text_delivery_receipt,
     create_text_reply_draft,
@@ -50,7 +49,6 @@ from tests.full_v1.contracts.test_thread_scope import BASE, BINDING, LINK, PROPO
 from tests.full_v1.conversations.test_inbound import STORED_ID, inbox_replay_cases
 from tests.full_v1.conversations.test_text_mapping import (
     ACTOR_AI,
-    ACTOR_CUSTOMER,
     ACTOR_HUMAN,
     CASE_ID,
     CORRELATION_ID,
@@ -107,7 +105,6 @@ def test_provisional_blocked_and_verified_cross_channel_keeps_same_case_work_pro
     email = _adapter("EMAIL", 203)
 
     line_subject = Subject(TENANT, line.channel_scope_id, "line-user-1")
-    web_subject_unverified = Subject(TENANT, web.channel_scope_id, "web-same-name")
     web_subject_verified = Subject(TENANT, web.channel_scope_id, "web-verified-1")
     email_subject_verified = Subject(TENANT, email.channel_scope_id, "email-verified-1")
 

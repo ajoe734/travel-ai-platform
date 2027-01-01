@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from dataclasses import replace
 from datetime import datetime
 from io import BytesIO
 from types import SimpleNamespace
+from unittest.mock import Mock
 from wsgiref.util import setup_testing_defaults
 
 import pytest
@@ -322,27 +324,149 @@ def test_dev_application_requires_database_and_wires_real_adapters():
     assert callable(target._workspace.notifications) and callable(target._workspace.mark_notification)
 
 
-def test_work_status_checks_journey_before_workbench_to_avoid_disclosing_work_id():
+def test_work_status_checks_journey_before_workbench_to_avoid_disclosing_work_id(monkeypatch):
+    from unittest.mock import Mock
     from services.workbench.errors import WorkNotFoundError
 
     wid = "11111111-1111-4111-8111-111111111111"
-    calls = []
-
-    class _RecordingWorkbench:
-        def get_work_status(self, _tenant, work_id, *, context=None):
-            calls.append("workbench")
-            raise WorkNotFoundError(f"no work {work_id} for this tenant")
-
-    def _journey(_context, _work_id, _action, _body, _key):
-        calls.append("journey")
-        raise WorkNotFoundError("查無工作")
-
-    merchant = AuthenticatedContext(TENANT, ACTOR, "MERCHANT_USER", frozenset({"workbench:read"}))
-    target = Application(sessions=StaticSessionResolver({"merchant": merchant}),
-                         workbench=_RecordingWorkbench(), journey=_journey)
-    status, error, _ = call(target, "GET", f"/v1/workbench/works/{wid}/status")
+    target = create_dev_application("unused", store_label="north")
+    check = Mock(side_effect=WorkNotFoundError("查無工作"))
+    fetch = Mock(side_effect=WorkNotFoundError(f"no work {wid} for this tenant"))
+    monkeypatch.setattr(target._workspace, "work_trace", check)
+    monkeypatch.setattr(target._workbench, "get_work_status", fetch)
+    status, error, _ = call(target, "GET", f"/v1/workbench/works/{wid}/status", token="dev-merchant")
     assert status == 404 and error["code"] == "WORK_NOT_FOUND" and error["detail"] == "查無工作"
-    assert calls == ["journey"]
+    check.assert_called_once_with(target._sessions.resolve("Bearer dev-merchant"), wid)
+    fetch.assert_not_called()
+
+
+@pytest.mark.parametrize("label", ["north", "south"])
+def test_dev_journey_returns_the_shared_trace_without_changing_work_evidence(monkeypatch, label):
+    from db.seeds.full_v1 import DEFAULT, ids
+    from services.application import journey
+
+    store = ids(DEFAULT, label)
+    target = create_dev_application("unused", store_label=label)
+    assert target._inbound_event is None
+    assert target._booking.store == target._refunds.store == target._workspace.store == store
+    conn = Mock()
+    conn.execute.return_value.fetchone.return_value = (store["store"], "MOCK")
+    transaction = Mock(return_value=nullcontext(conn))
+    monkeypatch.setattr(target._workbench._repo, "short_tx", transaction)
+    evidence = dict(work_id=store["work"], case_id=store["case"], completed=False,
+                    tasks=[{"status": "UNKNOWN"}], notifications=[{"status": "PENDING"}])
+    read_trace = Mock(return_value=dict(evidence))
+    monkeypatch.setattr(journey, "trace", read_trace)
+    path = f"/v1/journeys/{store['work']}/trace"
+    assert call(target, "GET", path, token="dev-traveler")[0] == 403
+    transaction.assert_not_called()
+    status, projection, _ = call(target, "GET", path, token="dev-merchant")
+    assert (status, projection) == (200, evidence)
+    transaction.assert_called_once_with(store["store"])
+    read_trace.assert_called_once_with(conn, store["store"], store["work"])
+    conn.execute.return_value.fetchone.return_value = (store["store"], "PRODUCTION")
+    assert call(target, "GET", path, token="dev-merchant")[0] == 403
+    read_trace.assert_called_once_with(conn, store["store"], store["work"])
+
+
+@pytest.mark.parametrize("label", ["north", "south"])
+@pytest.mark.parametrize("action,body", [
+    ("text", {"message": "請確認時間"}), ("call", {}), ("end", {"session_id": "original"}),
+    ("complain", {"message": "請聯絡我", "category": "TIME", "expectation": "確認時間"}),
+])
+def test_journey_replay_rechecks_the_offline_scope_before_reading_the_receipt(monkeypatch, label, action, body):
+    import json
+    from connectors.idempotency import request_hash
+    from db.seeds.full_v1 import DEFAULT, ids
+    from services.application import channels
+
+    target = create_dev_application("unused", store_label=label)
+    merchant = target._sessions.resolve("Bearer dev-merchant")
+    store = ids(DEFAULT, label)
+    tenant, work = store["store"], store["work"]
+    binding = tenant, merchant.actor["actor_id"], "dev.journey." + action, "original"
+    reads, saved = [], {}
+    environment = "MOCK"
+    inbox = Mock(return_value=SimpleNamespace(continuation=True, inbox_event_id="inbox-1", outcome="CREATED"))
+    voice = Mock()
+    voice.create_session.return_value = {"id": "original"}
+    voice.start_session.return_value = {"id": "original", "status": "ACTIVE"}
+    voice.disconnect_session.return_value = {"id": "original", "status": "DISCONNECTED"}
+    intake, event = Mock(return_value="complaint-1"), Mock()
+    monkeypatch.setattr(channels, "receive_inbound_message", inbox)
+    monkeypatch.setattr(channels.PersistentIdentityResolver, "current_view", lambda *_: True)
+    monkeypatch.setattr(channels, "VoiceService", lambda **_: voice)
+    monkeypatch.setattr(channels.Complaints, "intake", intake)
+    monkeypatch.setattr(channels.work_repository, "append_work_event", event)
+    result = {
+        "text": dict(status="CREATED", conversation_id=store["conversation"], inbox_id="inbox-1"),
+        "call": dict(status="ACTIVE", session_id="original"),
+        "end": dict(status="DISCONNECTED", session_id="original"),
+        "complain": dict(status="OPEN", complaint_id="complaint-1"),
+    }[action]
+    receipt = dict(result, case_id=store["case"], work_id=work)
+
+    def query(sql, args=()):
+        if "FROM tenant" in sql:
+            row = tenant, environment
+        elif "FROM store_membership" in sql:
+            assert args[:2] == (tenant, merchant.actor["actor_id"])
+            row = (1,)
+        elif "FROM work w JOIN case_record c" in sql:
+            row = store["case"], 1, 1, {}, datetime.fromisoformat(NOW)
+        elif "FROM voice_session" in sql:
+            assert args == (tenant, store["case"], body["session_id"]) and "transport='SIP_TEST'" in sql
+            row = (1,)
+        elif "pg_advisory_xact_lock" in sql:
+            row = None
+        elif "INSERT INTO idempotency_key_record" in sql:
+            assert not saved and args[:4] == binding
+            saved[binding] = (args[4], json.loads(args[5]))
+            row = None
+        else:
+            assert "FROM idempotency_key_record" in sql
+            reads.append(args)
+            row = saved.get(args)
+        return Mock(fetchone=lambda: row)
+
+    conn = SimpleNamespace(execute=query)
+    monkeypatch.setattr(target._workbench._repo, "short_tx", lambda *_: nullcontext(conn))
+    path = f"/v1/journeys/{work}/{action}"
+    request = dict(token="dev-merchant", body=body, headers={"HTTP_IDEMPOTENCY_KEY": "original"})
+    assert call(target, "POST", path, **request)[:2] == (200, receipt)
+    assert saved == {binding: (request_hash({"work_id": work, "body": body}), receipt)}
+    assert call(target, "POST", path, **request)[:2] == (200, receipt)
+    if body:
+        changed = dict(body, **{next(iter(body)): "更改內容"})
+        assert call(target, "POST", path, **dict(request, body=changed))[0] == 400
+    event.assert_called_once_with(conn, tenant_id=tenant, work_id=work, event_type="journey." + action,
+                                  schema_version="1.0", payload=result, occurred_at=NOW, correlation_id=store["case"])
+    for handler, expected in ((inbox, "text"), (voice.create_session, "call"), (voice.start_session, "call"),
+                              (voice.disconnect_session, "end"), (intake, "complain")):
+        assert handler.call_count == (1 if action == expected else 0)
+    if action == "text":
+        assert inbox.call_args.kwargs["raw_payload"]["receipt"]["source_event_id"] == "original"
+        assert inbox.call_args.kwargs["raw_payload"]["source"] == body
+    environment = "PRODUCTION"
+    wrong_environment = call(target, "POST", path, **request)[0]
+    environment = "MOCK"
+    revoked = replace(merchant, capabilities=merchant.capabilities - {"journeys:offline"})
+    target._sessions = StaticSessionResolver({"dev-merchant": revoked})
+    missing_scope = call(target, "POST", path, **request)[0]
+    assert (wrong_environment, missing_scope) == (403, 403)
+    assert reads == [binding] * (3 if body else 2)
+
+
+@pytest.mark.parametrize("development", [True, False])
+def test_invalid_identifier_is_rejected_before_querying_work(development):
+    if development:
+        target = create_dev_application("unused", store_label="north")
+    else:
+        target = app()
+        target._threads = ThreadRuntime(lambda: pytest.fail("不應查詢資料庫"), lambda *_: True, "MOCK")
+    for path in ("/v1/workbench/works/wrong/status", "/v1/journeys/wrong/trace"):
+        status, problem, _ = call(target, "GET", path, token="dev-merchant" if development else "merchant")
+        assert (status, problem["code"], problem["detail"]) == (400, "INVALID_REQUEST", "工作識別無效")
 
 
 def test_write_capability_alone_does_not_make_a_partner_an_employee():

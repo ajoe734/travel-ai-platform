@@ -209,7 +209,9 @@ TWD 的第二筆有效時間合法但業務鍵、用量、金額、幣別尺度�
 支援 `turn`（`thread_id`、`session_id`）、`publication`（`work_id`）、`booking`、`payment-lookup` 與 `refund` 五種命令，
 排程只保存關聯 ID，不保存登入憑證。撤權後停止該次操作；失聯後重新執行同一命令沿原業務鍵查回。
 
-VM 可用 `python3 -m pytest tests/full_v1/application tests/full_v1/integration -q`。
+受限 VM 可在程序內執行
+`python3 -m pytest -q tests/full_v1/application/test_single_entry_assembly.py tests/full_v1/application/test_http_entrypoint.py tests/full_v1/integration`。
+`test_phone_acceptance_cli.py` 含本機監聽測試，完整集合交由既有 CI 執行。
 完整 PG 測試使用 Repository validation 的 db-repository-tests，以 app_role、正式 migration
 及合成 provider 執行 `tests/db/full_v1_application/test_thread*.py`。不在此 VM 啟動資料庫、
 服務或瀏覽器。回復時停用受管路由和 worker，保留 inbox、outbox、租約、原交易鍵與

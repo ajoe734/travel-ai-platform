@@ -12,7 +12,7 @@ import pytest
 
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from services.application import decisions
-from services.application.__main__ import workbench_assets
+from services.application.__main__ import create_dev_application, workbench_assets
 from services.application.http import AuthenticatedContext, StaticSessionResolver, _HttpError
 from services.application.store import ReportingScope, StoreServices, build_onboarding_runtime
 from services.application.threads import ThreadRuntime, create_application
@@ -63,15 +63,31 @@ def test_create_application_rejects_dev_dependencies_in_production():
     for bad in (
         dict(sessions=StaticSessionResolver({})),
         dict(connector=OtaDelayedPublicationMock()),
-        dict(journey=object()),
-        dict(booking=object()),
-        dict(refunds=object()),
+        dict(mock_workspace=object()),
         dict(inbound_event=lambda *a: {}),
         dict(mock_traveler_authorization=lambda *a: True),
         dict(threads=ThreadRuntime(lambda: None, lambda *a: True, "MOCK", provider_allowed=lambda *a: True)),
     ):
         with pytest.raises(ValueError):
             create_application(**_prod_config(**bad))
+
+
+@pytest.mark.parametrize("conflict", ["threads", "traveler_binding", "inbound_event", "repository", "connector"])
+def test_mock_store_cannot_replace_managed_scope_or_other_tenant(conflict):
+    target = create_dev_application("unused", store_label="north")
+    other = create_dev_application("unused", store_label="south")
+    config = dict(sessions=target._sessions, repository=target._workbench._repo,
+                  connector=target._workbench._connector, threads=None, environment="MOCK",
+                  mock_workspace=target._workspace)
+    config[conflict] = {
+        "threads": ThreadRuntime(lambda: None, lambda *_: False, "MOCK"),
+        "traveler_binding": lambda *a, **kw: None,
+        "inbound_event": lambda *_: {},
+        "repository": other._workbench._repo,
+        "connector": other._workbench._connector,
+    }[conflict]
+    with pytest.raises(ValueError):
+        create_application(**config)
 
 
 def test_create_application_rejects_offline_capability_and_missing_actor_match():
