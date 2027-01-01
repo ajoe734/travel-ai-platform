@@ -68,6 +68,7 @@ def main() -> int:
             repo_root=args.repo_root,
             state_file=args.state_file,
             status_file=args.status_file,
+            cursor_file=args.report_dir / "cursor.json" if args.apply else None,
             apply=args.apply,
             record=partial(append_sweep_log, args.report_dir) if args.report_dir else None,
         )

@@ -48,7 +48,7 @@ from functools import cached_property, lru_cache
 from pathlib import Path
 from typing import Any, Callable, Iterable
 
-from common import canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
+from common import atomic_write_text, canonical_workspace_root, config_path, parse_iso_utc, utc_now, write_activity_log
 from control_plane.domain.worker_lifecycle import ACTIVE_WORKER_STATUSES
 
 RUN_DIR_PREFIX = "orch-"
@@ -1253,6 +1253,7 @@ class Sweep:
         state: dict[str, Any] | None = None,
         state_file: Path | None = None,
         status_file: Path | None = None,
+        cursor_file: Path | None = None,
         documents: Iterable[str] = (),
         open_documents: Iterable[str] = (),
         apply: bool = False,
@@ -1265,6 +1266,7 @@ class Sweep:
         self.repo_root = repo_root
         self.state_file = Path(state_file) if state_file is not None else None
         self.status_file = Path(status_file) if status_file is not None else None
+        self.cursor_file = cursor_file if apply else None
         self.apply = apply
         self.proc = proc
         self.record = record
@@ -2390,17 +2392,31 @@ class Sweep:
         # As text: rmtree hands its own argument back to `retry` unchanged.
         shutil.rmtree(str(path), onexc=retry)
 
-    def _pytest_runs(self, base: Path) -> None:
+    def _pytest_runs(self, base: Path) -> list[Path]:
         runs = sorted(
             (path for path in base.iterdir()
              if re.fullmatch(r"pytest-\d+", path.name) and path.is_dir() and not path.is_symlink()),
             key=lambda path: int(path.name.partition("-")[2]),
             reverse=True,
         )
-        for path in runs[max(1, int(self.settings["pytest_keep_runs"])):]:
-            if self._out_of_time():
-                return
-            self._guarded(path, f"{base.name}/{path.name}", float(self.settings["pytest_idle_hours"]))
+        return runs[max(1, int(self.settings["pytest_keep_runs"])):]
+
+    def _resume_at(self, entries: list[tuple[int, Path]]) -> int:
+        """游標只改變順序。每輪依實際目錄重新選取並檢查項目。"""
+        if self.cursor_file is None:
+            return 0
+        try:
+            cursor = json.loads(self.cursor_file.read_text(encoding="utf-8"))
+            if cursor["root"] != str(self.root):
+                return 0
+            name, stamp = cursor["next"], int(cursor["mtime_ns"])
+            for index, (_, path) in enumerate(entries):
+                if str(path.relative_to(self.root)) == name:
+                    return index
+            # 下一項已消失時，由同一時間位置續掃。
+            return bisect_left(entries, stamp, key=lambda entry: entry[0])
+        except (OSError, ValueError, TypeError, KeyError):
+            return 0
 
     def _guarded(self, path: Path, name: str, idle_hours: float) -> None:
         try:
@@ -2426,8 +2442,8 @@ class Sweep:
                 self._remove(self.archive_root / ".partial")  # Of a sweep that was killed.
             except OSError:
                 pass  # Archiving will fail and say why; the rest can still go.
-        # Oldest first, so a sweep that runs out of time still makes progress.
-        found: list[tuple[float, Path]] = []
+        # 首輪由最舊開始。pytest 子目錄也各有位置，避免長串保留項目擋住後面的工作。
+        found: list[tuple[int, Path]] = []
         for child in os.scandir(self.root):
             try:
                 info = child.stat(follow_symlinks=False)
@@ -2437,15 +2453,26 @@ class Sweep:
                 stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)
             ):
                 continue
-            found.append((info.st_mtime, Path(child.path)))
+            found.append((info.st_mtime_ns, Path(child.path)))
         pytest_base = f"pytest-of-{getpass.getuser()}"
-        for _mtime, path in sorted(found):
+        entries = []
+        for stamp, path in sorted(found):
+            if path.name != pytest_base:
+                entries.append((stamp, path))
+            elif path.is_dir() and not path.is_symlink():
+                entries.extend((stamp, run) for run in self._pytest_runs(path))
+        start = self._resume_at(entries)
+        for stamp, path in entries[start:] + entries[:start]:
             if self._out_of_time():
+                if self.cursor_file is not None:
+                    atomic_write_text(self.cursor_file, json.dumps({
+                        "root": str(self.root), "next": str(path.relative_to(self.root)), "mtime_ns": stamp,
+                    }))
                 break
             name = path.name
-            if name == pytest_base:
-                if path.is_dir() and not path.is_symlink():
-                    self._pytest_runs(path)
+            if path.parent != self.root:
+                if path.parent.is_dir() and not path.parent.is_symlink() and path.is_dir() and not path.is_symlink():
+                    self._guarded(path, f"{pytest_base}/{name}", float(self.settings["pytest_idle_hours"]))
                 continue
             if any(fnmatch.fnmatchcase(name, pattern) for pattern in self.settings["exclude"]):
                 self.keep("excluded")
@@ -2456,6 +2483,9 @@ class Sweep:
                     self._guarded(path, name, float(self.settings["run_dir_idle_hours"]))
             else:
                 self._guarded(path, name, float(self.settings["idle_hours"]))
+        else:
+            if self.cursor_file is not None:
+                self.cursor_file.unlink(missing_ok=True)
         return self.report()
 
     def report(self) -> dict[str, Any]:
