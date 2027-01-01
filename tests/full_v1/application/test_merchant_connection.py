@@ -11,8 +11,10 @@ from connectors.base import Connector
 from connectors.mocks.ota_delayed_publication import OtaDelayedPublicationMock
 from connectors.providers.controlled import ControlledProviderAdapter, ProviderAccount, ProviderAdapterConfig, ProviderTransport
 from connectors.types import AuthorizationState, CapabilityVerification, MerchantConsentState, OperationalAvailability
-from services.application.connection import provider_binding_evidence_ref
+from services.application.connection import connections, provider_binding_evidence_ref
 from services.application.threads import create_application
+from services.authorization.canonical_json import payload_hash
+from services.execution.policy import SENT_OPEN
 from services.ops.recovery import OperationPolicy
 from tests.full_v1.application.test_http_entrypoint import TENANT, call, managed_store as managed_store
 from tests.full_v1.application.test_merchant_settings import merchant as merchant
@@ -52,6 +54,7 @@ def connection(merchant, monkeypatch):
 
     config["threads"] = replace(config["threads"], provider_allowed=allowed)
     db.access, db.pending, db.degraded = (True, None, 1), [], None
+    db.affected, db.workbench_publications, db.workbench_queries = [], [], []
     db.evidence = {op: (checked, "proof:plain") for op in (READ, WRITE)}
     db.audit = []
     execute = db.execute
@@ -80,7 +83,13 @@ def connection(merchant, monkeypatch):
             return _FakeResult()
         if "JOIN LATERAL" in sql and "source(status)" in sql:
             assert params["tenant"] == TENANT and params["account"] == ACCOUNT
-            return _FakeResult(rows=[])
+            return _FakeResult(rows=db.affected)
+        if "execution.dispatch_started" in sql:
+            assert params["tenant"] == TENANT and params["account"] == ACCOUNT
+            assert params["channel"] == "OTA" and params["environment"] == "PRODUCTION"
+            assert set(params["statuses"]) == SENT_OPEN
+            db.workbench_queries.append((sql, dict(params)))
+            return _FakeResult(rows=db.workbench_publications)
         if "FROM channel_publication " in sql:
             assert TENANT in params and "OTA" in params
             return _FakeResult(rows=db.pending)
@@ -205,7 +214,7 @@ def test_renewal_rejects_rebinding_during_pending_check(connection, monkeypatch,
     new_document = "revised-document" if change == "document" else "internal-document"
 
     def query(sql, params=()):
-        if "FROM channel_publication " in sql:
+        if "FROM channel_publication " in sql and "execution.dispatch_started" not in sql:
             monkeypatch.setattr(db, "execute", execute)
             if change == "provider":
                 connectors[ACCOUNT] = ControlledProviderAdapter(
@@ -325,7 +334,7 @@ def test_renewal_rechecks_both_operations_and_session_after_pending_check(connec
 
     def query(sql, params=()):
         result = execute(sql, params)
-        if "FROM channel_publication " in sql:
+        if "FROM channel_publication " in sql and "execution.dispatch_started" not in sql:
             monkeypatch.setattr(db, "execute", execute)
             if change == "read_consent":
                 connector._capabilities[READ] = replace(
@@ -522,3 +531,127 @@ def test_connection_rejects_same_key_different_payload_and_unconfigured_store(co
     for action in ("pause", "renew"):
         status, problem, _ = call(bare, "POST", f"{PATH}/{action}", headers={"HTTP_IDEMPOTENCY_KEY": "k"}, body={})
         assert (status, problem["code"]) == (422, "CAPABILITY_UNAVAILABLE")
+
+
+def _workbench_row(work_id, task_id, kind, *, status="WAITING", channel="OTA", account=ACCOUNT,
+                   item_id=None, business_key=None, root_key=None, snapshot=None, digest=None):
+    version_id = str(uuid4())
+    root = root_key or f"improvement:{'a' * 64}"
+    item = item_id if item_id is not None else f"publish:{version_id}:{channel}:{account}:1"
+    snap = snapshot if snapshot is not None else {
+        "item_id": item, "operation": WRITE, "account": account, "channel": channel,
+        "resource_ref": {"tenant_id": TENANT, "id": str(uuid4())}, "resource_revision": 1,
+    }
+    expected_digest = digest if digest is not None else (payload_hash(snap) if isinstance(snap, dict) else "bad")
+    key = business_key if business_key is not None else (
+        f"{root}:{item}" if kind == "IMPROVEMENT" else f"publication.update:{work_id}:{channel.lower()}"
+    )
+    return (work_id, task_id, status, kind, snap, expected_digest, key, root)
+
+
+@pytest.mark.parametrize("kind", ["IMPROVEMENT", "SERVICE_REVISION"])
+def test_inflight_workbench_publication_blocks_renewal_until_completed_and_deduplicates(connection, kind):
+    config, db, users, _ = connection
+    target = create_application(**config)
+    before, _ = current(target)
+    assert post(target, "pause", before, key="pause") == (200, {"status": "PAUSED", "revision": 2})
+    paused, rows = current(target)
+    assert rows[WRITE]["actions"] == ["renew"]
+
+    work_id, task_id = str(uuid4()), str(uuid4())
+    db.workbench_publications = [_workbench_row(work_id, task_id, kind)]
+    blocked, rows = current(target)
+    assert blocked["version"] != paused["version"]
+    assert blocked["affected_works"] == [
+        {"work_id": work_id, "task_id": task_id, "operation": WRITE, "task_status": "WAITING", "source_status": None}
+    ]
+    assert not rows[WRITE]["actions"]
+    sql, params = db.workbench_queries[-1]
+    for fragment in (
+        "t.tenant_id=%(tenant)s",
+        "authorization_use",
+        "manifest_items",
+        "NOT (t.request_snapshot ? 'publication_id')",
+        "NOT EXISTS (SELECT FROM channel_publication",
+        "execution.dispatch_started",
+        "bound_account_id",
+        "bound_environment",
+    ):
+        assert fragment in sql
+    assert params["tenant"] == TENANT and params["account"] == ACCOUNT
+    assert params["channel"] == "OTA" and params["environment"] == "PRODUCTION"
+    assert post(target, "renew", paused, key="renew-stale")[0] == 409
+    assert post(target, "renew", blocked, key="renew-blocked")[0] == 409
+    assert db.access == (False, "MERCHANT_PAUSED", 2)
+    assert db.audit == ["PAUSE_PUBLICATION"]
+
+    # ops.affected_operations 與 _workbench_publications 回傳同一 task_id 時只列一筆。
+    db.affected = [(work_id, task_id, WRITE, "pub-key", "WAITING", "PENDING", None, None, None)]
+    deduped, rows = current(target)
+    assert len(deduped["affected_works"]) == 1
+    assert deduped["affected_works"][0]["source_status"] == "PENDING"
+    assert not rows[WRITE]["actions"]
+
+    # 跨店與撤權／降權皆拒絕。
+    orig_user = users["Bearer merchant"]
+    users["Bearer merchant"] = replace(orig_user, tenant_id=str(uuid4()))
+    assert call(target, "GET", PATH)[0] == 403
+    users["Bearer merchant"] = orig_user
+    for denied_role in ("OPERATOR", "VIEWER", None):
+        db.role = denied_role
+        if denied_role == "OPERATOR":
+            assert not current(target)[1][WRITE]["actions"]
+            assert post(target, "renew", blocked, key=f"renew-{denied_role}")[0] == 403
+        else:
+            assert call(target, "GET", PATH)[0] == 403
+            assert post(target, "renew", blocked, key=f"renew-{denied_role}")[0] == 403
+    db.role = "MANAGER"
+
+    # 完成後解除在途責任，version 更新且允許恢復一次。
+    db.workbench_publications, db.affected = [], []
+    cleared, rows = current(target)
+    assert cleared["affected_works"] == [] and cleared["version"] != blocked["version"]
+    assert rows[WRITE]["actions"] == ["renew"]
+    assert post(target, "renew", cleared, key="renew-ok") == (200, {"status": "RESUMED", "revision": 3})
+    assert post(target, "renew", cleared, key="renew-ok") == (200, {"status": "RESUMED", "revision": 3})
+    assert db.access == (True, None, 3)
+    assert db.audit == ["PAUSE_PUBLICATION", "RESUME_PUBLICATION"]
+
+
+def test_workbench_publications_ignores_tampered_rows_and_never_leaks_to_non_managing_queries(connection):
+    config, db, users, _ = connection
+    target = create_application(**config)
+    before, _ = current(target)
+    assert post(target, "pause", before, key="pause")[0] == 200
+
+    valid_work, valid_task = str(uuid4()), str(uuid4())
+    invalid_rows = [
+        _workbench_row(str(uuid4()), str(uuid4()), "IMPROVEMENT", digest="tampered-hash"),
+        _workbench_row(str(uuid4()), str(uuid4()), "IMPROVEMENT",
+                       item_id=f"publish:{uuid4()}:WEB:{ACCOUNT}:1"),
+        _workbench_row(str(uuid4()), str(uuid4()), "IMPROVEMENT",
+                       item_id=f"publish:{uuid4()}:OTA:{uuid4()}:1"),
+        _workbench_row(str(uuid4()), str(uuid4()), "IMPROVEMENT", business_key="wrong:key"),
+        _workbench_row(str(uuid4()), str(uuid4()), "SERVICE_REVISION", business_key="publication.update:other:ota"),
+        _workbench_row(str(uuid4()), str(uuid4()), "IMPROVEMENT", snapshot="not-a-dict"),
+    ]
+    db.workbench_publications = invalid_rows
+    clean, rows = current(target)
+    assert clean["affected_works"] == []
+    assert rows[WRITE]["actions"] == ["renew"]
+
+    # 非管理查詢（如 recovery.py::Publication.account 呼叫 target=ACCOUNT, for_change=False）
+    # 不得查詢也不得洩漏工作台在途發布。
+    db.workbench_publications = [_workbench_row(valid_work, valid_task, "IMPROVEMENT")]
+    db.workbench_queries.clear()
+    ctx = SimpleNamespace(tenant=TENANT, actor=users["Bearer merchant"].actor["actor_id"],
+                          role="MANAGER", conn=db, audit=Mock())
+    internal = connections(ctx, users["Bearer merchant"], target._store, target=ACCOUNT)
+    assert db.workbench_queries == []
+    assert internal["accounts"][0]["affected_works"] == []
+
+    # 管理查詢會查詢一次並列出該筆在途責任。
+    managed, rows = current(target)
+    assert len(db.workbench_queries) == 1
+    assert [w["task_id"] for w in managed["affected_works"]] == [valid_task]
+    assert not rows[WRITE]["actions"]

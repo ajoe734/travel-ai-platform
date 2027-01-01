@@ -633,3 +633,41 @@ python3 scripts/validate_repository.py
 | `52968885617/1` job `163999724209` 步驟 12（`validate`） | `tests/full_v1/voice/test_travel_gateway.py:1173`、`test_ragflow_retrieval.py:2931` | CI `9837b1b1→f4d2237` 1 失敗（競態）；本機 `18e75cd8` 與本分支皆 `3 passed` | 本機 `pytest -v ... -k test_slow_engine_returns_within_deadline_and_call_continues`（退出 0）；hosted run `52968885617/1` | 既有執行緒競態；未改動無關測試。 |
 | `52968885617/1` job `163999723636` 步驟 6（`db-repository-tests`） | `services/application/connection.py::_account`、`tests/db/full_v1_application/test_managed_operations.py:566` | CI 4 失敗（`ValueError: not enough values to unpack`）；待擴充 `write_scopes` 後修補 | 本機無 PG：`pytest tests/db/full_v1_application/test_managed_operations.py` 19 skipped（退出 0）；hosted run `52968885617/1` | 本 VM 無 PostgreSQL；待 Supervisor 擴充 `connection.py` 與 `test_merchant_connection.py` 後實修並跑 hosted CI。 |
 | 共用基準測試時鐘（`UTC > 2026-12-31T17:00:00Z`） | `tests/full_v1/application/test_http_entrypoint.py:379`、`tests/full_v1/application/test_improvement_operations.py` | 範圍內 5 失敗 → `41 passed`；範圍外 `test_merchant_{connection,rules,settings}.py` 在 `18e75cd8` 與本分支皆 23 失敗 | `pytest tests/full_v1/application/test_improvement_operations.py` 41 passed（退出 0）；`test_recovery_operations.py` 75 passed（退出 0）；`18e75cd8` 對照 23 failed, 82 passed（退出 1）；`validate_repository.py`（退出 0） | 範圍外 23 項基準失敗須於 `dev` 共用修正，否則後續 `validate` 仍會失敗。 |
+
+### PR #647 續修與同步 `origin/dev` 紀錄（#654／#651／#656）
+
+延續 `antigravity/fv1-ui-operations-dev-9`（`cbbbba6a893f4c166528c02bb35f01938f99398d`），保留上方 `9837b1b1` 審查及 `52968885617/1` 失敗紀錄。
+已正常合併最新 `origin/dev`（`db73f59972715767fcf06df127f334821e127b7a`），確認包含：
+- `#654`（`2691206b`）：統一受管商家測試登入到期與資料庫時鐘（`ManagedDateTime`／`transaction_time`）。
+- `#651`（`82ae4280`）：已推送續修提交的已審候選可依原版 CI 失敗復工。
+- `#656`（`db73f599`）：暫存清理吞吐改善與 `ci_select_tests.py` `TEMPORARY_ONLY` 雜湊同步。
+
+#### 1. `53016242990/1`（`cbbbba6a → 5dfd99f`）`validate-fast` 步驟 11 首錯與狀態
+
+- 選案器輸出 `mode: "selected"`（69 檔，兩組並行 pytest）：
+  - Group 1（`9 failed, 1689 passed, 337 warnings`）首個錯誤：`tests/full_v1/application/test_merchant_rules.py::test_session_expiry_during_authority_lookup_blocks_rule_access_and_receipts[list] - assert 401 == 403`（9 項全屬 `test_merchant_rules.py`）。
+  - Group 2（`14 failed, 2455 passed, 59 warnings`）首個錯誤：`tests/full_v1/application/test_merchant_connection.py::test_renewal_rechecks_both_operations_and_session_after_pending_check[read_consent] - assert 401 == 200`（9 項 `test_merchant_connection.py` + 5 項 `test_merchant_settings.py`）。
+  - 合計 23 項皆屬 UTC 逾 `2026-12-31T17:00:00Z` 之基準時鐘問題，合併 `#654` 後未重套任何範圍外時鐘修改即全數通過。
+- 同 run 的 `db-migration-lifecycle`（job `164158033319`）與 `db-repository-tests`（job `164158034756`）皆為 `SKIPPED`，**不得計為通過**。
+
+#### 2. 本次程式碼與測試修正
+
+- `services/application/connection.py`：保留 `18e75cd8` 既有 `provider_binding_digest`／`_evidence_ref`／`require_provider_binding` 驗證；對照草稿 `be109db4:services/application/connection.py:116-167` 新增 `_workbench_publications`，核對 tenant、`publication.update`、`ACTION`/`GROUP`、`authorization_use`、`manifest_items`、`NOT (t.request_snapshot ? 'publication_id')`、`NOT EXISTS (SELECT FROM channel_publication ...)`、`execution.dispatch_started`、`bound_account_id`、`bound_environment`、`payload_hash` 與 `IMPROVEMENT`/`SERVICE_REVISION` 業務鍵。**限定 `if managing:`** 才查詢並依 `task_id` 去重附加進 `affected_works`，避免影響非管理查詢（`recovery.py::Publication.account`）。
+- `services/application/recovery.py`：簡化 `ManagedWorkbench.run_worker_tick` 的 `no_actions` 巢狀判斷為 `routes = None`，授權與錯誤契約維持不變。
+- `tests/full_v1/application/test_improvement_operations.py`：移除 `cbbbba6a` 臨時加入的兩處 `db.today = db.today.replace(year=2090)`，完全沿用 `#654` 的 `managed_store` `ManagedDateTime` 時鐘。
+- `tests/full_v1/application/test_merchant_connection.py`：在 `if "FROM channel_publication " in sql:` 前補 `if "execution.dispatch_started" in sql:` 模擬匹配並驗證 `dict` 參數，收緊兩處模擬競態條件以排除 `execution.dispatch_started`；`db.affected` 依 `ops.affected_operations` 真實 9 欄位 tuple 模擬。新增 `test_inflight_workbench_publication_blocks_renewal_until_completed_and_deduplicates`（`IMPROVEMENT`/`SERVICE_REVISION`、在途阻擋 `renew`、去重、完成解除、同鍵重播唯一 `RESUME_PUBLICATION`、跨店與撤權拒絕 `403`）及 `test_workbench_publications_ignores_tampered_rows_and_never_leaks_to_non_managing_queries`。
+
+#### 3. 完整五項驗收與 §0.7 證據表
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 驗收 1 受管報表（四面向／期間／分母／幣別／成本／缺件） | `services/application/store.py`（`_window`、`_breakdown`、`_read_source`、`_report`）、`services/application/http.py` | 舊版 `18e75cd8` 固定 30 日且無方案比較 → 支援當地起迄期間、單批來源、缺成本、`SOURCE_FAILED` 與過期匯率分幣呈現 | `test_improvement_operations.py` + `test_recovery_operations.py` 116 passed（退出 0） | 隔離 PG `test_store_report_uses_real_payment_currency_and_missing_costs` 待同版完整 CI。 |
+| 驗收 2 改善方案交辦、原主管政策與商業決定 | `services/application/improvement.py`、`store.py`、`http.py`、`journey.py` | 舊版 `POST /v1/metrics/plan` 回 `404` → 鎖後重驗版本與原批准主管，涵蓋走 `POLICY_AUTHORIZED`，未涵蓋走既有 `DecisionRequest` 且不回傳 nonce | 同上 116 passed（退出 0）；10 模組 2,564 passed（修正 `db.affected` 9-tuple 前 2 項新測試失敗，修正後 `test_merchant_{connection,rules,settings}.py` 109 passed） | 隔離 PG 政策與商業決定流程待同版完整 CI。 |
+| 驗收 3 原工作觀察期控制與拒絕邊界 | `services/application/store.py`（`_improvement_scope`、`can_track`、`_observe`）、`http.py`、`recovery.py` | 舊版 `POST /v1/metrics/observe` 回 `404` → 提案列鎖後重驗登入、角色、原工作與追蹤授權；過期、撤權、跨店、舊版、不符原工作均拒絕 | 同上 116 passed（退出 0）；`test_improvement_operations.py` 已移除臨時 `year=2090` 沿用 `#654` | 隔離 PG 並行提案列鎖待同版完整 CI。 |
+| 驗收 4 同鍵重播、回應遺失、原操作查核與在途阻擋 `renew` | `services/application/connection.py::_workbench_publications`、`tests/full_v1/application/test_merchant_connection.py`、`recovery.py` | 修前 probe（正式 `create_application`）`GET /v1/connection` 回 `affected_works=[]`、`workbench_seen=0`、`write_actions=['renew']`；`52968885617/1` job `163999723636` 4 例在 `test_managed_operations.py:566` 失敗 → 修後 `IMPROVEMENT`/`SERVICE_REVISION` 列 1 筆並擋 `renew`、去重、完成後解除、同鍵僅一次 `RESUME_PUBLICATION`、非管理查詢零洩漏 | `test_merchant_{connection,rules,settings}.py` 109 passed（退出 0）；`test_travel_gateway.py -k test_slow_engine_returns_within_deadline_and_call_continues` 3 passed（退出 0） | 本 VM 無 PostgreSQL，4 例實庫重驗待同版完整 CI `db-repository-tests`。 |
+| 驗收 5 刪改核對、Node／靜態檢查與完整流程 | `services/application/{connection,recovery,store,improvement,http,journey}.py`、`specs/full_v1/application/README.md` | 已移除固定 30 日內聯報表路徑與臨時 `year=2090` 修補；保留 `#642` `Recovery`／`run_worker`；無範圍外檔案修改 | Node `prototype-regression.cjs` 18/18、`workbench_frontend_test.cjs` 11/11、`test_client.py` 54 passed（退出 0）；`test_managed_operations.py` 19 collected / 19 skipped（本機無 PG）；`validate_repository.py` passed（退出 0）；`git diff --check origin/dev HEAD` 通過 | 選案器同步前後比對見下方說明；待 `validate-fast` 綠燈、Claude 異家獨審及核准後同版完整 CI。 |
+
+#### 4. 選案器差異比對（`scripts/ci_select_tests.py`）
+
+- 原版（`18e75cd8..cbbbba6a`，`53016242990/1`）：變更 8 檔（`http.py`、`improvement.py`、`journey.py`、`recovery.py`、`store.py`、`README.md`、`test_managed_operations.py`、`test_improvement_operations.py`），`mode: "selected"`，選出 69 檔。
+- 同步後（`origin/dev..HEAD`）：新增 `services/application/connection.py` 與 `tests/full_v1/application/test_merchant_connection.py`（共 10 檔，全數在 `write_scopes` 內）；提交後在乾淨工作樹執行 `python3 scripts/ci_select_tests.py --base origin/dev --head HEAD`，並以 PR #647 新版 `validate-fast` 驗證。
