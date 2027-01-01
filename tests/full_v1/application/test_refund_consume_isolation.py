@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import psycopg
 import pytest
@@ -23,6 +23,7 @@ from services.aftercare.service import operation_key
 from services.application import refunds as refunds_mod
 from services.application.http import AuthenticatedContext, _HttpError
 from services.application.refunds import RefundRoute, Refunds, _Withdrawn
+from services.application.runtime import ACTOR as OFFLINE_ACTOR
 from services.application.threads import ThreadRuntime
 from services.authorization.canonical_json import payload_hash
 from services.authorization.errors import authorization_revoked
@@ -56,6 +57,20 @@ CASES = {
         "55555555-5555-4555-8555-333333333333",
     ),
 }
+
+
+def test_offline_viewer_skips_pending_and_refund_io():
+    conn = Mock()
+    conn.execute.return_value.fetchall.return_value = [("VIEWER",)]
+    repo = SimpleNamespace(
+        _actor_id=OFFLINE_ACTOR, short_tx=lambda tenant: nullcontext(conn), _connection_factory=Mock(),
+    )
+    service = Refunds.development(repo, None, {"store": TENANT})
+    service._pending = Mock(return_value=[])
+    assert service.consume(TENANT) == 0
+    assert conn.execute.call_args.args[1] == (TENANT, OFFLINE_ACTOR)
+    service._pending.assert_not_called()
+    repo._connection_factory.assert_not_called()
 
 
 def _merchant_ctx():

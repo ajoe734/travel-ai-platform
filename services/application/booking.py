@@ -808,12 +808,8 @@ class Booking:
     def dispatch(self, tenant, *, context=None):
         """只處理本入口已落帳的訂位。已送出的工作即使停止接新單仍按原鍵查核。"""
         if self.store:
-            from .http import AuthenticatedContext
-            from .runtime import EMPLOYEE
-            if tenant != self.store["store"]:
-                raise PermissionError
-            context = AuthenticatedContext(tenant, EMPLOYEE, "MERCHANT_USER",
-                frozenset({"workbench:read", "workbench:write", "journeys:offline"}))
+            from .runtime import offline_merchant
+            context = offline_merchant(self.store, tenant)
         elif (not context or context.tenant_id != tenant or context.subject_kind != "MERCHANT_USER"
               or context.actor["actor_id"] != self.repository._actor_id):
             raise PermissionError
