@@ -597,14 +597,19 @@ class SupervisorTests(ScratchCase):
         (self.proc / "1234/cwd").symlink_to(paths["busy"])
         board = {"tasks": [
             {"id": "A", "status": "review", "artifacts": [
-                *(f"docs/group-{i}/evidence" for i in range(2000 if large else 10)),
                 f"附件在 {paths['open']}/file。", "link/file",
             ]},
             {"id": "B", "status": "done", "next": str(paths["closed"])},
         ]}
+        board["tasks"].extend(
+            {"id": f"T-{i}", "status": "review" if i % 10 == 0 else "done",
+             "artifacts": [f"docs/group-{i}/evidence"], "summary": "offline test. " * 94}
+            for i in range(2000 if large else 10)
+        )
         state = {"leases": {str(paths["lease"]): {}}}
         status_text = json.dumps(board, indent=2)
         if large:
+            self.assertLessEqual(len(status_text), 3_000_000)
             status_text = status_text.ljust(3_000_000)
         state_text = json.dumps(state)
         status_file = self.repo / "ai-status.json"
@@ -674,6 +679,64 @@ runpy.run_path(sys.argv[0], run_name="__main__")
         (self.repo / "ai-status.json").write_text("{}")
         self.assertEqual(run("--apply"), "old")
         self.assertFalse(first.exists())
+
+    def test_unchanged_inputs_are_parsed_once_but_retargeted_alias_is_live(self) -> None:
+        target = self.entry("target")
+        os.utime(target, (1, 1))
+        for name in ("unused-1", "unused-2"):
+            self.entry(name)
+        link = self.repo / "evidence"
+        link.symlink_to(self.repo)
+        board = self.repo / "ai-status.json"
+        board.write_text(json.dumps({"tasks": [{"id": "live", "next": "evidence/file"}]}))
+        state = self.repo / ".orchestrator/state.json"
+        self.offset = 30 * 3600.0
+        with mock.patch.object(scratch.json, "loads", wraps=json.loads) as loads, \
+                mock.patch.object(scratch, "_reference_tokens", wraps=scratch._reference_tokens) as tokenize:
+            sweep = scratch.Sweep(
+                scratch.scratch_cleanup_settings(self.config), repo_root=self.repo,
+                status_file=board, state_file=state, proc=self.proc, apply=True,
+            )
+            process_texts = sweep._process_texts
+            def scan():
+                if scan_count.call_count == 2:
+                    link.unlink()
+                    link.symlink_to(target)
+                return process_texts()
+
+            with mock.patch.object(sweep, "_process_texts", side_effect=scan) as scan_count:
+                report = sweep.run()
+            self.assertEqual(loads.call_count, 2)
+            groups = [call.args[0] for call in tokenize.call_args_list]
+            self.assertEqual(len(groups), len(set(groups)))
+        self.assertTrue(target.exists())
+        self.assertEqual(report["kept"], {"open_task": 1})
+        self.assertEqual(report["removed"], 2)
+        self.assertEqual(report["errors"], [])
+
+    def test_cursor_resumes_inside_pytest_base_and_ignores_untrusted_paths(self) -> None:
+        base = f"pytest-of-{getpass.getuser()}"
+        oldest, kept, latest = [self.entry(f"{base}/pytest-{n}") for n in (1, 2, 3)]
+        cursor = self.repo / "cursor.json"
+        outside = self.repo / "outside"
+        outside.mkdir()
+        cursor.write_text(json.dumps({"root": str(self.root), "next": str(outside), "mtime_ns": 0}))
+        settings = scratch.scratch_cleanup_settings(self.config)
+        settings["pytest_keep_runs"] = 1
+        self.offset = 30 * 3600.0
+        for expected in (kept, oldest):
+            sweep = scratch.Sweep(settings, repo_root=self.repo, state={}, proc=self.proc, apply=True,
+                                  cursor_file=cursor, open_documents=(str(kept),))
+            consider = sweep.consider
+            def expire(path, *args):
+                self.assertEqual(path, expected)
+                consider(path, *args)
+                sweep.deadline = 0
+
+            with mock.patch.object(sweep, "consider", side_effect=expire):
+                self.assertTrue(sweep.run()["truncated"])
+        self.assertFalse(oldest.exists())
+        self.assertTrue(kept.exists() and latest.exists() and outside.exists())
 
     def test_unconfigured_supervisor_never_sweeps(self) -> None:
         state: dict = {}
@@ -1004,6 +1067,36 @@ def test_later(shared):
             self.assertEqual(good.parent.exists(), not apply)
             self.assertEqual(draft.read_text(), "temp output")
         self.assertTrue((other.parent.parent / "pytest-current").samefile(other.parent))
+
+    def test_mixed_worker_rechecks_parent_claim_and_live_pytest_lock(self) -> None:
+        run, state = self._ended_run("mixed-guard")
+        good = self._make_pytest_case_dir(run, "test_ok", pytest_num=1)
+        self._init_fixture_repo(good / "repo")
+        self.assertIsNotNone(scratch.write_pytest_fixture_git_provenance(good.parent))
+        self._init_fixture_repo(run / "private", untracked=True)
+        lock = good.parent / ".lock"
+        lock.write_text(str(os.getpid()))
+        self.assertEqual(self.sweep(hours=7, state=state)["removed"], 0)
+        self.assertTrue(good.exists())
+        lock.unlink()
+        state_file = self.repo / ".orchestrator/state.json"
+        state_file.write_text(json.dumps(state))
+        sweep = scratch.Sweep(
+            scratch.scratch_cleanup_settings(self.config), repo_root=self.repo, state=state,
+            state_file=state_file, apply=True, proc=self.proc,
+        )
+        process_texts = sweep._process_texts
+        def activate():
+            if scan.call_count == 2:
+                state_file.write_text(json.dumps({"workers": {"mixed-guard": {"status": "running"}}}))
+            return process_texts()
+
+        with mock.patch.object(sweep, "_process_texts", side_effect=activate) as scan:
+            report = sweep.run()
+        self.assertEqual(report["removed"], 0, report)
+        self.assertEqual(report["kept"]["active_run"], 1)
+        self.assertTrue(good.exists())
+        self.assertEqual(report["errors"], [])
 
     def test_top_level_pytest_run_with_self_created_repo_is_removed_after_pytest_idle_hours(self) -> None:
         pytest_base = f"pytest-of-{getpass.getuser()}"
