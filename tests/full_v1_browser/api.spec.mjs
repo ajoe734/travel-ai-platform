@@ -1242,6 +1242,12 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).toContainText('LINE · 第 1 版');
   const lineStarted = await latestJson(sent, 'GET', '/v1/onboarding');
   expect(lineStarted.channel).toBe('LINE');
+  await expect(app(page)).toContainText('此渠道沒有可核對的文件來源識別');
+  await expect(page.locator('#onboard-RECONCILE_SOURCE-0, #onboard-WITHDRAW_SOURCE-0')).toHaveCount(0);
+  const unbound = await apiCall(page, 'POST', '/v1/onboarding/commands', snap1, {
+    action: 'REPLAY_SOURCE', channel: 'LINE', expected_revision: 1, args: { source_id: host.source, revision: 1 },
+  }, randomUUID());
+  expect(unbound).toMatchObject({ status: 422, json: { code: 'CAPABILITY_UNAVAILABLE' } });
   for (const field of ['faq', 'equipment', 'certification', 'table_availability', 'seller']) {
     expect(lineStarted.work).toContain(field);
   }
@@ -1451,6 +1457,7 @@ async function merchantDocuments({ open, signIn, touch, input, press, check, lat
   const replay = await latestJson(sent, 'POST', path);
   expect(replay.source.index_change.measurement.measured).toEqual(missing);
   expect((await host.facts()).measured[1]).toEqual(missing);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   if (!touch) {
     await page.setViewportSize({ width: 320, height: 568 });
     await page.locator('#onboard-REPLAY_SOURCE-0').press('Tab');
@@ -1484,6 +1491,9 @@ async function merchantDocuments({ open, signIn, touch, input, press, check, lat
   const final = await latestJson(sent, 'GET', '/v1/onboarding');
   expect(final.revision).toBe(1);
   expect(final.answers).toEqual([]);
+  expect((await latestJson(sent, 'POST', path)).source).toMatchObject({
+    ...target, index_state: 'DELETED', index_change: { status: 'UNCHANGED', retryable: false },
+  });
   await test.info().attach('source-event-320.png', {
     body: await page.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png',
   });

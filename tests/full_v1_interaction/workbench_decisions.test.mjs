@@ -4209,6 +4209,28 @@ async function documentControls() {
   await missing.click('recheck');
   assert.match(missing.html(), /來源識別（source_id）與整數修訂號（revision）/);
   assert.doesNotMatch(missing.html(), /onboard-RECONCILE_SOURCE|onboard-WITHDRAW_SOURCE|onboard-REPLAY_SOURCE/);
+  const conflict = await openDocuments();
+  const answer = conflict.data.answers[0];
+  const other = { ...answer.sources[0], ref: crypto.randomUUID(), version: 8 };
+  Object.assign(answer, { state: 'CLARIFY', value: null, sources: [answer.sources[0], other] });
+  await conflict.click('recheck');
+  assert.match(conflict.html(), /來源衝突，待核對/);
+  conflict.srv.addRoute(onboardingPath, () => json(sourceReceipt()));
+  await conflict.click('onboard', 'REPLAY_SOURCE-1');
+  assert.deepEqual(JSON.parse(onboardingPosts(conflict)[0].body).args, { source_id: other.ref, revision: 8 });
+  assert.match(conflict.html(), /操作結果未知/);
+  assert.doesNotMatch(conflict.html(), /已量測/);
+  other.version++;
+  await conflict.click('recheck');
+  assert.match(conflict.html(), /無法從最新狀態判定上次操作是否生效/);
+  assert.doesNotMatch(conflict.html(), /check-source-btn|resend-store-btn/);
+  assert.equal(onboardingPosts(conflict).length, 1);
+  const stale = await openDocuments();
+  stale.srv.addRoute(onboardingPath, () => json(sourceReceipt('DELETED')));
+  stale.input('withdraw-reason-0', '下架');
+  await stale.click('onboard', 'WITHDRAW_SOURCE-0');
+  assert.match(stale.html(), /最新來源與收據不符/);
+  assert.doesNotMatch(stale.html(), /已撤回，平台已記錄刪除|onboard-WITHDRAW_SOURCE/);
 }
 
 test('讀取失敗與缺少授權分開，依渠道呈現文件能力，責任衝突須主動指定來源', async () => {

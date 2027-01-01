@@ -1649,6 +1649,7 @@ async function documentContract() {
     { tenant_id: 'B' }, { channel: 'WEB' }, { index_change: { ...event, status: 'INCOMPLETE' } },
     { index_change: { ...event, measurement: { ...event.measurement, run_id: event.measurement.run_id + 'x' } } },
     { index_change: { ...event, measurement: { ...event.measurement, token: '不可顯示' } } },
+    { index_change: { ...event, measurement: { ...event.measurement, errors: ['TimeoutError'] } } },
     { index_change: { ...event, measurement: { ...event.measurement, incomplete: event.measurement.measured } } },
   ]) {
     result = { revision: 3, source: { ...source, ...patch } };
@@ -1658,6 +1659,7 @@ async function documentContract() {
   for (const update of [
     data => data.revision++, data => data.answers = [], data => data.answers[0].sources[0].version++,
     data => data.sources[0].state = 'MISSING_AUTHORIZATION', data => data.answers[0].sources[0].kind = 'WEB',
+    data => data.answers[0].sources[0].channel = 'WEB', data => data.answers[0].channel = 'WEB',
     data => data.answers[0].sources.push({ ...data.answers[0].sources[0], version: 8 }),
   ]) {
     view = documentFixture();
@@ -1673,8 +1675,77 @@ async function documentContract() {
   assert.equal(requests.some(([, method]) => method === 'POST'), false);
 }
 
+async function documentSelection() {
+  const ui = new Interaction();
+  const route = { group: 'onboarding', query: { channel: 'LINE' } };
+  const withdrawal = { action: 'WITHDRAW_SOURCE', channel: 'LINE', expected_revision: 3,
+    args: { ...documentRef, reason: '停止使用' } };
+  const choices = { A: 'a'.repeat(32), B: 'b'.repeat(32) };
+  const posts = [], wait = deferred();
+  let tenant = 'A', selection = 1, allowed = true, withheld = false, pause = false;
+  const client = application(async (path, { method, body, headers }) => {
+    if (path === '/v1/context') {
+      if (method === 'POST') {
+        tenant = JSON.parse(body).selection_id === choices.A ? 'A' : 'B';
+        selection++;
+      }
+      const other = tenant === 'A' ? 'B' : 'A';
+      return response({ ...onboardingManager, tenant_id: tenant, login_ref: 'e'.repeat(32),
+        ...(allowed ? {} : { capabilities: ['workbench:read'] }),
+        store_label: tenant, store_snapshot: String(selection).repeat(64),
+        store_choices: [{ tenant_id: other, label: other, selection_id: choices[other] }] });
+    }
+    assert.equal(headers['X-Store-Snapshot'], String(selection).repeat(64));
+    if (path === '/v1/workbench/home') return response({ items: [] });
+    if (method === 'GET') {
+      if (pause) await wait.promise;
+      const view = documentFixture();
+      if (withheld || tenant !== 'A') Object.assign(view, { sources: [], answers: [] });
+      view.scope = { tenant_id: tenant, merchant_id: tenant };
+      return response(view);
+    }
+    posts.push(JSON.parse(body));
+    if (!withheld) {
+      withheld = true;
+      throw new Error('撤回回應遺失');
+    }
+    return response(sourceReceipt('DELETED', 'UNCHANGED'));
+  });
+  await ui.connect(client, 'merchant');
+  await ui.open(route);
+  pause = true;
+  const beforePost = ui.submit(ui.state.token, 'onboard', withdrawal);
+  ui.logout();
+  wait.resolve();
+  await beforePost;
+  assert.deepEqual(posts, []);
+  pause = false;
+  await ui.connect(client, 'merchant');
+  await ui.open(route);
+  await ui.submit(ui.state.token, 'onboard', withdrawal);
+  await ui.refresh();
+  assert.ok(ui.state.canCheckSource);
+  await ui.switchStore(client, choices.B);
+  await ui.open(route);
+  assert.deepEqual(ui.state.data.documentTargets, []);
+  assert.equal(ui.state.pending, undefined);
+  await ui.switchStore(client, choices.A);
+  allowed = false;
+  await ui.recheckContext();
+  await ui.open(route);
+  assert.doesNotMatch(JSON.stringify(ui.state), new RegExp(documentRef.source_id));
+  await assert.rejects(ui.checkSource(ui.state.token), { code: 'STALE_FORM' });
+  allowed = true;
+  await ui.recheckContext();
+  await ui.open(route);
+  await ui.checkSource(ui.state.token);
+  assert.equal(ui.state.receipt.source.index_state, 'DELETED');
+  assert.deepEqual(posts, [withdrawal, { ...withdrawal, action: 'REPLAY_SOURCE', args: documentRef }]);
+}
+
 test('導入收據驗遞增版與 detail，文件收據驗原版、來源、渠道及分項量測，拒絕跨店和敏感欄位', async () => {
   await documentContract();
+  await documentSelection();
   for (const badReceipt of [
     { revision: 9, detail: {} }, { revision: 4 }, { revision: 4, detail: {}, source: {} },
     { revision: 4, detail: {}, question_bank_refresh: [sourceReceipt().source, {}] },
