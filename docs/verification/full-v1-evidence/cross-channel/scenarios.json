@@ -31,7 +31,8 @@
     ],
     "cases": [
       "tests/db/full_v1_acceptance/test_cross_channel_owner_fencing.py::test_voice_ai_reply_and_mutation_fenced_after_text_human_claim",
-      "tests/db/full_v1_conversations/test_text_channels_pg.py::test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg"
+      "tests/db/full_v1_conversations/test_text_channels_pg.py::test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg[DELIVERED]",
+      "tests/db/full_v1_conversations/test_text_channels_pg.py::test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg[FAILED]"
     ]
   },
   {

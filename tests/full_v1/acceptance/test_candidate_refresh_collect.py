@@ -1,10 +1,12 @@
 """VOICE-E2E-TRAVEL-01-DEV-69：指定完整 SHA 的 72 列收證 collect 流程回歸測試。
 
 全為離線合成日誌、暫存 Git repository（實跑 git show + AST 比對）與既有預演收據驗證，
-不使用網路、資料庫或真實外部供應商。
+不使用網路、資料庫或真實外部供應商。情境清單另以 pytest --collect-only 核對，
+只收集不執行，須先安裝 db/requirements.txt，收集不到即失敗，不略過。
 """
 import hashlib
 import json
+import os
 import subprocess
 import sys
 from collections import defaultdict
@@ -27,6 +29,73 @@ DEV_BASELINE_SHA = "a4ef2b2bacd9196437f546ce1ab361eee94d44e3"
 TEMPLATE_541_SHA = "541bb21d7ce5d81001b1071ba74e2a5a0144d1ca"
 REHEARSAL_DIR = ROOT / "docs/verification/full-v1-evidence/candidate-refresh/rehearsal-a4ef2b2b"
 
+# 十二組情境的預期完整 nodeid。這份不由 scenarios.json 產生，清單或測試改名、改參數時須人工核對後同步。
+HUMAN_CLAIM_CASE = (
+    "tests/db/full_v1_conversations/test_text_channels_pg.py::"
+    "test_text_human_claim_blocks_late_ai_and_return_rereads_case_and_retry_only_delivers_pg"
+)
+HUMAN_CLAIM_DELIVERED = f"{HUMAN_CLAIM_CASE}[DELIVERED]"
+HUMAN_CLAIM_FAILED = f"{HUMAN_CLAIM_CASE}[FAILED]"
+EXPECTED_SCENARIOS = {
+    1: [
+        "tests/db/full_v1_acceptance/test_cross_channel_identity_continuation.py::test_line_then_verified_phone_continues_same_case_without_reask",
+        "tests/db/full_v1_acceptance/test_cross_channel_quote_consistency.py::test_phone_quote_reads_back_on_line_with_same_version_amount_expiry_and_citation",
+        "tests/db/full_v1_application/test_thread_http.py::test_signed_line_voice_line_quote_and_delivery",
+    ],
+    2: [
+        "tests/db/full_v1_acceptance/test_cross_channel_quote_consistency.py::test_line_date_change_invalidates_phone_proposal_and_requotes_without_second_order",
+        "tests/db/full_v1_voice/test_booking_confirmation.py::test_phone_to_customer_consent[True]",
+    ],
+    3: [
+        "tests/db/full_v1_acceptance/test_cross_channel_owner_fencing.py::test_voice_ai_reply_and_mutation_fenced_after_text_human_claim",
+        HUMAN_CLAIM_DELIVERED,
+        HUMAN_CLAIM_FAILED,
+    ],
+    4: [
+        "tests/db/full_v1_application/test_thread_http.py::test_voice_reschedule_timeout_then_line_worker[disconnect]",
+        "tests/db/full_v1_acceptance/test_cross_channel_owner_fencing.py::test_voice_accepted_booking_rereads_via_text_without_duplicate_booking",
+        "tests/db/full_v1_aftercare/test_thread_tools_pg.py::test_agent_aftercare_restart[CRASH-REFUND]",
+        "tests/db/full_v1_voice/test_travel_gateway_pg.py::test_voice_submission_then_line_lookup_reads_same_receipt",
+    ],
+    5: [
+        "tests/db/full_v1_application/test_thread_http.py::test_line_voice_http_replay_takeover",
+        "tests/db/full_v1_conversations/test_inbound_receipt.py::test_shared_projection_orders_late_voice_and_quarantines_changed_capture",
+        "tests/db/full_v1_conversations/test_text_channels_pg.py::test_signed_text_webhook_ingress_replay_conflict_wrong_account_and_attachment_pg",
+    ],
+    6: [
+        "tests/db/full_v1_acceptance/test_cross_channel_owner_fencing.py::test_concurrent_line_and_voice_changes_commit_once_and_reject_old_revision",
+        "tests/db/full_v1_voice/test_booking_confirmation.py::test_correction_first",
+    ],
+    7: [
+        "tests/db/full_v1_acceptance/test_cross_channel_identity_continuation.py::test_matching_contact_without_verification_blocks_merge_and_order_disclosure",
+    ],
+    8: [
+        "tests/db/full_v1_acceptance/test_cross_channel_human_takeover.py::test_connected_human_replies_on_same_thread_while_ai_stays_silent",
+        "tests/db/full_v1_acceptance/test_cross_channel_human_takeover.py::test_ai_resumes_only_after_rereading_human_messages_sources_and_open_work",
+        "tests/db/full_v1_acceptance/test_transfer_attempt_http.py::test_transfer_after_handback[CONNECTED]",
+        "tests/db/full_v1_acceptance/test_gateway_handback_atomicity.py::test_repaired_reads_single_resume_and_repeated_handback_no_effect",
+    ],
+    9: [
+        "tests/db/full_v1_acceptance/test_transcript_audio_access.py::test_workbench_audio_access_matrix",
+        "tests/db/full_v1_acceptance/test_transcript_audio_access.py::test_workbench_audio_access_cross_tenant_and_denied_permission_leak_nothing",
+        "tests/db/full_v1_acceptance/test_transcript_audio_access.py::test_shared_audio_revocation_blocks_both_transcripts_and_distinct_audio_remains_independent",
+    ],
+    10: [
+        "tests/full_v1/acceptance/test_cross_channel_knowledge.py::test_line_and_voice_keep_channel_scope_and_share_verified_source_version_and_citation",
+        "tests/db/full_v1_acceptance/test_cross_channel_tenant_isolation.py::test_expired_and_withdrawn_documents_are_absent_from_both_channels",
+        "tests/full_v1/acceptance/test_cross_channel_knowledge.py::test_revocation_during_query_removes_citations_without_a_second_retrieval",
+    ],
+    11: [
+        "tests/db/full_v1_acceptance/test_cross_channel_knowledge_outage.py::test_ragflow_timeout_keeps_price_and_booking_available",
+        "tests/full_v1/acceptance/test_cross_channel_knowledge.py::test_live_transaction_question_skips_retrieval_and_keeps_designated_source_route",
+    ],
+    12: [
+        "tests/db/full_v1_acceptance/test_cross_channel_tenant_isolation.py::test_cross_tenant_actor_reads_zero_identity_thread_and_dataset",
+        "tests/full_v1/acceptance/test_cross_channel_knowledge.py::test_cross_tenant_chunk_is_not_projected_as_a_citation",
+    ],
+}
+SCENARIO_CASES = [case for cases in EXPECTED_SCENARIOS.values() for case in cases]
+
 
 def _make_raw_ci_log(sha, lines, *, include_checkout=True):
     header = []
@@ -43,14 +112,13 @@ def _make_raw_ci_log(sha, lines, *, include_checkout=True):
 
 def _template_and_scenarios():
     template_rows = json.loads(evidence.DEFAULT_TEMPLATE.read_text(encoding="utf-8"))
-    scenarios = json.loads(evidence.DEFAULT_SCENARIOS.read_text(encoding="utf-8"))
     unit_cases = [r["case"] for r in template_rows if r["receipt"] == "unit.json"]
     db_cases = [r["case"] for r in template_rows if r["receipt"] == "db.json"]
-    scenario_cases = list(dict.fromkeys(c for entry in scenarios for c in entry["cases"]))
-    for case in scenario_cases:
+    # 日誌只取固定預期，不從受測清單反造，否則清單列了不存在的案例也會通過。
+    for case in SCENARIO_CASES:
         if case not in unit_cases and case not in db_cases:
             db_cases.append(case)
-    return template_rows, unit_cases, db_cases, scenario_cases
+    return template_rows, unit_cases, db_cases
 
 
 def _git_in(repo, *args):
@@ -180,7 +248,7 @@ def _run_audit(sha, manifest_path):
 
 
 def test_collect_builds_72_row_receipts_and_keeps_external_pending_strict(tmp_path):
-    template_rows, unit_cases, db_cases, scenario_cases = _template_and_scenarios()
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
     repo, template_path, source_sha, target_sha = _make_template_git_repo(tmp_path, template_rows)
 
     unit_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in unit_cases])
@@ -223,7 +291,7 @@ def test_collect_builds_72_row_receipts_and_keeps_external_pending_strict(tmp_pa
     assert [entry["id"] for entry in summary["observed_not_reused"]] == [
         "V1-AT-047", "V1-AT-059", "V1-AT-060",
     ]
-    assert summary["scenario_cases_checked"] == len(scenario_cases)
+    assert summary["scenario_cases_checked"] == 32
     assert summary["scenario_failures"] == []
 
     rows_by_id = {r["id"]: r for r in json.loads((out_dir / "rows.json").read_text(encoding="utf-8"))}
@@ -245,12 +313,103 @@ def test_collect_builds_72_row_receipts_and_keeps_external_pending_strict(tmp_pa
     assert [gap["id"] for gap in report["gaps"]] == ["V1-AT-047", "V1-AT-059", "V1-AT-060"]
 
 
+def test_scenario_manifest_matches_fixed_and_actually_collected_nodeids():
+    """清單須逐案等於固定預期，且每案都是 pytest 現在實際收集到的完整 nodeid。"""
+    scenarios = json.loads(evidence.DEFAULT_SCENARIOS.read_text(encoding="utf-8"))
+    assert [entry["scenario"] for entry in scenarios] == list(range(1, 13))
+    assert {entry["scenario"]: entry["cases"] for entry in scenarios} == EXPECTED_SCENARIOS
+    assert len(SCENARIO_CASES) == len(set(SCENARIO_CASES)) == 32
+
+    env = {key: value for key, value in os.environ.items() if key != "PYTEST_ADDOPTS"}
+    files = sorted({case.split("::", 1)[0] for case in SCENARIO_CASES})
+    proc = subprocess.run(
+        [sys.executable, "-m", "pytest", "--collect-only", "-q", "-p", "no:cacheprovider", *files],
+        cwd=ROOT, env=env, capture_output=True, text=True,
+    )
+    assert proc.returncode == 0, proc.stdout[-2000:] + proc.stderr[-2000:]
+    collected = [line for line in proc.stdout.splitlines() if "::" in line]
+    assert {case: collected.count(case) for case in SCENARIO_CASES} == dict.fromkeys(SCENARIO_CASES, 1)
+    # 這個函式只有兩種渠道結果，兩種都要列入。未帶參數的舊名稱收集不到。
+    assert sorted(case for case in collected if case.split("[", 1)[0] == HUMAN_CLAIM_CASE) == [
+        HUMAN_CLAIM_DELIVERED, HUMAN_CLAIM_FAILED,
+    ]
+
+
+def _collect_scenarios(tmp_path, *, replaced=None, extra_unit=(), scenarios=None):
+    """其餘案例都通過，只把 replaced 內的案例換成指定結果行，回傳正式入口的 summary。"""
+    _, unit_cases, db_cases = _template_and_scenarios()
+    replaced = replaced or {}
+    logs = []
+    for name, cases, extra in (("validate", unit_cases, extra_unit), ("db", db_cases, ())):
+        lines = [line for case in cases for line in replaced.get(case, [f"{case} PASSED [ 50%]"])]
+        logs.append(tmp_path / f"{name}.log")
+        logs[-1].write_bytes(_make_raw_ci_log(SYNTHETIC_SHA, [*lines, *extra]))
+    args = [
+        "--sha", SYNTHETIC_SHA,
+        "--unit-log", str(logs[0]), "--db-log", str(logs[1]),
+        "--run-id", "9008", "--run-attempt", "1",
+        "--unit-job", "801", "--db-job", "802",
+        "--output-dir", str(tmp_path / "out"),
+    ]
+    if scenarios is not None:
+        path = tmp_path / "scenarios.json"
+        path.write_text(json.dumps(scenarios), encoding="utf-8")
+        args += ["--scenarios", str(path)]
+    proc = _run_collect(args)
+    assert proc.returncode == 1, proc.stderr
+    return json.loads(proc.stdout)
+
+
+@pytest.mark.parametrize("tails", [
+    [],
+    ["FAILED [ 50%]"],
+    ["ERROR [ 50%]"],
+    ["SKIPPED (synthetic reason) [ 50%]"],
+    ["PASSED [ 50%]", "PASSED [ 51%]"],
+    ["PASSED [ 50%]", "FAILED [ 51%]"],
+], ids=["missing", "failed", "error", "skipped", "duplicate", "conflict"])
+@pytest.mark.parametrize("targets", [
+    [HUMAN_CLAIM_DELIVERED], [HUMAN_CLAIM_FAILED], SCENARIO_CASES,
+], ids=["delivered", "failed_channel", "every_case"])
+def test_scenario_failures_locate_each_abnormal_case(tmp_path, targets, tails):
+    """只改一個參數案例時，另一個通過也不能抵銷。三十二案同時異常時逐案列出。"""
+    summary = _collect_scenarios(
+        tmp_path, replaced={case: [f"{case} {tail}" for tail in tails] for case in targets})
+    assert summary["scenario_cases_checked"] == 32
+    assert summary["scenario_failures"] == [
+        {"case": case, "outcomes": [tail.split()[0] for tail in tails]} for case in targets
+    ]
+
+
+@pytest.mark.parametrize("case", [HUMAN_CLAIM_DELIVERED, HUMAN_CLAIM_FAILED], ids=["delivered", "failed_channel"])
+def test_scenario_failures_report_duplicate_across_jobs(tmp_path, case):
+    summary = _collect_scenarios(tmp_path, extra_unit=[f"{case} PASSED [ 99%]"])
+    assert summary["scenario_failures"] == [{"case": case, "outcomes": ["PASSED", "PASSED"]}]
+
+
+def test_unparameterized_result_never_stands_in_for_either_variant(tmp_path):
+    summary = _collect_scenarios(tmp_path, replaced={
+        HUMAN_CLAIM_DELIVERED: [f"{HUMAN_CLAIM_CASE} PASSED [ 50%]"], HUMAN_CLAIM_FAILED: [],
+    })
+    assert summary["scenario_failures"] == [
+        {"case": HUMAN_CLAIM_DELIVERED, "outcomes": []}, {"case": HUMAN_CLAIM_FAILED, "outcomes": []},
+    ]
+
+
+def test_unparameterized_manifest_entry_is_reported_even_when_both_variants_pass(tmp_path):
+    """重現 DEV-72 記錄的現況：清單仍列舊名稱，日誌只有兩個參數案例的通過結果。"""
+    current = [case for case in SCENARIO_CASES if case not in (HUMAN_CLAIM_DELIVERED, HUMAN_CLAIM_FAILED)]
+    summary = _collect_scenarios(tmp_path, scenarios=[{"cases": [HUMAN_CLAIM_CASE, *current]}])
+    assert summary["scenario_cases_checked"] == 31
+    assert summary["scenario_failures"] == [{"case": HUMAN_CLAIM_CASE, "outcomes": []}]
+
+
 @pytest.mark.parametrize("log_sha,include_checkout", [
     (OTHER_SHA, True),
     (SYNTHETIC_SHA, False),
 ])
 def test_collect_rejects_wrong_or_missing_checkout_sha(tmp_path, log_sha, include_checkout):
-    _, unit_cases, db_cases, _ = _template_and_scenarios()
+    _, unit_cases, db_cases = _template_and_scenarios()
     unit_log = tmp_path / "validate.log"
     db_log = tmp_path / "db.log"
     unit_log.write_bytes(_make_raw_ci_log(log_sha, [f"{c} PASSED" for c in unit_cases],
@@ -275,7 +434,7 @@ def test_collect_rejects_wrong_or_missing_checkout_sha(tmp_path, log_sha, includ
 
 def test_collect_preserves_failures_and_never_reuses_observed_for_non_passed(tmp_path):
     """直接重現退修案例：V1-AT-004 改為 FAILED 時不得沿用模板成功觀察。"""
-    template_rows, unit_cases, db_cases, _ = _template_and_scenarios()
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
     repo, template_path, _, target_sha = _make_template_git_repo(tmp_path, template_rows)
     template_by_id = {r["id"]: r for r in template_rows}
     failed_case = template_by_id["V1-AT-004"]["case"]
@@ -370,7 +529,7 @@ def test_collect_preserves_failures_and_never_reuses_observed_for_non_passed(tmp
 
 def test_collect_clears_observed_when_case_ast_changes(tmp_path):
     """主案例函式 AST 變更時，即使執行 PASSED 也不得沿用模板 observed。"""
-    template_rows, unit_cases, db_cases, _ = _template_and_scenarios()
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
     changed_row = next(r for r in template_rows if r["id"] == "V1-AT-058")
     repo, template_path, _, target_sha = _make_template_git_repo(
         tmp_path, template_rows, mutate_case=changed_row["case"]
@@ -420,7 +579,7 @@ def test_collect_clears_observed_when_case_ast_changes(tmp_path):
 
 def test_collect_clears_observed_when_target_sha_is_uncomparable(tmp_path):
     """目標 SHA 不在 git 歷史中時，所有列列為 uncomparable 且不得沿用 observed。"""
-    template_rows, unit_cases, db_cases, _ = _template_and_scenarios()
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
     repo, template_path, _, _ = _make_template_git_repo(tmp_path, template_rows)
 
     unit_log = tmp_path / "validate.log"
@@ -464,7 +623,7 @@ def test_collect_clears_observed_when_target_sha_is_uncomparable(tmp_path):
 
 def test_collect_clears_observed_when_single_case_function_is_missing(tmp_path):
     """目標提交刪除／更名單一函式時，該列進入 uncomparable 並清空 observed，其餘正常通過。"""
-    template_rows, unit_cases, db_cases, _ = _template_and_scenarios()
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
     missing_row = next(r for r in template_rows if r["id"] == "V1-AT-002")
     repo, template_path, _, target_sha = _make_template_git_repo(
         tmp_path, template_rows, delete_case=missing_row["case"]
@@ -508,7 +667,7 @@ def test_collect_clears_observed_when_single_case_function_is_missing(tmp_path):
 
 
 def test_collect_rejects_invalid_sha_and_duplicate_job_ids(tmp_path):
-    _, unit_cases, db_cases, _ = _template_and_scenarios()
+    _, unit_cases, db_cases = _template_and_scenarios()
     unit_log = tmp_path / "validate.log"
     db_log = tmp_path / "db.log"
     unit_log.write_bytes(_make_raw_ci_log(SYNTHETIC_SHA, [f"{c} PASSED" for c in unit_cases]))
