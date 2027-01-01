@@ -68,8 +68,10 @@ Python 3.12.3 使用 `/tmp/fv1dataenv/bin/python -m pytest -q tests/full_v1/onbo
 `dev@c34c9741`、[受管應用組裝](../application/README.md)及[既有題庫契約](../source_context/question-bank.md)。
 沿用導入版本、來源同步紀錄與 `scope_event`，沒有新增資料表或變更正式驗收門檻。
 
-部署端將 `Onboarding(connectors, question_bank=bank, ingestion_connector_for=resolve)` 交給
-`create_application(..., onboarding=...)`。導入服務自行建立不可變的
+部署端以 `managed_onboarding(connectors, QuestionBankProviders(...))` 建立導入服務，交給
+`create_application(..., onboarding=...)`。部署端只提供模型用戶端與名稱、核准原文讀取器、憑證解析、檢索傳輸與能力，
+以及來源連接器。`QuestionAuthor`、`EvidenceJudge` 與 `RegisteredRetrieval` 由產品組裝，RAGFlow 位址與憑證參照取自
+當次據點的登記。出題與盲標使用同一個模型名稱時拒絕組裝。導入服務自行建立不可變的
 `SourceIngestionDispatcher`，由現有 `StoreServices` 在組裝及每次命令核對協作器身分。
 `OnboardingQuestionBank` 接受核准原文讀取器、獨立的出題與盲標，以及依
 `(session, scope, bank_scope)` 建立的 `retrieval_factory` 或 `observe_factory`，兩者擇一。
