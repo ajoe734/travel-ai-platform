@@ -133,5 +133,7 @@ python3 -m pytest tests/full_v1/acceptance/test_historical_scenario_receipts.py 
 python3 scripts/validate_repository.py
 ```
 
+- **離線結果：** 兩支測試 165 通過（新增 126、既有 39），沒有略過，`validate_repository.py` 通過。`test_candidate_refresh_collect.py` 需要 `db/requirements.txt`，沒有 `psycopg` 的環境會有 1 案收集失敗。
+- **舊版重現：** 在隔離副本換回 `370cf894` 的兩頁，本頁命令以 `[DELIVERED]` 的 `KeyError` 失敗。把新命令的合併改回覆蓋，四個跨 job 重複負例都失敗。
 - **未執行的遠端查核：** 本次沒有重新下載三個 run 的原始日誌。`867d35bb` 與 `541bb21` 頁內的原始雜湊核對要求照舊，測試只以合成日誌確認 `867d35bb` 的命令會拒絕雜湊不符。
 - **接回原卡：** 接回 `VOICE-E2E-TRAVEL-01` 的 `release_matrix` 歷史證據核對。這只修復歷史覆核，不改變任何外部驗收狀態。
