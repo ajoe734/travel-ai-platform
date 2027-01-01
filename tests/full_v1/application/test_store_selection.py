@@ -414,3 +414,83 @@ def test_document_recheck_keeps_original_store_selection(merchant, stores, monke
     fresh = _command(current, "RECONCILE_SOURCE")
     assert call(target, "POST", WRITE, headers=snapshot(latest), body=fresh)[0] == 200
     assert h.observed
+
+
+def test_switch_back_between_header_check_and_store_command_requires_new_request(merchant, stores, monkeypatch):
+    config, db, _ = merchant
+    app = create_application(**config, member_login=login)
+    first = context(app)
+    before = call(app, "GET", "/v1/settings", headers=snapshot(first))[1]
+    change = dict(expected_version=before["version"], member=MEMBER, change="VIEWER")
+    read = app._body
+
+    def switch_during_read(environ):
+        result = read(environ)
+        if "change" in result:
+            status, second = choose(app, first)
+            assert status == 200 and choose(app, second)[0] == 200
+        return result
+
+    monkeypatch.setattr(app, "_body", switch_during_read)
+    headers = dict(snapshot(first), HTTP_IDEMPOTENCY_KEY="stale-selection")
+    assert call(app, "POST", "/v1/settings/permissions", headers=headers, body=change)[0] == 403
+    assert not db.events and not db.keys
+
+
+@pytest.mark.parametrize("group", ["metrics", "support"])
+def test_operations_reject_changed_selection_after_snapshot_validation(stores, monkeypatch, group):
+    target = stores.target
+    first = context(target)
+    check = target._check_snapshot
+
+    def just_before_dispatch(user, supplied):
+        original = check(user, supplied)
+        with monkeypatch.context() as scoped:
+            scoped.setattr(target, "_check_snapshot", check)
+            status, other = choose(target, first)
+            assert status == 200 and choose(target, other)[0] == 200
+        return original
+
+    monkeypatch.setattr(target, "_check_snapshot", just_before_dispatch)
+    assert call(target, "GET", "/v1/" + group, headers=snapshot(first))[0] == 403
+
+
+@pytest.mark.parametrize("change", ["unchanged", "switch", "expiry"])
+def test_publication_rechecks_selection_and_login_after_tick_grant(stores, monkeypatch, change):
+    from contextlib import nullcontext
+    from unittest.mock import Mock
+
+    db = stores.db
+    first = context(stores.target)
+    work = str(uuid4())
+    deadline = db.today + timedelta(seconds=1)
+    stores.users["Bearer merchant"] = replace(stores.users["Bearer merchant"], expires_at=deadline.isoformat())
+    authorized = []
+
+    def grant(conn, user, source, action):
+        assert conn is db and source == work and action == "publication.tick"
+        authorized.append(source)
+        if change == "switch":
+            status, other = choose(stores.target, first)
+            assert status == 200 and choose(stores.target, other)[0] == 200
+        if change == "expiry":
+            db.today = deadline
+        return True
+
+    monkeypatch.setattr(stores.config["repository"], "short_tx", lambda tenant: nullcontext(db))
+    app = create_application(**dict(stores.config, threads=replace(stores.config["threads"], authorize=grant)))
+    tick = Mock(return_value={"id": work})
+    monkeypatch.setattr(app._workbench, "run_worker_tick", tick)
+
+    def run():
+        return app.run_worker("Bearer merchant", "publication", store_snapshot=first["store_snapshot"], work_id=work)
+
+    if change == "unchanged":
+        assert run() == {"id": work}
+        tick.assert_called_once()
+        assert tick.call_args.kwargs["context"].store_revision == stores.directory.scope.revision
+    else:
+        with pytest.raises(PermissionError):
+            run()
+        tick.assert_not_called()
+    assert authorized == [work]

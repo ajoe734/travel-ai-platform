@@ -3,9 +3,10 @@ import { onboardingReceipt, onboardingView } from './onboarding.mjs';
 import {
   ATTACHMENT_MEDIA_KINDS, ATTACHMENT_PURPOSES, TRAVELER_MESSAGE_ACTIONS, check, complaintAction,
   DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, TERM_ACTIONS, currentQuote, fields, identifier, instant, object,
-  scheduleCommands, storeChange, storeChangeAllowed, text,
+  scheduleCommands, storeChange, storeChangeAllowed, supportSession, text,
   travelerMessageAction, validate,
 } from './forms.mjs';
+import { improvementDecision, improvementResults, metricsView, planReceipt, reportPeriod, supportView, trackable } from './operations.mjs';
 
 const segment = value => {
   check(text(value) && !['.', '..'].includes(value) && !/[/?#\\]/.test(value), 'id');
@@ -353,14 +354,18 @@ function travelerWork(context, id, value) {
 // 只有這種會話能成為轉接目標，與 services/application/threads.py 的 transfer 相同。
 export const transferable = sessions => (sessions || []).filter(s => s.raw_status === 'ACTIVE' && s.channel_type === 'VOICE');
 
-// 只呈現同店、同工作且仍待決定的服務改版。GET 只有可核對的摘要，不能用來提交。
+// 只呈現同店、同工作且仍待決定的服務改版或營運改善。GET 只有可核對的摘要，不能用來提交。
 export function revisionCard(context, id, data) {
   const ref = data?.waiting_decision?.decision_ref;
   const card = data?.decision_card;
-  if (data?.work_type === 'SERVICE_REVISION' && data.status === 'WAITING_DECISION' &&
+  if (data?.status === 'WAITING_DECISION' &&
       ref?.tenant_id === context.tenant_id && text(ref.id) && ref.id === card?.decision_id &&
-      card.status === 'PENDING' && card.decision_type === 'SERVICE_REVISION_APPROVAL' &&
-      card.display_payload?.work_id?.id === id && card.display_payload.work_id.tenant_id === context.tenant_id) return card;
+      card.status === 'PENDING' && card.display_payload?.work_id?.id === id &&
+      card.display_payload.work_id.tenant_id === context.tenant_id) {
+    if (data.work_type === 'SERVICE_REVISION' && card.decision_type === 'SERVICE_REVISION_APPROVAL') return card;
+    if (data.work_type === 'IMPROVEMENT' && data.can_review_improvement === true &&
+        improvementDecision(context, data, card)) return card;
+  }
 }
 
 // 目前狀態與登入者可以提出的 Thread 操作，對照 services/conversations/ownership.py 的 transition_lease()
@@ -394,8 +399,8 @@ function verifiedStore(context) {
 
 // fetchSession 必須固定在一次已驗證登入與店家。每次請求綁定發起操作的快照，晚到請求不能改用他店快照。
 export function application(fetchSession, domains = {}) {
-  // 旅客動作與商家受管功能（含導入）只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
-  const domainFor = group => ['traveler', 'travelerWork', 'travelerContent', 'settings', 'connection', 'rules', 'onboarding'].includes(group)
+  // 旅客動作、支援單次查閱與商家受管功能（含導入）只由本次登入的受管服務授權，不能用注入的假 adapter 覆寫。
+  const domainFor = group => ['traveler', 'travelerWork', 'travelerContent', 'settings', 'connection', 'rules', 'onboarding', 'metrics', 'support'].includes(group)
     ? undefined : domains[group];
   async function send(path, body, headers = {}, { signal, verify, audio } = {}) {
     const activeSignal = signal || AbortSignal.timeout(15_000);
@@ -437,6 +442,10 @@ export function application(fetchSession, domains = {}) {
     async read(context, route, { signal, verify = false } = {}) {
       const request = scoped(context);
       const { group, id, query = {} } = route;
+      if (supportSession(context)) {
+        check(group === 'support' && id === undefined && !Object.keys(query).length, 'CAPABILITY_UNAVAILABLE');
+        return { data: {}, actions: ['inspect'] };
+      }
       if (group === 'workspace') {
         const canVerify = context.subject_kind === 'TRAVELER' &&
           context.capabilities.includes('traveler:contact:verify');
@@ -544,18 +553,22 @@ export function application(fetchSession, domains = {}) {
           if (group === 'rules') return rulesView(context, result, canWrite);
           return group === 'settings' ? memberSettings(context, result, canWrite) : channelConnections(result, canWrite);
         }
-        case 'support':
-        case 'metrics':
-          check(!page.size, 'UNSUPPORTED_FILTER');
-          data = await request(group);
-          break;
+        case 'support': {
+          check(availableView(context, group), 'CAPABILITY_UNAVAILABLE');
+          check(id === undefined && (!page.size || (page.size === 1 && identifier(query.task_id) &&
+            text(route.workId) && text(route.operation))), 'UNSUPPORTED_FILTER');
+          return supportView(context, route, await request(page.size ? 'support?' + page : 'support'));
+        }
+        case 'metrics': {
+          check(availableView(context, group), 'CAPABILITY_UNAVAILABLE');
+          check(id === undefined && (!page.size || reportPeriod(query)), 'UNSUPPORTED_FILTER');
+          return metricsView(context, query, await request(page.size ? 'metrics?' + page : 'metrics'));
+        }
         case 'quote':
         case 'package':
         case 'conversation':
         case 'voice':
         case 'aftercare':
-        case 'outcomes':
-        case 'plan':
           data = await request('journeys/' + segment(id) + '/trace');
           check(data.work_id === id && text(data.case_id) && text(data.work_status), 'INVALID_RESPONSE');
           if (group === 'voice') {
@@ -638,6 +651,11 @@ export function application(fetchSession, domains = {}) {
           check(data?.work_id === id && text(data.status) &&
             (data.tenant_id === undefined || data.tenant_id === context.tenant_id), 'INVALID_RESPONSE');
           if (route.caseId) check(data.case_id === route.caseId && data.work_type === 'SERVICE_REVISION', 'INVALID_RESPONSE');
+          if (route.source === 'metrics') check(data.work_type === 'IMPROVEMENT', 'INVALID_RESPONSE');
+          if (data.work_type === 'IMPROVEMENT') {
+            data = { ...data, improvements: improvementResults(context, data),
+              decision_card: canWrite ? revisionCard(context, id, data) : undefined };
+          }
           checkProgress(context, id, data);
           if ('complaints' in data) {
             const claim = Array.isArray(data.complaints) && data.complaints.length === 1 &&
@@ -647,6 +665,8 @@ export function application(fetchSession, domains = {}) {
           if (!canWrite) break;
           actions = ['take-over', 'return-to-ai'];
           actions.push(...(data.complaints?.[0]?.available_actions ?? []));
+          if (data.work_type === 'IMPROVEMENT' && data.can_track === true &&
+              data.improvements.some(trackable)) actions.push('observe');
           if (data.stop_requested === true) break;
           if (!['COMPLETED', 'CANCELLED', 'FAILED'].includes(data.status) &&
               Array.isArray(data.available_actions) && data.available_actions.includes('stop')) actions.push('stop');
@@ -661,8 +681,8 @@ export function application(fetchSession, domains = {}) {
               Date.parse(card.expires_at) > Date.now() && Array.isArray(card.options) && card.options.length &&
               card.options.every(o => text(o?.option_id) && text(o.description)) &&
               new Set(card.options.map(o => o.option_id)).size === card.options.length &&
-              text(card.display_payload.content) && text(card.display_payload.customer_impact) &&
-              text(card.display_payload.price?.amount_minor_units)) actions.push('request-decision');
+              (data.work_type === 'IMPROVEMENT' || (text(card.display_payload.content) && text(card.display_payload.customer_impact) &&
+              text(card.display_payload.price?.amount_minor_units)))) actions.push('request-decision');
           break;
         }
         case 'onboarding': {
@@ -690,13 +710,22 @@ export function application(fetchSession, domains = {}) {
       const { action, body, key } = route.group === 'onboarding' ? structuredClone(command) : command;
       const domain = domainFor(route.group);
       const travelerRoute = ['traveler', 'travelerWork'].includes(route.group) ||
-        (route.group === 'workspace' && action === 'verify');
+        (route.group === 'workspace' && action === 'verify') ||
+        (route.group === 'support' && action === 'inspect');
       if (!travelerRoute) requireAccess(context, 'MERCHANT_USER', 'workbench:write');
       if (domain && !(route.group === 'workspace' && action === 'verify')) return domain.command(route, command);
       // 唯讀核對動作（lease-evidence／transfer-evidence／takeover-evidence）不經過 Interaction.submit()，沒有
       // Idempotency-Key 可帶（本身不是會寫入或觸發操作的命令，不需要去重）；key 為 falsy 時
       // 不送出這個標頭，不送出字面 "undefined"。
       const headers = key ? { 'Idempotency-Key': key } : {};
+      if (route.group === 'support' && action === 'inspect') {
+        check(supportSession(context), 'CAPABILITY_UNAVAILABLE');
+        validate(route.group, action, body);
+        const result = await request('support/inspect', { approval_id: body.approval_id });
+        check((result.tenant_id === undefined || result.tenant_id === context.tenant_id) &&
+          text(result.channel) && instant(result.checked_at), 'INVALID_RESPONSE');
+        return fields(result, ['channel', 'checked_at']);
+      }
       if (route.group === 'workspace' && action === 'verify') {
         requireAccess(context, 'TRAVELER', 'traveler:contact:verify');
         validate(route.group, action, body);
@@ -723,6 +752,14 @@ export function application(fetchSession, domains = {}) {
         requireAccess(context, 'MERCHANT_USER', 'workbench:read');
         check(availableView(context, route.group) && text(key), 'CAPABILITY_UNAVAILABLE');
         validate(route.group, action, body);
+        if (route.group === 'support') {
+          check(identifier(body.task_id) && body.task_id === route.query?.task_id && text(route.workId) &&
+            text(route.operation), 'INVALID_TASK');
+          const result = await request('support/' + action, body, headers);
+          const { data } = supportView(context, route, result);
+          check(Number.isSafeInteger(data.revision) && data.revision >= body.expected_revision, 'INVALID_TASK');
+          return fields(data, ['task_id', 'work_id', 'status', 'revision']);
+        }
         let payload = body;
         if (route.group === 'rules' && action === 'save') {
           check(text(approval?.nonce) && approval.rule === body.rule &&
@@ -731,6 +768,7 @@ export function application(fetchSession, domains = {}) {
           headers['X-Approval-Nonce'] = approval.nonce;
         }
         const result = await request(route.group + '/' + action, payload, headers);
+        if (route.group === 'metrics') return planReceipt(context, result);
         if (route.group === 'rules') {
           check(result.rule === body.rule, 'INVALID_RULE');
           if (action === 'preview') {
@@ -852,6 +890,17 @@ export function application(fetchSession, domains = {}) {
         return fields(result, ['work_id', 'consent_status', 'status']);
       }
       if (route.group === 'traveler') throw { code: 'CAPABILITY_UNAVAILABLE' };
+      if (route.group === 'work' && action === 'observe') {
+        validate('work', action, body);
+        check(text(key) && body.work_id === route.id, 'INVALID_OBSERVATION');
+        const receipt = await request('metrics/observe', body, headers);
+        check((receipt.tenant_id === undefined || receipt.tenant_id === context.tenant_id) &&
+          receipt.work_id === body.work_id && receipt.proposal_id === body.proposal_id &&
+          receipt.revision === body.expected_revision && receipt.control === body.control &&
+          receipt.sequence === body.sequence + 1 && (body.control !== 'EXTEND' || receipt.end === body.end),
+        'INVALID_RESPONSE');
+        return fields(receipt, ['work_id', 'proposal_id', 'revision', 'control', 'sequence', 'end', 'replayed']);
+      }
       if (['quote', 'voice', 'conversation', 'aftercare'].includes(route.group) &&
           ['inquire', 'book', 'text', 'call', 'end', 'complain', 'refund'].includes(action)) {
         return request('journeys/' + segment(route.id) + '/' + action, body, headers);

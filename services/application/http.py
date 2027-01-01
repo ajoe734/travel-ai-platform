@@ -998,6 +998,10 @@ class Application:
                     require_store_session(conn, context, self._store.repository, self._store.environment, write=True)
                     if self._threads.authorize(conn, context, work_id, "publication.tick") is not True:
                         raise PermissionError
+                    if context.expires_at is not None:
+                        store_session_time(conn, context)
+                if selected is not None:
+                    self._check_snapshot(context, store_snapshot)
                 return self._workbench.run_worker_tick(tenant, work_id, self._clock(), context=context, refresh=refresh)
             if operation == "refund" and self._refunds is not None and self._refunds.store is None:
                 return self._refunds.consume(tenant, context=context)

@@ -1,8 +1,9 @@
 import {
   canHandleComplaint, canMarkNotification, canReopen, check, complaintAction, currentQuote,
-  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, groups, object, scheduleCommands, storeChange, storeChangeAllowed, text,
-  travelerMessageAction, validate,
+  DOCUMENT_ACTIONS, DOCUMENT_NOT_SUBMITTED, groups, object, scheduleCommands, storeChange, storeChangeAllowed,
+  supportSession, text, travelerMessageAction, validate,
 } from './forms.mjs';
+import { improvementDecision, reportPeriod, trackable } from './operations.mjs';
 
 const copy = structuredClone;
 const sourceAttempt = pending => pending?.action === 'onboard' && DOCUMENT_ACTIONS.includes(pending.body.action);
@@ -21,7 +22,7 @@ export const isWorkLease = action => ['take-over', 'return-to-ai'].includes(acti
 const sessionError = error => [401, 403].includes(error.status) ||
   ['SESSION_INVALID', 'SCOPE_DENIED'].includes(error.code);
 const scoped = new Set(['conversation', 'voice', 'traveler', 'quote', 'package', 'aftercare',
-  'work', 'decision', 'plan', 'outcomes',
+  'work', 'decision',
   'notifications', 'link', 'travelerWork', 'thread', 'threadAudio', 'threadCitations', 'threadReceipts']);
 const list = values => Array.isArray(values) && values.length && values.every(text);
 function decisionInfo(value) {
@@ -128,11 +129,20 @@ function decisionReconciliation(data) {
 // 只顯示讀回的狀態，不推論上次變動出自誰。序號沒變時保留原請求，禁止重送。
 function workReconciliation(pending, data) {
   // 原決定已離開待決定狀態，僅解除重送攔阻。是否生效仍看回讀的工作與證據。
-  if (pending.action === 'submit' && data?.work_type === 'SERVICE_REVISION' &&
+  if (pending.action === 'submit' && ['SERVICE_REVISION', 'IMPROVEMENT'].includes(data?.work_type) &&
       ['RUNNING', 'WAITING_EXTERNAL', 'VERIFYING', 'PARTIAL', 'COMPLETED', 'FAILED', 'CANCELLED'].includes(data.status)) {
     return 'RESOLVED';
   }
   if (pending.action === 'stop' && data?.stop_requested === true) return 'RESOLVED';
+  if (pending.action === 'observe') {
+    const row = data.improvements?.find(item => item.id === pending.body.proposal_id);
+    if (row && (row.revision > pending.body.expected_revision ||
+        (row.revision === pending.body.expected_revision &&
+          (row.observation.plan?.sequence > pending.body.sequence || row.observation.state === 'RECORDED')))) {
+      return 'RESOLVED';
+    }
+    return;
+  }
   if (pending.action !== 'schedule') return;
   const { task_id, expected_sequence } = pending.body;
   const task = data?.publication_tasks?.find(t => t.task_id === task_id);
@@ -167,7 +177,8 @@ function projection(group, result, context) {
   if (group === 'voice' && ['READY', 'PARTIAL'].includes(view_state)) {
     check(list([data.status_text, data.requirement_text, data.result_text]), 'MISSING_TEXT');
   }
-  const writable = context.subject_kind === 'TRAVELER' || context.capabilities.includes('workbench:write');
+  const writable = context.subject_kind === 'TRAVELER' || context.capabilities.includes('workbench:write') ||
+    (group === 'support' && supportSession(context));
   return { phase: view_state, data, version, actions: writable ? actions : [] };
 }
 
@@ -247,12 +258,13 @@ export class Interaction {
     }
     // 已送出的操作可能在登出後才成立。只留同一身分原鍵查核需要的欄位，
     // 不跨登入保留交代原文、訊息、素材、停止原因或一次性批准。
-    for (const [resource, { action, key, body, version }] of this.#pending) {
+    for (const [resource, { action, key, body, version, acceptedRevision }] of this.#pending) {
       if (!applies(resource)) continue;
       const fields = { transfer: ['session_id'], claim: ['expected_epoch'], release: ['expected_epoch'],
         schedule: ['task_id', 'command', 'expected_sequence', 'if_match_version'],
         'mark-read': ['notification_id', 'if_match_version'], snooze: ['notification_id', 'if_match_version'],
         human: ['expected_epoch'], verify: ['challenge_id'], reopen: ['complaint_id', 'expected_revision'],
+        observe: ['proposal_id', 'expected_revision', 'sequence'],
         'follow-up': ['complaint_id', 'expected_revision'], resolve: ['complaint_id', 'expected_revision'],
         accept: ['quote'] };
       const retained = Object.fromEntries((fields[action] ?? []).filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
@@ -264,6 +276,7 @@ export class Interaction {
         retained.expected_lease = { thread_id, attempt_id, owner_epoch };
       }
       this.#pending.set(resource, { action, key, body: retained, unknown: true,
+        ...(acceptedRevision !== undefined && { acceptedRevision }),
         ...(version !== undefined && { version }) });
     }
   }
@@ -282,7 +295,7 @@ export class Interaction {
   }
 
   #activate(api, owner, context) {
-    check(text(context.tenant_id) && ['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) &&
+    check(text(context.tenant_id) && (['MERCHANT_USER', 'TRAVELER', 'PARTNER'].includes(context.subject_kind) || supportSession(context)) &&
       Array.isArray(context.capabilities), 'INVALID_CONTEXT');
     const identity = JSON.stringify([owner, context.tenant_id, context.subject_kind, context.actor_id]);
     this.#session = { api, owner, context, identity };
@@ -300,7 +313,7 @@ export class Interaction {
       const context = copy(await api.context());
       if (token !== this.#serial) return;
       this.#activate(api, owner, context);
-      await this.open({ group: 'workspace' });
+      await this.open({ group: supportSession(context) ? 'support' : 'workspace' });
     } catch (error) {
       if (token === this.#serial) this.#fail(error);
     }
@@ -533,6 +546,13 @@ export class Interaction {
     }
   }
 
+  // 補送及查核回覆已帶有原操作版本。後續 GET 追上這一版前，不能再用舊失敗紀錄補送。
+  #acceptReceipt(resource, pending, receipt) {
+    if (['reconcile', 'resend'].includes(pending.action)) {
+      this.#pending.set(resource, { ...pending, unknown: true, acceptedRevision: receipt.revision });
+    } else this.#pending.delete(resource);
+  }
+
   // 真人決定再送結果不明的轉接、個人註記或併入 Work。鍵與內容都取自原請求。只有成功才解除：
   // 被拒可能正是因為原請求已經成立，因此任何失敗都維持結果不明，由呼叫端以原鍵查核。
   async resend(token) {
@@ -560,8 +580,11 @@ export class Interaction {
     try {
       const receipt = copy(await api.command(context, copy(route), { action, body, version, key }));
       check(object(receipt), 'INVALID_RESPONSE');
-      if (context === this.#session?.context && this.#pending.get(resource) === pending) this.#pending.delete(resource);
+      if (context === this.#session?.context && this.#pending.get(resource) === pending) {
+        this.#acceptReceipt(resource, pending, receipt);
+      }
       if (current !== this.#serial) return;
+      if (action === 'plan') this.#retainPlanDrafts(data, body.option_id);
       ++this.#serial;
       this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };
       return this.#serial;
@@ -593,7 +616,14 @@ export class Interaction {
     const token = ++this.#serial;
     const { api, context } = this.#session;
     this.#approval = undefined;
+    // 交辦已受理後，清單可能還沒跟上。只在同店報表頁保留收據，查到原工作後下次讀取即清除。
+    const priorState = this.#state;
+    const refreshReport = priorState.route?.group === 'metrics' && route.group === 'metrics';
+    const receipt = refreshReport &&
+      priorState.receipt && !priorState.data?.improvements.some(row => row.work_id === priorState.receipt.work_id)
+      ? priorState.receipt : undefined;
     this.#state = { phase: 'LOADING', route, actions: [] };
+    if (receipt) this.#state.receipt = receipt;
     try {
       const result = copy(await api.read(context, copy(route)));
       if (token !== this.#serial) return;
@@ -605,6 +635,14 @@ export class Interaction {
       const view = projection(route.group, result, context);
       if (result.confirmation) this.#approval = result.confirmation;
       this.#state = { route, focus, ...view };
+      if (route.group === 'metrics') {
+        this.#retainPlanDrafts(view.actions.includes('plan') && view.data);
+        if (receipt) {
+          this.#state.receipt = receipt;
+          // 保留同版方案的草稿，待清單查到原工作才能再交辦。
+          if (!view.data.improvements.some(row => row.work_id === receipt.work_id)) view.data.can_plan = false;
+        }
+      }
       if (route.group === 'travelerWork' && view.data?.refund_preview) {
         // 同意途中失聯只讀回原行程。尚未查明前，禁止再取得同一試算的確認憑證。
         const preview = view.data.refund_preview;
@@ -626,6 +664,11 @@ export class Interaction {
       }
       let pending = this.#pending.get(resource);
       if (pending?.unknown) {
+        if (route.group === 'support' && pending.acceptedRevision !== undefined) {
+          check(view.data?.revision >= pending.acceptedRevision, 'STALE_TASK');
+          this.#pending.delete(resource);
+          return;
+        }
         if (route.group === 'workspace' && pending.action === 'verify' &&
             context.subject_kind === 'TRAVELER' && context.capabilities.includes('traveler:work:read')) {
           this.#pending.delete(resource);
@@ -718,7 +761,7 @@ export class Interaction {
           }
         }
         // 補件已齊或同一工作已有決定時，下一步是由商家主動核對，不能重送原補件或建立第二份決定。
-        if (route.group === 'work' && view.data?.work_type === 'SERVICE_REVISION' &&
+        if (route.group === 'work' && ['SERVICE_REVISION', 'IMPROVEMENT'].includes(view.data?.work_type) &&
             view.actions.includes('request-decision') && (pending.action === 'input' ||
               (pending.action === 'request-decision' && view.data.status === 'WAITING_DECISION'))) {
           this.#pending.delete(resource);
@@ -757,6 +800,14 @@ export class Interaction {
     } catch (error) {
       if (token === this.#serial || (context === this.#session?.context && sessionError(error))) {
         this.#fail(error);
+        if (receipt && this.#state.phase === 'ERROR') this.#state.receipt = receipt;
+        if (refreshReport && this.#state.phase === 'ERROR') {
+          const previous = priorState.data ?? priorState.lastReport;
+          if (previous) {
+            const { start, end, timezone, as_of } = previous;
+            this.#state.lastReport = { start, end, timezone, as_of };
+          }
+        }
       }
     }
   }
@@ -767,6 +818,7 @@ export class Interaction {
     const scope = [this.#session.identity, route.group, route.id];
     if (route.group === 'traveler') scope.push(route.query?.purpose ?? 'booking');
     if (route.group === 'onboarding') scope.push(route.query?.channel ?? 'DIRECT');
+    if (route.group === 'support') scope.push(route.query?.task_id, route.workId, route.operation);
     return JSON.stringify(scope);
   }
 
@@ -782,8 +834,19 @@ export class Interaction {
     return JSON.stringify([this.resourceKey(), action, route.draftId, binding]);
   }
 
+  // 同一頁可比較多個方案，只清除已交辦、換版或不再有權交辦的目標。
+  #retainPlanDrafts(data, submitted) {
+    const key = this.#draftKey('plan');
+    const draft = this.#drafts.get(key);
+    if (!draft) return;
+    const goals = data && draft.fields.goals?.filter(goal => goal.option_id !== submitted &&
+      storeChangeAllowed('metrics', data, 'plan', goal));
+    if (goals?.length) this.#drafts.set(key, { ...draft, submitted: false, fields: { goals } });
+    else this.#drafts.delete(key);
+  }
+
   edit(token, action, fields) {
-    check(token === this.#serial && this.#state.actions.includes(action) && object(fields), 'STALE_FORM');
+    check(token === this.#serial && this.#state.actions.includes(action) && action !== 'inspect' && object(fields), 'STALE_FORM');
     this.#drafts.set(this.#draftKey(action), { resource: this.resourceKey(), action, fields: copy(fields) });
   }
 
@@ -807,6 +870,13 @@ export class Interaction {
     if (route.group === 'notifications') check(canMarkNotification(data, action, body), 'STALE_FORM');
     if (storeChange(route.group, action)) {
       check(storeChangeAllowed(route.group, data, action, body), 'STALE_FORM');
+    }
+    if (action === 'observe') {
+      const row = data.improvements.find(item => item.id === body.proposal_id);
+      check(data.can_track && body.work_id === route.id && trackable(row) && row.revision === body.expected_revision &&
+        (row.observation.plan.sequence ?? 0) === body.sequence &&
+        (body.control === 'STOP' || reportPeriod({ start: row.observation.plan.end, end: body.end })),
+      'STALE_OBSERVATION');
     }
     if (action === 'schedule') {
       const task = data.publication_tasks?.find(t => t.task_id === body.task_id);
@@ -870,10 +940,10 @@ export class Interaction {
       check(object(receipt), 'INVALID_RESPONSE');
       if (this.#pending.get(resource) !== pending) return;
       if (previous && !(action === 'verify' && previous.action === 'verify')) this.#pending.set(resource, previous);
-      else if (route.group === 'work' && data.work_id === route.id && ['schedule', 'stop'].includes(action)) {
+      else if (route.group === 'work' && data.work_id === route.id && ['schedule', 'stop', 'observe'].includes(action)) {
         // 一律查回原工作。若緊接的讀取仍是舊版，不能再用它發起同一項異動。
         this.#pending.set(resource, { ...pending, unknown: true });
-      } else this.#pending.delete(resource);
+      } else this.#acceptReceipt(resource, pending, receipt);
       // 這次送出直接成功、完全沒有經過 CHECK_ORIGINAL——確定發生過，淘汰這把鍵（見 #lastAttempt
       // 宣告處的說明），下一次送出同樣內容是全新的意圖。
       this.#lastAttempt.delete(attemptKey);
@@ -893,18 +963,27 @@ export class Interaction {
         const sameWork = ref => ref?.id === route.id && ref.tenant_id === context.tenant_id;
         const ref = work?.waiting_decision?.decision_ref;
         const payload = d?.display_payload;
+        const improvement = data.work_type === 'IMPROVEMENT';
         check(text(nonce) && text(d?.id) && d.tenant_id === context.tenant_id &&
           (!body.decision_id || (d.id === body.decision_id && d.revision === body.if_match_revision &&
             d.payload_hash === body.if_match_payload_hash)) &&
           sameWork(work) && work.status === 'WAITING_DECISION' && ref?.tenant_id === context.tenant_id && ref.id === d.id &&
-          sameWork(d.work_id) && sameWork(payload?.work_id) && list(payload.channels) &&
-          text(payload.price?.currency) && text(payload.price.currency_scale_ref) && text(payload.price.amount_minor_units) &&
-          (payload.asset_waived === true ? !payload.asset_ref : text(payload.asset_ref) && payload.rights_confirmed === true) &&
-          d.decision_type === 'SERVICE_REVISION_APPROVAL' && d.status === 'PENDING' &&
+          sameWork(d.work_id) && sameWork(payload?.work_id) && d.status === 'PENDING' &&
           Number.isSafeInteger(d.revision) && d.revision > 0 && text(d.payload_hash) &&
           Date.parse(d.expires_at) === Date.parse(body.expires_at),
           'INVALID_DECISION');
-        const info = decisionInfo({ ...d, reason: payload.customer_impact, evidence_summary: payload.content });
+        if (improvement) {
+          check(data.can_review_improvement && body.decision_id && improvementDecision(context, data, d) &&
+            JSON.stringify(payload) === JSON.stringify(data.decision_card.display_payload) &&
+            JSON.stringify(d.options) === JSON.stringify(data.decision_card.options), 'INVALID_DECISION');
+        } else {
+          check(d.decision_type === 'SERVICE_REVISION_APPROVAL' && list(payload.channels) &&
+            text(payload.price?.currency) && text(payload.price.currency_scale_ref) && text(payload.price.amount_minor_units) &&
+            (payload.asset_waived === true ? !payload.asset_ref : text(payload.asset_ref) && payload.rights_confirmed === true),
+          'INVALID_DECISION');
+        }
+        const info = decisionInfo({ ...d, reason: payload.customer_impact,
+          evidence_summary: improvement ? payload.content_diff.description : payload.content });
         this.#approval = { decision: d, nonce };
         this.#state = { route, data: info, version: d.revision, phase: 'READY', actions: ['submit'] };
       } else {
@@ -912,7 +991,8 @@ export class Interaction {
         this.#state = { route, phase: 'RECEIVED', receipt, actions: [] };
       }
       ++this.#serial;
-      this.#drafts.delete(draft);
+      if (action === 'plan') this.#retainPlanDrafts(data, body.option_id);
+      else this.#drafts.delete(draft);
       return this.#serial;
     } catch (error) {
       if (current !== this.#serial && this.#pending.get(resource) !== pending) {
