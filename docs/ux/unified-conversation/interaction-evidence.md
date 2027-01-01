@@ -2,7 +2,7 @@
 
 ## FV1-UI-MERCHANT-DEV-7 商家工作台導入、業態確認與服務責任關係接線
 
-基線：`origin/dev` `18e75cd8ac9b1ca9c22d4217ae7006e775ed257d`（已含 `#639` `2a252b73` 據點三組受管 HTTP 與交易契約、`#640` `5baf3f09` 預設工作台商家三組讀寫接線，以及 `#642` `18e75cd8` `FV1-UI-OPERATIONS-DEV-8` 受管診斷／查核／補送；透過 merge commit `7b5c9d6d88dbb7bd0c9d1b00e1181b9ce65c3353` 正常合併，未改寫 `#642` 任何檔案）。
+基線：`origin/dev` `2691206b729d31f68cca1f403f22ebb627069c38`（含 `#654` `DEV-FIX-9EDC5C2523458903` 統一受管商家測試登入到期與資料庫時鐘、`#649`、`#641`、`#645`，透過 merge commit `1565822452877b9dbeb5f1f38d696ede0a02d74b` 正常合併，零衝突，保留原基線 `18e75cd8ac9b1ca9c22d4217ae7006e775ed257d` 的 `#639` `2a252b73`、`#640` `5baf3f09`、`#642` `18e75cd8` 與 `fc6e0a75` 歷史）。
 母卡與接回位置：母卡 `FV1-UI-MERCHANT` 保留六組讀寫最終串接、題庫成果核對與外部驗收；本卡承接預設商家工作台的導入入口、內建／自訂／多業態確認與同步、服務責任關係（銷售、履約、收款、出票、通知）與必要補問、授權／撤權／版本衝突／跨店隔離與瀏覽器回歸接線。接回位置為 `clients/full_v1/{onboarding,forms,application,interaction,thread-workbench}.mjs`、`services/onboarding/service.py`、`tests/full_v1/onboarding/test_dynamic_vertical.py`、`tests/full_v1_interaction/*` 與 `tests/full_v1_browser/{api_server.py,api.spec.mjs,workbench.spec.mjs}`。
 原作者歸屬：自本機 `codex/fv1-ui-merchant-622-integration-draft` 之 `c46ab762722e11d3d9887ca807c492708667e855`、`adffb96590c5d9734879137ea44a2f04cf2b215a`、`99eaa3f2866125b5847c86596a2451d9739a9b25` 僅取現行契約適用的導入介面與配對測試，保留原作者 `Codex <codex@localhost>` 與 `ajoe734 <169176954+ajoe734@users.noreply.github.com>` 之 `Co-authored-by`／`Original-Commits`／`Original-LLM-Agent` 資訊。
 
@@ -102,6 +102,35 @@
 | Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `43d1c350` 重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
 | --- | --- | --- | --- | --- |
 | `52958812904` 步驟 9/10 `FLOW-01`／`TOUCH-FLOW` 失敗（6/102） | `tests/full_v1_browser/api.spec.mjs`（`merchantControls`）、`tests/full_v1_interaction/application.mjs`（`exerciseOnboarding[matrix]`）；對照 `clients/full_v1/onboarding.mjs:4,241` | `43d1c350` hosted `results.json` 6 筆失敗於 `:1262`（期待 `WEB · 第 0 版`，實收 `目前渠道　網站 · 第 0 版`）；本機 WSGI+DOM 重放確認修正後 `:1262–1388` 全過（`NODE RC: 0`、`ALL_STEPS_PASSED`）；`git grep -n "WEB · 第\|DIRECT · 第\|EMAIL · 第\|VOICE · 第\|OTA · 第" tests/full_v1_browser/` 無命中 | 本機靜態檢查：`node --check` 12 檔、`py_compile` 5 檔、`api.spec.mjs` 頂層 `test(` = **32**（退出碼 0）；Suite 1（`tests/full_v1/onboarding` + `test_node_tap.py` + `test_client.py`）：**223 passed, 59 warnings**（退出碼 0，16.92s；`interaction` **91/91**、`thread_timeline` **31/31**、`thread_workbench_dom` **89/89**、`workbench_decisions` **222/222**）；Suite 2（商家三組、選店、題庫接線、recovery、voice 回歸）：**232 passed, 17 warnings**（退出碼 0，8.21s）；`validate_repository.py`（12 原檔、1737 連結、5 JS）、`check_secret_hygiene.py`、`git diff --check origin/dev`（均退出碼 0） | 本機未實跑隔離 PG 16 與三瀏覽器 Playwright（VM 限制，待 Claude 獨審新 SHA 核准後由 `ci-full` 實跑）；自動題庫／來源撤回（`FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`）、實體手機與具名設計審查屬他卡或外部條件 |
+
+### `fc6e0a75` hosted `ci-full` `validate` 退修與併入 `origin/dev@2691206b` 重驗
+
+#### 舊候選 `fc6e0a75dbd33a11ae11adb8c5cf2c1248364faa` 舊結果（保留歷史，不沿用簽核與舊綠燈）
+
+- **PR `#643` 實際合併檢出 SHA**：`406a309ca4779fcc6d69c8c23f960abf07341eb8`（基於 `origin/dev@18e75cd8ac9b1ca9c22d4217ae7006e775ed257d`）；保留原第四輪獨審核准與失敗紀錄，本次合併新基準後舊簽核與舊 CI 結果不沿用至新候選，須重新獨審與重跑完整 CI。
+- **`Repository validation` run `53017393835`**：
+  - `db-migration-lifecycle`（job `164161860635`）：**SUCCESS**。
+  - `db-repository-tests`（job `164161861129`）：**SUCCESS**（`1849 passed, 734 warnings`）。
+  - `validate`（job `164161860879`）：**FAILURE**（`23 failed, 10109 passed, 1916 warnings`）——`test_merchant_connection.py` 9 項、`test_merchant_rules.py` 9 項、`test_merchant_settings.py` 5 項，均為既有 `managed_store` fixture 固定時刻到期（`2026-12-31T17:00Z`）與主機時間落差造成 `401`／`KeyError`，非本卡產品碼變更所致。
+- **`Workbench browser` run `53017393996`**：
+  - `workbench-browser`（job `164161861393`）：**SUCCESS**（`63 passed`）。
+  - `workbench-api-browser`（job `164161860894`）：**SUCCESS**（`必要 102，通過 102，失敗 0，不穩定 0，略過 0`）。
+
+#### 新基準 `origin/dev@2691206b729d31f68cca1f403f22ebb627069c38` 合併與本機重驗
+
+- **合併紀錄**：以 `git merge --no-ff origin/dev` 產生 merge commit `1565822452877b9dbeb5f1f38d696ede0a02d74b`（0 衝突；33 檔變更全為 `origin/dev` 已合併之 `#654`、`#649`、`#641`、`#645`，本卡產品碼與測試碼未改動；保留 `fc6e0a75dbd33a11ae11adb8c5cf2c1248364faa` 與 `#643` 完整歷史）。
+- **模擬舊入口與失效引用清理核對**：`git grep -n 'importSource\|simulate_channel_review_result\|DESCRIPTION_CUES\|descriptionCues' clients/full_v1/ tests/full_v1_interaction/ tests/full_v1_browser/ services/onboarding/` 僅命中負向拒收測試 `tests/full_v1_interaction/interaction.test.mjs:1549`（驗證拒收 `['importSource', 'retry']`）與後端既有 `services/onboarding/verticals.py:430,451,469`（`_DESCRIPTION_CUES`）。
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版 `fc6e0a75` 重現 → 新基準 `15658224` 結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| `53017393835` `validate` 23 項商家回歸失敗（`test_merchant_connection` 9、`test_merchant_rules` 9、`test_merchant_settings` 5） | 併入 `origin/dev@2691206b`（`#654` `DEV-FIX-9EDC5C2523458903` 統一受管商家測試登入到期與資料庫時鐘，`tests/full_v1/application/test_http_entrypoint.py` 等）；無本卡產品碼修改 | `fc6e0a75` hosted `validate` `23 failed, 10109 passed` → 本機合併 `2691206b` 後全數通過（含該 23 案與相關選店、題庫接線、復原、語音回歸） | `/tmp/venv/bin/python -m pytest -q tests/full_v1/application/test_merchant_connection.py tests/full_v1/application/test_merchant_rules.py tests/full_v1/application/test_merchant_settings.py tests/full_v1/application/test_store_selection.py tests/full_v1/application/test_onboarding_question_bank_wiring.py tests/full_v1/application/test_recovery_operations.py tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`：**233 passed, 17 warnings**（退出碼 0，6.59s；`867d35bb` 歷史基線對照失敗維持預期，受測 `15658224` `thread_workbench_dom` 89/89、`thread_timeline` 31/31 全過） | 完整非 DB `make test` 與 PG 16／三瀏覽器 Playwright 本機未跑（待交審後 `validate-fast` 與核准後 `ci-full`） |
+| 正式受管導入、多業態、責任關係、拒絕與重送查回（驗收 1–4） | 既有 `clients/full_v1/{onboarding,forms,application,interaction,thread-workbench}.mjs`、`services/onboarding/service.py`（未改動） | 合併後重驗全數通過，與先前 `43d1c350`／`fc6e0a75` 基準一致（無回歸） | `/tmp/venv/bin/python -m pytest -q tests/full_v1/onboarding/ tests/full_v1_interaction/test_node_tap.py tests/full_v1_interaction/test_client.py`：**223 passed, 59 warnings**（退出碼 0，14.85s；`interaction` **91/91**、`thread_timeline` **31/31**、`thread_workbench_dom` **89/89**、`workbench_decisions` **222/222**） | 本機 **NOT RUN（VM 限制）**：隔離 PG 16 與三瀏覽器 Playwright |
+| 前端回歸、語法、模擬舊入口清理、倉庫與機密檢查（驗收 5–6） | `clients/full_v1/*`、`tests/full_v1_interaction/*`、`tests/full_v1_browser/*`、`docs/ux/unified-conversation/interaction-evidence.md` | 全部通過；`api.spec.mjs` 頂層 `test(` 維持 **32**；無殘留模擬舊入口或失效引用 | `node tests/workbench_frontend_test.cjs`（**11/11**）、`node --check` 13 檔、`py_compile` 5 檔、`python3 scripts/validate_repository.py`（12 原檔、1746 連結、5 JS）、`python3 scripts/check_secret_hygiene.py`、`git diff --check origin/dev`：全數退出碼 0 | 推送後新 SHA 的 hosted `validate-fast` 待驗證；核准後 hosted `ci-full`（含 PG 16 與三瀏覽器 Playwright）待執行 |
+
+#### 略過／本機未跑／外部條件項目
+
+- **本機略過／NOT RUN（VM 限制）**：隔離 PostgreSQL 16（`db-migration-lifecycle`、`db-repository-tests`）與三瀏覽器 Playwright（`workbench-browser`、`workbench-api-browser`）未在本機執行，不得沿用 `fc6e0a75` 的舊綠燈，須待新候選經 Claude 重新獨審核准後由 hosted `ci-full` 重新實跑。
+- **另卡與外部條件**：來源核准、撤回、重新索引及自動題庫增量量測保留 `FV1-ONBOARD-AUTO-QUESTION-BANK-20261226`；實體手機及具名設計審查尚缺外部收據。
 
 ## FV1-UI-MERCHANT-DEV-6 商家工作台設定、渠道連線與持續授權接線
 
