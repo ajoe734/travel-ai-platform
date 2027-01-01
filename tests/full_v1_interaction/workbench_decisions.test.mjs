@@ -4,7 +4,7 @@ import { resolveObjectURL } from 'node:buffer';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { mount } from '../../clients/full_v1/thread-workbench.mjs';
-import { documentFixture, documentRef, sourceReceipt, environment, fillProposal, onboardingFixture } from './workbench_dom.mjs';
+import { documentEntry, documentFixture, documentRef, versionedDocument, sourceReceipt, environment, fillProposal, onboardingFixture } from './workbench_dom.mjs';
 
 const json = (data, status = 200) => ({ ok: status < 400, status, json: async () => data });
 async function flush() { for (let i = 0; i < 6; i++) await new Promise(resolve => setImmediate(resolve)); }
@@ -4141,26 +4141,36 @@ test('導入按服務列出銷售履約與缺口，衝突證據並列，不合�
   assert.equal(onboardingPosts(d).length, 0);
 });
 
-async function openDocuments(context) {
+async function openDocuments(context, docOverrides = {}) {
   const d = await openOnboarding(onboardingFixture(), context);
-  d.data = documentFixture();
+  const writable = !context?.capabilities || context.capabilities.includes('workbench:write');
+  d.data = documentFixture(writable ? docOverrides : { ...docOverrides, actions: [] });
+  if (!writable) d.data.can_change = false;
   d.input('onboard-channel', 'LINE');
   await d.click('load-channel');
   return d;
 }
 
 async function checkConcurrentWithdrawal() {
-  for (const cited of [false, true]) {
+  for (const withdrawn of [true, false]) {
     const d = await openDocuments();
     d.srv.addRoute(onboardingPath, () => {
-      if (!cited) d.data.answers = [];
+      if (withdrawn) {
+        d.data.answers = [];
+        d.data.documents = [documentEntry({
+          index_state: 'WITHDRAW_PENDING', revoked_at: '2026-12-21T00:00:00Z',
+          state: 'WITHDRAWN', actions: [], version: 'doc-v2',
+        })];
+      }
       return json({ revision: 3, source: { ...documentRef, index_state: 'WITHDRAW_PENDING',
         status: 'SKIPPED_WITHDRAWN', retryable: false } });
     });
     await d.click('onboard', 'RECONCILE_SOURCE-0');
     assert.equal(d.calls.at(-1).path, '/v1/onboarding?channel=LINE');
-    assert.deepEqual(onboardingPosts(d).map(req => JSON.parse(req.body).action), ['RECONCILE_SOURCE']);
-    if (cited) {
+    assert.deepEqual(onboardingPosts(d).map(req => JSON.parse(req.body)), [{
+      channel: 'LINE', action: 'RECONCILE_SOURCE', expected_revision: 3, args: versionedDocument,
+    }]);
+    if (!withdrawn) {
       assert.match(d.html(), /最新來源與收據不符/);
       assert.doesNotMatch(d.html(), /略過對帳|已停止檢索/);
     } else {
@@ -4175,10 +4185,18 @@ async function documentControls() {
   for (const capabilities of [['workbench:read'], [...TENANT_A.capabilities, 'journeys:offline']]) {
     const limited = await openDocuments({ capabilities });
     if (capabilities.includes('journeys:offline')) assert.match(limited.html(), /離線旅程帳號無法操作受管文件/);
-    assert.doesNotMatch(limited.html(), /data-item="(?:WITHDRAW|REPLAY|RECONCILE)_SOURCE/);
+    assert.doesNotMatch(limited.html(), /data-item="(?:WITHDRAW|REPLAY|RECONCILE|REFRESH)_/);
     await limited.m.handle('onboard', 'RECONCILE_SOURCE-0');
     assert.equal(onboardingPosts(limited).length, 0);
   }
+  // 未組裝 dispatcher（GET 不帶 documents，即使仍有 DOCUMENT citation）不顯示任何文件操作。
+  const unbound = await openDocuments();
+  delete unbound.data.documents;
+  await unbound.click('recheck');
+  assert.match(unbound.html(), /此據點尚未組裝受管文件與題庫操作/);
+  assert.doesNotMatch(unbound.html(), /onboard-(?:RECONCILE|WITHDRAW|REPLAY)_SOURCE|onboard-REFRESH_QUESTIONS/);
+  await unbound.m.handle('onboard', 'RECONCILE_SOURCE-0');
+  assert.equal(onboardingPosts(unbound).length, 0);
   const d = await openDocuments();
   assert.match(d.html(), /修訂 7/);
   d.input('withdraw-reason-0', '   ');
@@ -4194,23 +4212,27 @@ async function documentControls() {
   d.srv.addRoute(onboardingPath, () => json(partial));
   await d.click('onboard', 'RECONCILE_SOURCE-0');
   assert.deepEqual(JSON.parse(onboardingPosts(d)[0].body), {
-    channel: 'LINE', action: 'RECONCILE_SOURCE', expected_revision: 3, args: documentRef,
+    channel: 'LINE', action: 'RECONCILE_SOURCE', expected_revision: 3, args: versionedDocument,
   });
   assert.match(d.html(), /已索引/);
   assert.match(d.html(), /量測缺件，可重播原事件/);
   assert.match(d.html(), /待補測 1 題/);
   assert.doesNotMatch(d.html(), /已儲存第 3 版/);
   d.srv.addRoute(onboardingPath, () => json(sourceReceipt()));
-  await d.click('onboard', 'REPLAY_SOURCE-0');
+  await d.click('onboard', 'REFRESH_QUESTIONS-0');
   assert.match(d.html(), /本次量測 1 題，待補測 0 題/);
   d.srv.addRoute(onboardingPath, () => json({ revision: 3,
     source: { ...documentRef, index_state: 'INDEXED', index_change: null, index_change_error: 'TimeoutError' } }));
-  await d.click('onboard', 'REPLAY_SOURCE-0');
+  await d.click('onboard', 'REFRESH_QUESTIONS-0');
   assert.match(d.html(), /已索引/);
   assert.match(d.html(), /通知失敗，可重播原事件/);
   assert.doesNotMatch(d.html(), /已量測|TimeoutError/);
   d.srv.addRoute(onboardingPath, () => {
     d.data.answers = [];
+    d.data.documents = [documentEntry({
+      index_state: 'WITHDRAW_PENDING', revoked_at: '2026-12-21T00:00:00Z',
+      state: 'WITHDRAWN', actions: ['REFRESH_QUESTIONS'], version: 'doc-v2',
+    })];
     const receipt = sourceReceipt('WITHDRAW_PENDING');
     receipt.source.retryable = true;
     return json(receipt);
@@ -4219,36 +4241,42 @@ async function documentControls() {
   await d.click('onboard', 'WITHDRAW_SOURCE-0');
   assert.match(d.html(), /已停止檢索，等待遠端刪除/);
   assert.doesNotMatch(d.html(), /withdraw-reason-0|已記錄刪除|七點/);
-  assert.deepEqual(JSON.parse(onboardingPosts(d).at(-1).body).args, { ...documentRef, reason: '更換說明' });
-  d.srv.addRoute(onboardingPath, () => json(sourceReceipt('DELETED', 'UNCHANGED')));
-  await d.click('onboard', 'REPLAY_SOURCE-0');
+  assert.deepEqual(JSON.parse(onboardingPosts(d).at(-1).body).args, { ...versionedDocument, reason: '更換說明' });
+  d.srv.addRoute(onboardingPath, () => {
+    d.data.documents = [documentEntry({
+      index_state: 'DELETED', revoked_at: '2026-12-21T00:00:00Z',
+      state: 'WITHDRAWN', actions: [], version: 'doc-v3',
+    })];
+    return json(sourceReceipt('DELETED', 'UNCHANGED'));
+  });
+  await d.click('onboard', 'REFRESH_QUESTIONS-0');
   assert.match(d.html(), /已撤回/);
   assert.match(d.html(), /題庫事件　沒有變更/);
+  assert.deepEqual(JSON.parse(onboardingPosts(d).at(-1).body).args, { ...documentRef, expected_version: 'doc-v2' });
   assert.deepEqual(onboardingPosts(d).map(c => JSON.parse(c.body).action),
-    ['RECONCILE_SOURCE', 'REPLAY_SOURCE', 'REPLAY_SOURCE', 'WITHDRAW_SOURCE', 'REPLAY_SOURCE']);
+    ['RECONCILE_SOURCE', 'REFRESH_QUESTIONS', 'REFRESH_QUESTIONS', 'WITHDRAW_SOURCE', 'REFRESH_QUESTIONS']);
   assert.equal(d.calls.at(-1).path, '/v1/onboarding?channel=LINE');
   const missing = await openDocuments();
   missing.data.answers = [];
+  missing.data.documents = [];
   await missing.click('recheck');
-  assert.match(missing.html(), /來源識別（source_id）與整數修訂號（revision）/);
-  assert.doesNotMatch(missing.html(), /onboard-RECONCILE_SOURCE|onboard-WITHDRAW_SOURCE|onboard-REPLAY_SOURCE/);
-  missing.data = documentFixture();
-  missing.data.answers[0].sources[0].version = '7';
-  await missing.click('recheck');
-  assert.match(missing.html(), /整數修訂號（revision）/);
-  assert.doesNotMatch(missing.html(), /七點|onboard-RECONCILE_SOURCE/);
+  assert.match(missing.html(), /此渠道目前沒有可核對的受管文件版本/);
+  assert.doesNotMatch(missing.html(), /onboard-RECONCILE_SOURCE|onboard-WITHDRAW_SOURCE|onboard-REFRESH_QUESTIONS/);
   const conflict = await openDocuments();
+  const otherId = crypto.randomUUID();
   const answer = conflict.data.answers[0];
-  const other = { ...answer.sources[0], ref: crypto.randomUUID(), version: 8 };
+  const other = { ...answer.sources[0], ref: otherId, version: 8 };
   Object.assign(answer, { state: 'CLARIFY', value: null, sources: [answer.sources[0], other] });
+  conflict.data.documents.push(documentEntry({ source_id: otherId, revision: 8, version: 'doc-other-v1' }));
   await conflict.click('recheck');
   assert.match(conflict.html(), /來源衝突，待核對/);
   conflict.srv.addRoute(onboardingPath, () => json(sourceReceipt()));
-  await conflict.click('onboard', 'REPLAY_SOURCE-1');
-  assert.deepEqual(JSON.parse(onboardingPosts(conflict)[0].body).args, { source_id: other.ref, revision: 8 });
+  await conflict.click('onboard', 'REFRESH_QUESTIONS-1');
+  assert.deepEqual(JSON.parse(onboardingPosts(conflict)[0].body).args,
+    { source_id: otherId, revision: 8, expected_version: 'doc-other-v1' });
   assert.match(conflict.html(), /操作結果未知/);
   assert.doesNotMatch(conflict.html(), /已量測/);
-  other.version++;
+  conflict.data.documents[1] = documentEntry({ source_id: otherId, revision: 9, version: 'doc-other-v2' });
   await conflict.click('recheck');
   assert.match(conflict.html(), /無法從最新狀態判定上次操作是否生效/);
   assert.doesNotMatch(conflict.html(), /check-source-btn|resend-store-btn/);
@@ -4258,7 +4286,7 @@ async function documentControls() {
   stale.input('withdraw-reason-0', '下架');
   await stale.click('onboard', 'WITHDRAW_SOURCE-0');
   assert.match(stale.html(), /最新來源與收據不符/);
-  assert.doesNotMatch(stale.html(), /已撤回，平台已記錄刪除|onboard-WITHDRAW_SOURCE/);
+  assert.doesNotMatch(stale.html(), /已撤回，平台已記錄刪除/);
 }
 
 test('讀取失敗與缺少授權分開，依渠道呈現文件能力，責任衝突須主動指定來源', async () => {
@@ -4354,10 +4382,54 @@ test('渠道草稿結果未明時只允許重讀同版再由人重試，切換�
 });
 
 async function checkLostDocument() {
+  for (const state of ['PENDING', 'LAGGING']) {
+    const u = await openDocuments(undefined, { index_state: state, actions: ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE'] });
+    const ui = u.m.ui;
+    u.srv.addRoute(onboardingPath, () => {
+      throw new Error('撤回回應遺失');
+    });
+    u.input('withdraw-reason-0', '私人理由');
+    await u.click('onboard', 'WITHDRAW_SOURCE-0');
+    assert.equal(u.calls.at(-1).path, '/v1/onboarding?channel=LINE');
+    assert.equal(ui.state.canCheckSource, true);
+    assert.equal(ui.state.previousChange, undefined);
+    assert.equal(ui.state.pending.body.action, 'WITHDRAW_SOURCE');
+    assert.equal(ui.state.pending.body.args.reason, undefined);
+    assert.match(u.html(), /check-source-btn/);
+    assert.doesNotMatch(u.html(), /設定或權限已變更|resend-store-btn|withdraw-reason|onboard-WITHDRAW_SOURCE|私人理由/);
+    await assert.rejects(ui.resend(ui.state.token), { code: 'STALE_FORM' });
+    const ineligible = { revision: 3, source: { ...documentRef, index_state: state,
+      status: 'NOT_ELIGIBLE', retryable: false, index_change: null } };
+    u.srv.addRoute(onboardingPath, () => json(ineligible));
+    await u.click('check-source');
+    assert.match(u.html(), /check-source-btn/);
+    assert.doesNotMatch(u.html(), /onboard-WITHDRAW_SOURCE|resend-store-btn/);
+    assert.equal(ui.state.pending.body.action, 'WITHDRAW_SOURCE');
+    u.srv.addRoute(onboardingPath, () => {
+      u.data.answers = [];
+      u.data.documents = [documentEntry({
+        index_state: 'DELETED', revoked_at: '2026-12-21T00:00:00Z',
+        state: 'WITHDRAWN', actions: [], version: 'doc-v2',
+      })];
+      return json(sourceReceipt('DELETED', 'UNCHANGED'));
+    });
+    await u.click('check-source');
+    assert.equal(ui.state.pending, undefined);
+    assert.match(u.html(), /已撤回/);
+    assert.doesNotMatch(u.html(), /check-source-btn|onboard-WITHDRAW_SOURCE|resend-store-btn/);
+    assert.deepEqual(onboardingPosts(u).slice(1).map(req => JSON.parse(req.body)), [
+      { action: 'REPLAY_SOURCE', args: versionedDocument, channel: 'LINE', expected_revision: 3 },
+      { action: 'REPLAY_SOURCE', args: versionedDocument, channel: 'LINE', expected_revision: 3 },
+    ]);
+  }
   const d = await openDocuments();
   const ui = d.m.ui;
   d.srv.addRoute(onboardingPath, () => {
     d.data.answers = [];
+    d.data.documents = [documentEntry({
+      index_state: 'WITHDRAW_PENDING', revoked_at: '2026-12-21T00:00:00Z',
+      state: 'WITHDRAWN', actions: ['REFRESH_QUESTIONS'], version: 'doc-v2',
+    })];
     throw new Error('撤回回應遺失');
   });
   d.input('withdraw-reason-0', '私人理由');
@@ -4386,16 +4458,25 @@ async function checkLostDocument() {
     assert.doesNotMatch(d.html(), /onboard-WITHDRAW_SOURCE|resend-store-btn/);
     assert.equal(ui.state.pending.body.action, 'WITHDRAW_SOURCE');
   }
-  d.srv.addRoute(onboardingPath, () => json(sourceReceipt('DELETED', 'UNCHANGED')));
+  d.srv.addRoute(onboardingPath, () => {
+    d.data.documents = [documentEntry({
+      index_state: 'DELETED', revoked_at: '2026-12-21T00:00:00Z',
+      state: 'WITHDRAWN', actions: [], version: 'doc-v3',
+    })];
+    return json(sourceReceipt('DELETED', 'UNCHANGED'));
+  });
   await d.click('check-source');
   assert.equal(ui.state.pending, undefined);
   assert.match(d.html(), /已撤回/);
   assert.doesNotMatch(d.html(), /check-source-btn|onboard-WITHDRAW_SOURCE|resend-store-btn/);
   assert.equal(onboardingPosts(d).length, 5);
   for (const req of onboardingPosts(d).slice(1)) {
-    assert.deepEqual(JSON.parse(req.body), { action: 'REPLAY_SOURCE', args: documentRef, channel: 'LINE', expected_revision: 3 });
+    assert.deepEqual(JSON.parse(req.body), {
+      action: 'REPLAY_SOURCE', args: { ...documentRef, expected_version: 'doc-v2' },
+      channel: 'LINE', expected_revision: 3,
+    });
   }
-  const lag = await openDocuments();
+  const lag = await openDocuments(undefined, { index_state: 'LAGGING', actions: ['RECONCILE_SOURCE', 'WITHDRAW_SOURCE'] });
   lag.srv.addRoute(onboardingPath, () => json({ revision: 3, source: { ...documentRef,
     index_state: 'LAGGING', status: 'UNKNOWN', retryable: true } }));
   await lag.click('onboard', 'RECONCILE_SOURCE-0');
@@ -4413,7 +4494,10 @@ async function checkLostDocument() {
   assert.doesNotMatch(lag.html(), /check-source-btn|resend-store-btn|操作結果未知/);
   const indexed = sourceReceipt();
   Object.assign(indexed.source, { status: 'SUCCEEDED', retryable: false });
-  lag.srv.addRoute(onboardingPath, () => json(indexed));
+  lag.srv.addRoute(onboardingPath, () => {
+    lag.data.documents = [documentEntry({ index_state: 'INDEXED', version: 'doc-v2' })];
+    return json(indexed);
+  });
   await lag.click('onboard', 'RECONCILE_SOURCE-0');
   assert.match(lag.html(), /已索引/);
   assert.deepEqual(onboardingPosts(lag).map(req => JSON.parse(req.body).action),
@@ -4424,7 +4508,7 @@ test('導入送出後遺失回覆或收據版本錯誤，查回新版不可當�
   await checkLostDocument();
   const changed = await openDocuments();
   changed.srv.addRoute(onboardingPath, () => { throw new Error('重播回應遺失'); });
-  await changed.click('onboard', 'REPLAY_SOURCE-0');
+  await changed.click('onboard', 'REFRESH_QUESTIONS-0');
   assert.match(changed.html(), /check-source-btn/);
   changed.data.revision++;
   await changed.click('recheck');
@@ -4638,6 +4722,7 @@ test('導入命令 422 CAPABILITY_UNAVAILABLE 顯示經跳脫的限制原因', a
   assert.match(lost.html(), /check-source-btn/);
   // 另一處撤回後，這個登入沒有可用的原事件或引用。
   lost.data.answers = [];
+  lost.data.documents = [];
   await lost.click('recheck');
   assert.match(lost.html(), /無法從最新狀態判定上次操作是否生效/);
   assert.match(lost.html(), /onboard-ADVANCE/);

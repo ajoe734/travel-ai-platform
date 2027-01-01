@@ -1242,8 +1242,8 @@ async function merchantControls({ open, signIn }, touch) {
   await expect(app(page)).toContainText('LINE · 第 1 版');
   const lineStarted = await latestJson(sent, 'GET', '/v1/onboarding');
   expect(lineStarted.channel).toBe('LINE');
-  await expect(app(page)).toContainText('此渠道沒有可核對的文件來源識別');
-  await expect(page.locator('#onboard-RECONCILE_SOURCE-0, #onboard-WITHDRAW_SOURCE-0')).toHaveCount(0);
+  await expect(app(page)).toContainText('此據點尚未組裝受管文件與題庫操作');
+  await expect(page.locator('#onboard-RECONCILE_SOURCE-0, #onboard-REFRESH_QUESTIONS-0, #onboard-WITHDRAW_SOURCE-0, #onboard-REPLAY_SOURCE-0')).toHaveCount(0);
   const unbound = await apiCall(page, 'POST', '/v1/onboarding/commands', snap1, {
     action: 'REPLAY_SOURCE', channel: 'LINE', expected_revision: 1, args: { source_id: host.source, revision: 1 },
   }, randomUUID());

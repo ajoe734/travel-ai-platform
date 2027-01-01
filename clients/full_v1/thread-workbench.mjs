@@ -1705,7 +1705,7 @@ export function mount(doc, fetchSession) {
       root.innerHTML = renderStore(state, storeReceipt);
       if (field('onboard-channel')) field('onboard-channel').value = state.route.query?.channel ?? 'DIRECT';
       if (state.route.group === 'onboarding') {
-        const docCount = Math.max(state.data?.documentTargets?.length ?? 0, state.data?.documents?.length ?? 0);
+        const docCount = state.data?.documents?.length ?? 0;
         for (let i = 0; i < docCount; i++) {
           const reason = field('withdraw-reason-' + i);
           if (reason) reason.value = '';

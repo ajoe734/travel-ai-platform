@@ -1237,11 +1237,50 @@ async function exerciseOnboardingSwitchRevoke({ now }) {
   assert.doesNotMatch(html(), /lodging|住宿|DIRECT/);
 }
 
+async function exerciseUnindexedWithdrawLost({ index_state }) {
+  const x = environment();
+  const { ui } = mount(x.doc, session('merchant'));
+  const html = () => x.e('threadApp').innerHTML;
+  x.input('login-owner', 'staff');
+  await x.click('login');
+  await x.click('open-store-view', 'onboarding');
+  x.input('onboard-channel', 'LINE');
+  await x.click('load-channel');
+  const d = ui.state.data.documents[0];
+  assert.equal(d.index_state, index_state);
+  x.input('withdraw-reason-0', '停止適用');
+  await x.click('onboard', 'WITHDRAW_SOURCE-0');
+  assert.equal(ui.state.canCheckSource, true);
+  assert.equal(ui.state.previousChange, undefined);
+  assert.equal(ui.state.pending.body.action, 'WITHDRAW_SOURCE');
+  assert.equal(ui.state.pending.body.args.reason, undefined);
+  assert.match(html(), /check-source-btn/);
+  assert.doesNotMatch(html(), /設定或權限已變更|onboard-WITHDRAW_SOURCE-0|停止適用/);
+  await x.click('check-source');
+  assert.equal(ui.state.canCheckSource, true);
+  assert.equal(ui.state.pending.body.action, 'WITHDRAW_SOURCE');
+  assert.match(html(), /check-source-btn/);
+  assert.doesNotMatch(html(), /設定或權限已變更|onboard-WITHDRAW_SOURCE-0/);
+  await x.click('check-source');
+  assert.equal(ui.state.pending, undefined);
+  assert.match(html(), /已撤回/);
+  assert.doesNotMatch(html(), /check-source-btn|onboard-WITHDRAW_SOURCE-0/);
+  const posts = sent.filter(r => r.path === '/v1/onboarding/commands').map(r => JSON.parse(r.body));
+  assert.equal(posts.length, 3);
+  assert.equal(posts[0].action, 'WITHDRAW_SOURCE');
+  assert.equal(posts[1].action, 'REPLAY_SOURCE');
+  assert.equal(posts[2].action, 'REPLAY_SOURCE');
+  assert.equal(posts[1].args.expected_version, d.version);
+  assert.notEqual(posts[2].args.expected_version, d.version);
+  assert.ok(posts[2].args.expected_version);
+}
+
 try {
   const initial = await receive();
   if (initial.scenario === 'store-switch') await exerciseStoreSwitch(initial);
   else if (initial.scenario === 'onboarding') await exerciseOnboarding(initial);
   else if (initial.scenario === 'onboarding-switch-revoke') await exerciseOnboardingSwitchRevoke(initial);
+  else if (initial.scenario === 'unindexed-withdraw-lost') await exerciseUnindexedWithdrawLost(initial);
   else if (initial.scenario === 'search') await exerciseSearch(initial);
   else if (initial.scenario === 'attention') await exerciseAttention(initial);
   else if (initial.scenario === 'complaint-merchant') await exerciseComplaint(initial);

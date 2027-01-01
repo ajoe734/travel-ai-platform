@@ -161,16 +161,15 @@ export function storeChangeAllowed(group, data, action, body) {
         data.revision === body.expected_revision &&
         (data.channel === undefined || data.channel === body.channel))) return false;
     if (DOCUMENT_ACTIONS.includes(body.action)) {
-      if (Array.isArray(data.documents)) {
-        return data.documents.some(row => sameDocument(row, body.args) &&
+      return data.managedDocuments !== false && Array.isArray(data.documents) &&
+        data.documents.some(row => sameDocument(row, body.args) &&
           row.version === body.args.expected_version &&
           (row.actions.includes(body.action) ||
-            (['REPLAY_SOURCE', 'REFRESH_QUESTIONS'].includes(body.action) &&
-              (Boolean(row.revoked_at) || row.index_state === 'INDEXED'))));
-      }
-      return !('expected_version' in (body.args ?? {})) &&
-        Boolean(data.documentTargets?.some(row =>
-          sameDocument(row, body.args) && (!row.replayOnly || body.action === 'REPLAY_SOURCE')));
+            (body.action === 'REPLAY_SOURCE' && data.can_change === true &&
+              Array.isArray(data.services) && data.services.includes(row.vertical)) ||
+            (body.action === 'REFRESH_QUESTIONS' && data.can_change === true &&
+              Array.isArray(data.services) && data.services.includes(row.vertical) &&
+              (Boolean(row.revoked_at) || ['INDEXED', 'WITHDRAW_PENDING', 'DELETED'].includes(row.index_state)))));
     }
     if (TERM_ACTIONS.includes(body.action)) {
       const required = body.action === 'SAVE_TERM' ? 'PREVIEW_TERM' : body.action;
@@ -304,12 +303,11 @@ export function validate(group, action, body) {
     check(ONBOARDING_ACTIONS.includes(body.action), 'action');
     if (DOCUMENT_ACTIONS.includes(body.action)) {
       const withdraw = body.action === 'WITHDRAW_SOURCE';
-      const versioned = body.action === 'REFRESH_QUESTIONS' || Object.hasOwn(body.args, 'expected_version');
       check(body.expected_revision > 0 && DOCUMENT_CHANNELS.includes(body.channel) &&
         documentTarget(body.args) &&
-        Object.keys(body.args).length === (withdraw ? 3 : 2) + (versioned ? 1 : 0) &&
-        (!versioned || text(body.args.expected_version)) &&
-        (!withdraw || bounded(body.args.reason, 1, versioned ? 500 : 4000)), 'INVALID_REQUEST');
+        text(body.args.expected_version) &&
+        Object.keys(body.args).length === (withdraw ? 4 : 3) &&
+        (!withdraw || bounded(body.args.reason, 1, 500)), 'INVALID_REQUEST');
     }
     if (TERM_ACTIONS.includes(body.action)) {
       const { term, expected_version, at, reason, value, valid_from, valid_to, review_ref } = body.args ?? {};

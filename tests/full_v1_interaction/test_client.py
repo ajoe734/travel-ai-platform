@@ -999,6 +999,40 @@ def test_browser_fixture_matches_projection():
                 _assert_same_shape(link, current[0], "evidence_link")
 
 
+@pytest.mark.parametrize("index_state", ["PENDING", "LAGGING"])
+def test_merchant_unindexed_withdraw_lost_response_preserves_check(merchant, monkeypatch, index_state):
+    from tests.full_v1.application.test_merchant_knowledge import START, WRITE, knowledge
+
+    config, h = knowledge(merchant, monkeypatch)
+    target = create_application(**config)
+    assert call(target, "POST", WRITE, body=START)[0] == 200
+    doc_key = (h.tenant, h.source, h.target["revision"])
+    h.db.doc_syncs[doc_key]["index_state"] = index_state
+    h.db.doc_syncs[doc_key]["revoked_at"] = None
+    phase = {"step": 0}
+
+    def dispatch(token, method, path, **options):
+        assert token == "merchant"
+        if method == "POST" and path == "/v1/onboarding/commands":
+            action = options["body"]["action"]
+            if action == "WITHDRAW_SOURCE" and phase["step"] == 0:
+                phase["step"] = 1
+                return 503, {"code": "UNAVAILABLE"}, None
+            result = call(target, method, path, token=token, **options)
+            if action == "REPLAY_SOURCE" and phase["step"] == 1:
+                assert result[0] == 200 and result[1]["source"]["status"] == "NOT_ELIGIBLE", result
+                phase["step"] = 2
+                # 模擬遠端/另一端已完成撤回並寫入 DELETED，再由 check-source 核實。
+                h.db.doc_syncs[doc_key]["index_state"] = "DELETED"
+                h.db.doc_syncs[doc_key]["revoked_at"] = merchant[1].today
+                return result
+            return result
+        return call(target, method, path, token=token, **options)
+
+    _run_client(dict(scenario="unindexed-withdraw-lost", index_state=index_state), dispatch)
+    assert phase["step"] == 2
+
+
 def test_browser_fixture_work_status_matches_formal_keys(followup):
     """合成工作詳情須與 Application._work() 的受管追蹤回應同鍵。"""
     followup.work["work_type"] = "BOOKING"

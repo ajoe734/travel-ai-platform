@@ -70,33 +70,7 @@ for (const [svc, keys] of rows(BUILTIN_WORK)) {
   for (const key of keys) (VERTICAL_WORK_SERVICES[key] ??= []).push(svc);
 }
 
-// resume 的 sources[].version 是顯示文字。只有 _answers 即時查回的 Citation 才帶有整數 revision。
-// 同一來源的引用互相矛盾時，不挑其中一版。撤回後引用會消失，只能查核原先綁定的事件。
-function documentTargets(data, withdrawals) {
-  const citations = new Map();
-  const sources = new Map(data.sources.map(row => [row.ref, row]));
-  for (const answer of data.answers) {
-    for (const row of answer.sources) {
-      const previous = citations.get(row.ref);
-      const registered = sources.get(row.ref);
-      const target = { source_id: row.ref, revision: row.version };
-      const eligible = documentTarget(target) && row.kind === 'DOCUMENT' && answer.state !== 'MISSING' &&
-        [answer.channel, row.channel, row.applies_to].every(c => c === undefined || c === data.channel) &&
-        (!registered || (registered.state === 'READ' && Date.parse(registered.observed_at) === Date.parse(row.observed_at))) &&
-        (previous === undefined || (previous && sameDocument(previous, target)));
-      citations.set(row.ref, eligible ? target : null);
-    }
-  }
-  for (const target of withdrawals) {
-    const current = citations.get(target.source_id);
-    if (current === undefined || (current && sameDocument(current, target))) {
-      citations.set(target.source_id, { ...target, replayOnly: true });
-    }
-  }
-  return [...citations.values()].filter(Boolean);
-}
-
-export function onboardingView(context, data, channel, writable, withdrawals = []) {
+export function onboardingView(context, data, channel, writable) {
   const { revision, scope } = data;
   const empty = data.state === 'EMPTY';
   check(Number.isSafeInteger(revision) && revision >= 0 && (revision === 0) === empty &&
@@ -161,9 +135,7 @@ export function onboardingView(context, data, channel, writable, withdrawals = [
     }
   }
   const managed = !context.capabilities.includes('journeys:offline');
-  const targets = !empty && managed && DOCUMENT_CHANNELS.includes(channel)
-    ? documentTargets(data, withdrawals) : [];
-  return { data: { ...data, documentTargets: targets, managedDocuments: managed },
+  return { data: { ...data, managedDocuments: managed },
     version: String(revision), view_state: empty ? 'EMPTY' : 'READY',
     actions: writable && data.can_change !== false ? ['onboard'] : [] };
 }
@@ -336,19 +308,12 @@ function receiptNote(receipt, data, esc) {
   if (receipt.revision !== data.revision) return '<p role="alert">最新導入版本與收據不符，請重新查核。</p>';
   if (receipt.source) {
     const source = receipt.source;
-    if (Array.isArray(data.documents)) {
-      const doc = data.documents.find(d => d.source_id === source.source_id && d.revision === source.revision);
-      const withdrawn = ['WITHDRAW_PENDING', 'DELETED'].includes(source.index_state);
-      const matches = doc && (!withdrawn || Boolean(doc.revoked_at) ||
-        ['WITHDRAW_PENDING', 'DELETED'].includes(doc.index_state));
-      return matches ? documentResult(source, esc) : '<p role="alert">最新來源與收據不符，請重新查核。</p>';
-    }
-    const cited = data.answers.some(answer => answer.sources.some(row =>
-      row.ref === source.source_id && row.version === source.revision));
-    // 他處已撤回時，本分頁沒有撤回紀錄。重讀後應已不再引用該修訂。
-    const matches = source.status === 'SKIPPED_WITHDRAWN' ? !cited :
-      data.documentTargets.some(row => sameDocument(row, source)) &&
-      !(cited && ['WITHDRAW_PENDING', 'DELETED'].includes(source.index_state));
+    const doc = Array.isArray(data.documents)
+      ? data.documents.find(d => d.source_id === source.source_id && d.revision === source.revision)
+      : undefined;
+    const withdrawn = ['WITHDRAW_PENDING', 'DELETED'].includes(source.index_state);
+    const matches = Boolean(doc) && (!withdrawn || Boolean(doc.revoked_at) ||
+      ['WITHDRAW_PENDING', 'DELETED'].includes(doc.index_state));
     return matches ? documentResult(source, esc) : '<p role="alert">最新來源與收據不符，請重新查核。</p>';
   }
   if (TERM_ACTIONS.includes(receipt.detail?.action)) {
@@ -372,31 +337,21 @@ function receiptNote(receipt, data, esc) {
 function documentControls(data, edit, esc, deadline) {
   if (!DOCUMENT_CHANNELS.includes(data.channel)) return '<p>此渠道不支援受管文件操作。</p>';
   if (!data.managedDocuments) return '<p>離線旅程帳號無法操作受管文件。</p>';
-  if (Array.isArray(data.documents)) {
-    if (!data.documents.length) return '<p>此渠道目前沒有可核對的受管文件版本。</p>';
-    return data.documents.map((doc, i) => {
-      const can = action => edit && doc.actions.includes(action);
-      return `<article><p>文件來源 ${esc(doc.source_id)} · 修訂 ${doc.revision} · ${esc(INDEX[doc.index_state] ?? doc.index_state)}
-        · ${esc(USE[doc.state] ?? doc.state)}${doc.revoked_at ? ' · 已撤回 ' + deadline(doc.revoked_at) : ''}</p>
-        ${doc.affected.length ? `<p>受影響工作：${doc.affected.map(row => `${esc(row.work_id)}（${row.next_action === 'RECONCILE' ? '需對帳' : '需重估'}）`).join('、')}</p>` : ''}
-        ${can('RECONCILE_SOURCE') ? submit('RECONCILE_SOURCE-' + i, '查核原文件索引') : ''}
-        ${can('REFRESH_QUESTIONS') ? submit('REFRESH_QUESTIONS-' + i, '更新題庫並補做量測') : ''}
-        ${can('WITHDRAW_SOURCE') ? `<label for="withdraw-reason-${i}">撤回理由（撤回後停止檢索）</label>
-          <textarea id="withdraw-reason-${i}" maxlength="500" required></textarea>
-          ${submit('WITHDRAW_SOURCE-' + i, '撤回此文件來源')}` : ''}</article>`;
-    }).join('');
+  if (!Array.isArray(data.documents)) {
+    return '<p>此據點尚未組裝受管文件與題庫操作。</p>';
   }
-  if (!data.documentTargets.length) {
-    return '<p>此渠道沒有可核對的文件來源識別（source_id）與整數修訂號（revision），無法操作文件。</p>';
-  }
-  return data.documentTargets.map((row, i) => `<article>
-    <p>文件來源 ${esc(row.source_id)} · 修訂 ${row.revision}</p>
-    ${row.replayOnly ? '<p>已提出撤回，只能查核原事件。</p>' : ''}
-    ${edit && !row.replayOnly ? submit('RECONCILE_SOURCE-' + i, '重新索引並查核') : ''}
-    ${edit ? submit('REPLAY_SOURCE-' + i, '重播來源事件並查核題庫') : ''}
-    ${edit && !row.replayOnly ? `<label for="withdraw-reason-${i}">撤回理由（撤回後停止檢索）</label>
-      <textarea id="withdraw-reason-${i}" maxlength="4000" required></textarea>
-      ${submit('WITHDRAW_SOURCE-' + i, '撤回此文件來源')}` : ''}</article>`).join('');
+  if (!data.documents.length) return '<p>此渠道目前沒有可核對的受管文件版本。</p>';
+  return data.documents.map((doc, i) => {
+    const can = action => edit && doc.actions.includes(action);
+    return `<article><p>文件來源 ${esc(doc.source_id)} · 修訂 ${doc.revision} · ${esc(INDEX[doc.index_state] ?? doc.index_state)}
+      · ${esc(USE[doc.state] ?? doc.state)}${doc.revoked_at ? ' · 已撤回 ' + deadline(doc.revoked_at) : ''}</p>
+      ${doc.affected.length ? `<p>受影響工作：${doc.affected.map(row => `${esc(row.work_id)}（${row.next_action === 'RECONCILE' ? '需對帳' : '需重估'}）`).join('、')}</p>` : ''}
+      ${can('RECONCILE_SOURCE') ? submit('RECONCILE_SOURCE-' + i, '查核原文件索引') : ''}
+      ${can('REFRESH_QUESTIONS') ? submit('REFRESH_QUESTIONS-' + i, '更新題庫並補做量測') : ''}
+      ${can('WITHDRAW_SOURCE') ? `<label for="withdraw-reason-${i}">撤回理由（撤回後停止檢索）</label>
+        <textarea id="withdraw-reason-${i}" maxlength="500" required></textarea>
+        ${submit('WITHDRAW_SOURCE-' + i, '撤回此文件來源')}` : ''}</article>`;
+  }).join('');
 }
 
 function questionBanks(data, { esc }) {
@@ -624,27 +579,16 @@ export function onboardingChange(state, item, field, receipt) {
     }
   } else if (!data.revision) return invalid;
   else if (DOCUMENT_ACTIONS.includes(action)) {
-    if (Array.isArray(data.documents)) {
-      const doc = data.documents[index];
-      if (!doc || item !== `${action}-${index}` || !doc.actions.includes(action) ||
-          value('onboard-channel') !== channel) return invalid;
-      args.source_id = doc.source_id;
-      args.revision = doc.revision;
-      args.expected_version = doc.version;
-      if (action === 'WITHDRAW_SOURCE') {
-        args.reason = value('withdraw-reason-' + index);
-        if (!args.reason || [...args.reason].length > 500) return { error: '請填寫 1 至 500 字的撤回理由。' };
-      }
-    } else {
-      const row = data.documentTargets[index];
-      if (!row || item !== `${action}-${index}` || (row.replayOnly && action !== 'REPLAY_SOURCE') ||
-          value('onboard-channel') !== channel) return invalid;
-      args.source_id = row.source_id;
-      args.revision = row.revision;
-      if (action === 'WITHDRAW_SOURCE') {
-        args.reason = value('withdraw-reason-' + index);
-        if (!args.reason) return { error: '請填寫撤回理由。' };
-      }
+    if (!data.managedDocuments || !Array.isArray(data.documents)) return invalid;
+    const doc = data.documents[index];
+    if (!doc || item !== `${action}-${index}` || !doc.actions.includes(action) ||
+        value('onboard-channel') !== channel) return invalid;
+    args.source_id = doc.source_id;
+    args.revision = doc.revision;
+    args.expected_version = doc.version;
+    if (action === 'WITHDRAW_SOURCE') {
+      args.reason = value('withdraw-reason-' + index);
+      if (!args.reason || [...args.reason].length > 500) return { error: '請填寫 1 至 500 字的撤回理由。' };
     }
   } else if (action === 'SOURCE') {
     const row = data.source_candidates?.[index];

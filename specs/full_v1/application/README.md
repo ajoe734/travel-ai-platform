@@ -452,12 +452,22 @@ CLAIM 與 RETURN，不涵蓋這兩個動作。停用後不能經由任何入口�
   啟用 `StoreSelection` 時，切回原店（A → B → A）後須重讀最新版本與文件 `version`，舊版命令回 `409`。
 - `services/application/knowledge.py`（`SourceKnowledge`）於受管導入讀取時附帶
   `can_change`、`source_candidates`、`documents`、`question_banks`。
+  讀取時逐份隔離連接器解析例外（`CapabilityUnavailableError`、`PermissionError`、`ValueError`、
+  `LookupError`、`RuntimeError`、`OSError`）：失敗文件僅移除需連接器之操作，其餘進度、來源與題庫
+  照常顯示且不洩漏例外文字；寫入仍拒絕該份操作。
   所有文件操作（`RECONCILE_SOURCE`、`WITHDRAW_SOURCE`、`SOURCE_WITHDRAW`、`REFRESH_QUESTIONS`、
   `REPLAY_SOURCE`、`SOURCE_REPLAY`）均須帶入目前 `expected_revision`、`source_id`、`revision` 與
-  `expected_version`（缺失或型別錯誤回 `400`，與最新狀態不符回 `409`），並於交易外解析連接器、
-  交易內重建畫面範圍與權限（不接受未受信任之覆寫參數）。
+  `expected_version`（缺失或型別錯誤回 `400`；來源不存在、渠道不符、無權或動作已不可用——
+  如已撤回後重送舊版、未確認業態或連接器不可用——先回 `403`；動作仍可用但 `expected_version`
+  與最新狀態不符回 `409`）。交易外解析連接器，並於獨立核對交易內重建畫面範圍與權限（不接受未受信任之覆寫參數）；
+  核對交易關閉並確認連線閒置後，再委派派送器執行外部 I/O。
+  已綁定業態之未索引文件（`PENDING`、`LAGGING`、`FAILED`）可攜帶目前 `expected_version`
+  經 `REPLAY_SOURCE`／`REFRESH_QUESTIONS` 查核狀態（回 `200` `NOT_ELIGIBLE`，零外部副作用），
+  讓遺失回應的撤回操作在未證實前保留待查保護。
   回應收據僅投影商家可見欄位（含 `#650` 題庫 `merchant` 投影與補問），不暴露供應商位置、憑證或原文。
   已撤回文件僅允許補送題庫通知或重播原撤回，不再要求已停用的上傳帳號。
+  `services/onboarding/service.py::_dispatch_document` 不在本卡 `write_scopes` 且仍由既有
+  `tests/{full_v1,db}/full_v1_onboarding/*` 直接測試，已無 HTTP 呼叫者，後續交由 `FV1-RETIRE-DUPLICATES` 收斂刪除。
 - `services/application/terms.py`（`MerchantTerms`、`TERM_ACTIONS`）透過 `create_application(..., onboarding_terms=...)`
   在既有導入渠道提供 `supplements` 投影與 `PREVIEW_TERM`／`SAVE_TERM`／`WITHDRAW_TERM`／`CHECK_TERM` 命令。
   寫入須帶 `Idempotency-Key` 並同時要求 `workbench:read` 與 `workbench:write`；

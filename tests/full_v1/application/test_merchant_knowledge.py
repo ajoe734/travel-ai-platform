@@ -73,22 +73,25 @@ def knowledge(merchant, monkeypatch):
         if sql.startswith("SELECT v.id,v.source_revision,v.revision,v.observed_at,f.predicate"):
             # context_fact 的列級權限在撤回或換版後不再提供原文或欄位。
             assert params[0] == TENANT
-            version = h.db.source_versions[TENANT, sid, revision]
-            if params[1] == "LINE" and h.db._is_source_allowed(TENANT, sid, revision, "READ"):
-                return _FakeResult(rows=[(sid, version["source_revision"], revision,
-                                          version["observed_at"], "breakfast")])
-            return _FakeResult(rows=[])
+            rows = []
+            if params[1] == "LINE":
+                for (t, doc_id, doc_rev), version in h.db.source_versions.items():
+                    if t == TENANT and h.db._is_source_allowed(t, doc_id, doc_rev, "READ"):
+                        rows.append((doc_id, version["source_revision"], doc_rev,
+                                     version["observed_at"], "breakfast"))
+            return _FakeResult(rows=rows)
         if "FROM context_dependency d" in sql:
             assert params[0] == TENANT
             return _FakeResult(rows=db.affected)
         if sql.startswith("INSERT INTO source_version"):
-            assert params == (TENANT, sid, revision, "guest_terms") and "HISTORICAL_ONLY" in sql
+            assert params[0] == TENANT and params[3] == "guest_terms" and "HISTORICAL_ONLY" in sql
+            doc_id, doc_rev = params[1], params[2]
             original = h.db.source_versions[params[:3]]
-            key = (TENANT, sid, revision + 1)
+            key = (TENANT, doc_id, doc_rev + 1)
             if key in h.db.source_versions:
                 return _FakeResult()
             h.db.source_versions[key] = dict(original, usage="HISTORICAL_ONLY")
-            return _FakeResult((revision + 1,))
+            return _FakeResult((doc_rev + 1,))
         if sql.startswith("INSERT INTO scope_event"):
             tenant, actor, action, subject, detail = params
             assert (tenant, actor) == (TENANT, ACTOR["actor_id"])
@@ -426,3 +429,93 @@ def test_replay_withdrawn_document_after_ingestion_account_retirement(merchant, 
     assert call(app, "POST", WRITE, body=_command(withdrawn, "REFRESH_QUESTIONS"))[0] == 200
     assert call(app, "POST", WRITE, body=_command(withdrawn, "WITHDRAW_SOURCE", reason="停止使用"))[0] == 200
     assert sum(row[0] == "WITHDRAW" for row in h.db.audits) == 1
+
+
+@pytest.mark.parametrize("index_state", ["PENDING", "LAGGING"])
+def test_replay_unindexed_pending_and_lagging_documents_returns_not_eligible(merchant, monkeypatch, index_state):
+    config, h = knowledge(merchant, monkeypatch)
+    app = create_application(**config)
+    assert call(app, "POST", WRITE, body=START)[0] == 200
+    doc_key = (h.tenant, h.source, h.target["revision"])
+    h.db.doc_syncs[doc_key]["index_state"] = index_state
+    h.db.doc_syncs[doc_key]["revoked_at"] = None
+
+    status, view, _ = call(app, "GET", READ)
+    assert status == 200
+    doc, = view["documents"]
+    assert doc["index_state"] == index_state
+    assert "REFRESH_QUESTIONS" not in doc["actions"]
+
+    before_engine, before_observed = list(h.engine.calls), list(h.observed)
+    replay_status, replay_body, _ = call(app, "POST", WRITE, body=_command(doc, "REPLAY_SOURCE"))
+    assert replay_status == 200, replay_body
+    source = replay_body["source"]
+    assert source["index_state"] == index_state
+    assert source["status"] == "NOT_ELIGIBLE"
+    assert source["retryable"] is False
+    assert source["index_change"] is None
+    assert h.engine.calls == before_engine and h.observed == before_observed
+
+    missing = _command(doc, "REPLAY_SOURCE")
+    del missing["args"]["expected_version"]
+    assert call(app, "POST", WRITE, body=missing)[0] == 400
+    stale = _command(doc, "REPLAY_SOURCE")
+    stale["args"]["expected_version"] = "stale"
+    assert call(app, "POST", WRITE, body=stale)[0] == 409
+
+    # 未決業態仍拒絕查核未索引文件。
+    multi_app = create_application(**config)
+    assert call(multi_app, "POST", WRITE, body=dict(
+        START, channel="WEB", args=dict(services=["agency", "lodging"], work=["booking"]),
+    ))[0] == 200
+    h.db.doc_syncs[doc_key]["channel"] = "WEB"
+    web_doc, = call(multi_app, "GET", READ.replace("LINE", "WEB"))[1]["documents"]
+    assert web_doc["vertical"] is None
+    assert call(multi_app, "POST", WRITE, body=dict(_command(web_doc, "REPLAY_SOURCE"), channel="WEB"))[0] == 403
+
+
+@pytest.mark.parametrize("exc", [
+    PermissionError("denied"),
+    ValueError("internal secret path"),
+    LookupError("missing connector"),
+    RuntimeError("boom"),
+])
+def test_single_document_connector_resolution_failure_isolated_on_read_and_rejected_on_write(merchant, monkeypatch, exc):
+    config, h = knowledge(merchant, monkeypatch)
+    first_id, first_rev = h.source, h.target["revision"]
+    second = h.stage(("第二份文件說明。",), ("meeting", "碼頭", "第二份文件集合於碼頭"))
+    second_id, second_rev = second["source_id"], second["revision"]
+
+    def resolve(tenant, ref, rev):
+        assert tenant == TENANT
+        assert h.db.info.transaction_status.name == "IDLE"
+        if (ref, rev) == (second_id, second_rev):
+            raise exc
+        return h.ingestion
+
+    runtime = Onboarding({}, question_bank=config["onboarding"].question_bank, ingestion_connector_for=resolve)
+    app = create_application(**dict(config, onboarding=runtime))
+    assert call(app, "POST", WRITE, body=START)[0] == 200
+
+    status, view, _ = call(app, "GET", READ)
+    assert status == 200, view
+    serialized = json.dumps(view, ensure_ascii=False)
+    for leak in ("internal secret path", "missing connector", "boom"):
+        assert leak not in serialized
+    by_id = {d["source_id"]: d for d in view["documents"]}
+    assert set(by_id) == {first_id, second_id}
+    assert by_id[first_id]["actions"] == ["RECONCILE_SOURCE", "WITHDRAW_SOURCE"]
+    assert by_id[second_id]["actions"] == []
+    assert view["revision"] == 1
+    assert {s["ref"] for s in view["source_candidates"]} == {first_id, second_id}
+    assert view["question_banks"]
+
+    # 失敗文件拒絕需連接器之寫入且不洩漏例外訊息；正常文件仍可對帳索引。
+    for action, extra in (("RECONCILE_SOURCE", {}), ("WITHDRAW_SOURCE", {"reason": "嘗試撤回"})):
+        st, err, _ = call(app, "POST", WRITE, body=_command(by_id[second_id], action, **extra))
+        assert st == 403
+        assert "internal secret path" not in json.dumps(err, ensure_ascii=False)
+    assert not any(row[0] == "WITHDRAW" for row in h.db.audits)
+
+    ok_status, ok_body, _ = call(app, "POST", WRITE, body=_command(by_id[first_id], "RECONCILE_SOURCE"))
+    assert ok_status == 200 and ok_body["detail"]["index_state"] == "INDEXED"

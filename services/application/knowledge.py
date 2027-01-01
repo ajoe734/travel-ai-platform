@@ -106,7 +106,13 @@ class SourceKnowledge:
                 if (wanted is None or (ref, rev) == wanted) and (instance is None or instance_id == instance):
                     targets.append((ref, rev))
         sync._assert_session_connection_idle(session)
-        return {(ref, rev): resolver(context.tenant_id, ref, rev) for ref, rev in targets}
+        resolved = {}
+        for ref, rev in targets:
+            try:
+                resolved[(ref, rev)] = resolver(context.tenant_id, ref, rev)
+            except (CapabilityUnavailableError, PermissionError, ValueError, LookupError, RuntimeError, OSError):
+                resolved[(ref, rev)] = None
+        return resolved
 
     def read(self, command, context, channel, data, resolved):
         command.require("MANAGER")
@@ -197,7 +203,7 @@ class SourceKnowledge:
             yield item, connector
 
     def check_document(self, command, context, channel, revision, action, args, resolved):
-        """在來源命令的同一筆交易重建畫面範圍。外部派送由原導入服務負責。"""
+        """在獨立核對交易內重建畫面範圍、動作權限與版本；核對交易關閉並確認連線閒置後，再由 StoreServices.onboard 委派派送器執行外部 I/O。"""
         command.require("MANAGER")
         require_store_session(command.conn, context, self.store.repository, self.store.environment, manager=True)
         data = self.store.onboarding.resume(command, channel)
@@ -208,10 +214,11 @@ class SourceKnowledge:
         for item, connector in self._documents(command, context, channel, data, {}, True, resolved):
             if (item["source_id"], item["revision"]) != (args["source_id"], args["revision"]):
                 continue
-            # 已提交版本的重播只補題庫缺件，不會重新上傳或刪除文件。
+            # 已提交版本的重播只補題庫缺件，或查核未索引文件的目前狀態（可回 NOT_ELIGIBLE），
+            # 不會重新上傳或刪除文件。
             withdrawn = item["revoked_at"] is not None
             replay = item["vertical"] in data["services"] and (
-                (action == "REFRESH_QUESTIONS" and (withdrawn or item["index_state"] == "INDEXED"))
+                action == "REFRESH_QUESTIONS"
                 or (action == "WITHDRAW_SOURCE" and withdrawn and item["version"] == args["expected_version"])
             )
             if action not in item["actions"] and not replay:

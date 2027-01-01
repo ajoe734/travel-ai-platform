@@ -6,12 +6,16 @@ import {
 
 const copy = structuredClone;
 const sourceAttempt = pending => pending?.action === 'onboard' && DOCUMENT_ACTIONS.includes(pending.body.action);
+const sourceTarget = ({ action, channel, expected_revision, args: { source_id, revision } }) => ({
+  action, channel, expected_revision, args: { source_id, revision },
+});
 function replayBody({ channel, expected_revision, args: { source_id, revision } }, data) {
   const doc = Array.isArray(data?.documents)
     ? data.documents.find(d => d.source_id === source_id && d.revision === revision)
     : undefined;
-  const args = doc ? { source_id, revision, expected_version: doc.version } : { source_id, revision };
-  return { action: 'REPLAY_SOURCE', channel, expected_revision, args };
+  if (!doc) return undefined;
+  return { action: 'REPLAY_SOURCE', channel, expected_revision,
+    args: { source_id, revision, expected_version: doc.version } };
 }
 export const isWorkLease = action => ['take-over', 'return-to-ai'].includes(action);
 const sessionError = error => [401, 403].includes(error.status) ||
@@ -252,7 +256,7 @@ export class Interaction {
         'follow-up': ['complaint_id', 'expected_revision'], resolve: ['complaint_id', 'expected_revision'],
         accept: ['quote'] };
       const retained = Object.fromEntries((fields[action] ?? []).filter(k => Object.hasOwn(body, k)).map(k => [k, body[k]]));
-      if (sourceAttempt({ action, body })) Object.assign(retained, replayBody(body), { action: body.action });
+      if (sourceAttempt({ action, body })) Object.assign(retained, sourceTarget(body));
       // Work ID 已在 resource。租約也逐欄取值，不能保留 reason、ai_proposal 或額外的巢狀內容。
       if (isWorkLease(action) && object(body.expected_lease)) {
         const { thread_id, attempt_id, owner_epoch } = body.expected_lease;
@@ -507,7 +511,7 @@ export class Interaction {
       this.#pending.get(resource) === pending && route.group === 'onboarding', 'STALE_FORM');
     const { api, context } = this.#session;
     const body = replayBody(pending.body, data);
-    check(storeChangeAllowed(route.group, data, 'onboard', body), 'STALE_FORM');
+    check(body && storeChangeAllowed(route.group, data, 'onboard', body), 'STALE_FORM');
     const current = ++this.#serial;
     this.#state = { route, data, version, phase: 'SUBMITTING', actions: [], pending };
     try {
@@ -684,7 +688,8 @@ export class Interaction {
             if (sourceAttempt(pending)) {
               // 唯讀或暫時不可用時保留待查。能寫入時，依原導入版次與原文件修訂判定能否重播。
               if (view.phase === 'UNAVAILABLE' || !view.actions.includes('onboard')) return;
-              if (!storeChangeAllowed(route.group, view.data, 'onboard', replayBody(pending.body, view.data))) {
+              const replay = replayBody(pending.body, view.data);
+              if (!replay || !storeChangeAllowed(route.group, view.data, 'onboard', replay)) {
                 this.#pending.delete(resource);
                 this.#state.previousChange = true;
                 return;
@@ -852,7 +857,7 @@ export class Interaction {
     const command = { action, body, version, key };
     if (reusable) this.#lastAttempt.set(attemptKey, { key, resource });
     const pending = { action, key: command.key, body };
-    if (sourceAttempt(pending)) pending.body = { ...replayBody(body), action: body.action };
+    if (sourceAttempt(pending)) pending.body = sourceTarget(body);
     if (route.group === 'traveler' && action === 'accept') pending.version = version;
     const edited = this.#drafts.get(draft);
     if (edited) edited.submitted = true;
