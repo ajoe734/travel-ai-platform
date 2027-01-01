@@ -82,8 +82,76 @@ async function startHost(options) {
   }
 }
 
-const hostInitMs = new WeakMap();
-const userSignInMs = new WeakMap();
+function sanitizeTimingError(error) {
+  return String(error ?? '')
+    .replace(/\x1b\[[0-9;]*m/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
+function createStepTimer(testInfo) {
+  const completed = [];
+  let current = null;
+  let firstFailed = null;
+  const annotation = { type: 'timing', description: 'status=started' };
+  testInfo.annotations.push(annotation);
+  const format = (done = false) => {
+    const parts = completed.map(([name, ms]) => `${name}_ms=${ms}`);
+    parts.push(`steps_total_ms=${completed.reduce((sum, [, ms]) => sum + ms, 0)}`);
+    if (firstFailed) {
+      parts.push(`first_failed_action=${firstFailed.name}`);
+      parts.push(`first_failed_ms=${firstFailed.ms}`);
+      parts.push(`first_failed_error=${firstFailed.error}`);
+    } else if (current && !done) {
+      parts.push(`first_failed_action=${current.name}`);
+      parts.push(`in_flight_ms=${Math.round(performance.now() - current.started)}`);
+    } else {
+      parts.push('first_failed_action=none');
+    }
+    return parts.join(', ');
+  };
+  return {
+    async run(name, fn) {
+      const started = performance.now();
+      const errorsBefore = testInfo.errors?.length ?? 0;
+      current = { name, started };
+      annotation.description = format(false);
+      try {
+        const result = await fn();
+        const ms = Math.round(performance.now() - started);
+        completed.push([name, ms]);
+        if ((testInfo.errors?.length ?? 0) > errorsBefore && !firstFailed) {
+          firstFailed = {
+            name,
+            ms,
+            completed: true,
+            error: sanitizeTimingError(testInfo.errors[errorsBefore]?.message ?? 'soft assertion failed'),
+          };
+        }
+        current = null;
+        annotation.description = format(false);
+        return result;
+      } catch (error) {
+        const ms = Math.round(performance.now() - started);
+        if (!firstFailed) {
+          firstFailed = {
+            name,
+            ms,
+            completed: false,
+            error: sanitizeTimingError(error?.message ?? error),
+          };
+        }
+        current = null;
+        annotation.description = format(true);
+        throw error;
+      }
+    },
+    finish() {
+      annotation.description = format(true);
+    },
+  };
+}
 
 const test = base.extend({
   open: async ({}, use, testInfo) => {
@@ -93,9 +161,7 @@ const test = base.extend({
       if (failCase && testInfo.title.split(' ')[0] === failCase) {
         throw new Error(`負測注入前段失敗：${failCase}`);
       }
-      const started = performance.now();
       const host = await startHost(options);
-      hostInitMs.set(host, Math.round(performance.now() - started));
       hosts.push(host);
       return host;
     });
@@ -142,7 +208,6 @@ const test = base.extend({
   signIn: async ({ browser, open }, use) => {
     const contexts = [], problems = [], pairs = [];
     await use(async (host, token) => {
-      const started = performance.now();
       const context = await browser.newContext(token ? { extraHTTPHeaders: { Authorization: `Bearer ${token}` } } : {});
       contexts.push(context);
       const page = await context.newPage();
@@ -166,7 +231,6 @@ const test = base.extend({
       pairs.push({ host, sent });
       await page.goto(`${host.url}/thread-workbench.html`);
       const user = { context, page, sent, posts: action => sent.filter(c => c.method === 'POST' && (!action || c.action === action)) };
-      userSignInMs.set(user, Math.round(performance.now() - started));
       return user;
     });
     // 瀏覽器收到的每個 /v1 回應都對得上 Application 產生的 trace，沒有其他來源。
@@ -924,106 +988,117 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
 });
 
 test('FLOW-01 接手、回覆、轉接查核、交還與鍵盤交代草稿，逐步核對資料庫', async ({ open, signIn }, testInfo) => {
-  const host = await open();
-  const user = await signIn(host, 'staff');
-  const { page, posts } = user;
-  const loginStart = performance.now();
-  await queued(user, host);
-  const loginMs = Math.round(performance.now() - loginStart);
-  const stepsStart = performance.now();
-  await expect(page.locator(`li[data-event-id="${host.inbound}"]`)).toBeVisible();
-  let facts = await host.facts();
-  const waiting = [[1, 'AI_ACTIVE', host.ai], [2, 'HUMAN_REQUESTED', host.ai], [3, 'HUMAN_QUEUED', host.ai]];
-  expect(facts).toMatchObject({ leases: waiting, case: ['AI_AGENT', host.ai, 0], ownership: [], work_events: [],
-    replies: [], reply_outbox: [], queued: [], transfers: [] });
+  const timer = createStepTimer(testInfo);
+  try {
+    const host = await timer.run('db_init', () => open());
+    const user = await timer.run('sign_in', () => signIn(host, 'staff'));
+    const { page, posts } = user;
+    const waiting = [[1, 'AI_ACTIVE', host.ai], [2, 'HUMAN_REQUESTED', host.ai], [3, 'HUMAN_QUEUED', host.ai]];
+    let facts, reply;
 
-  await page.fill('#take-over-reason', '   ');
-  await page.locator('#claim-btn').press('Enter');
-  await expect(page.locator('#claim-error')).toContainText('請填寫接手原因');
-  await expect(page.locator('#take-over-reason')).toBeFocused();
-  expect(posts()).toHaveLength(0);
-  await unchanged(host, facts, '接手原因空白');
-  await page.fill('#take-over-reason', '旅客要求改期');
-  await page.click('#claim-btn');
-  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
-  await expect(app(page)).toContainText(`Owner：${host.staff}`);
-  const claimed = only(posts('claim'));
-  expect(claimed.key).toMatch(UUID);
-  expect(claimed.body).toEqual({ expected_epoch: 3 });
-  expect(only(posts('take-over')).body).toEqual({ case_id: host.case, reason: '旅客要求改期',
-    expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } });
-  facts = await host.facts();
-  expect(facts).toMatchObject({ leases: [...waiting, [4, 'HUMAN_ACTIVE', host.staff]],
-    case: ['EMPLOYEE', host.staff, 1], ownership: [[1, 'EXECUTION', host.staff], [1, 'REPLY', host.staff]],
-    work_events: [['work.taken_over', 1]] });
-  expect(facts.lease_events.at(-1)).toEqual(['CLAIM', claimed.key, 4]);
+    await timer.run('login_thread', async () => {
+      await queued(user, host);
+      await expect(page.locator(`li[data-event-id="${host.inbound}"]`)).toBeVisible();
+      facts = await host.facts();
+      expect(facts).toMatchObject({ leases: waiting, case: ['AI_AGENT', host.ai, 0], ownership: [], work_events: [],
+        replies: [], reply_outbox: [], queued: [], transfers: [] });
+    });
 
-  await page.fill('#reply-text', '已為您查核保留');
-  await page.click('#reply-submit');
-  await expect(page.locator('li.event')).toHaveCount(2);
-  await expect(page.locator('#reply-text')).toHaveValue('');
-  const reply = only(posts('reply'));
-  expect(reply.key).toMatch(UUID);
-  expect(reply.body).toEqual({ expected_epoch: 4, causation_id: host.inbound, text: '已為您查核保留' });
-  // 已排入待送，但沒有送達回執，畫面不得顯示為已送出。
-  await expect(page.locator(`li[data-event-id="${reply.key}"]`)).toContainText('尚未確認，不得顯示為已送出');
-  facts = await host.facts();
-  expect(facts).toMatchObject({ replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]],
-    queued: [[reply.key, 4, '已為您查核保留', true]] });
+    await timer.run('claim', async () => {
+      await page.fill('#take-over-reason', '   ');
+      await page.locator('#claim-btn').press('Enter');
+      await expect(page.locator('#claim-error')).toContainText('請填寫接手原因');
+      await expect(page.locator('#take-over-reason')).toBeFocused();
+      expect(posts()).toHaveLength(0);
+      await unchanged(host, facts, '接手原因空白');
+      await page.fill('#take-over-reason', '旅客要求改期');
+      await page.click('#claim-btn');
+      await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+      await expect(app(page)).toContainText(`Owner：${host.staff}`);
+      const claimed = only(posts('claim'));
+      expect(claimed.key).toMatch(UUID);
+      expect(claimed.body).toEqual({ expected_epoch: 3 });
+      expect(only(posts('take-over')).body).toEqual({ case_id: host.case, reason: '旅客要求改期',
+        expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } });
+      facts = await host.facts();
+      expect(facts).toMatchObject({ leases: [...waiting, [4, 'HUMAN_ACTIVE', host.staff]],
+        case: ['EMPLOYEE', host.staff, 1], ownership: [[1, 'EXECUTION', host.staff], [1, 'REPLY', host.staff]],
+        work_events: [['work.taken_over', 1]] });
+      expect(facts.lease_events.at(-1)).toEqual(['CLAIM', claimed.key, 4]);
+    });
 
-  const voice = page.locator(`li[data-session-id="${host.voice}"]`);
-  await page.click('#transfer-submit');
-  await expect(app(page)).toContainText('已送出轉接請求');
-  // 轉接中的通話不能再次提出轉接，Session 列要看得出原因。
-  await expect(page.locator('#transfer-submit')).toHaveCount(0);
-  await expect.soft(voice).toContainText('轉接中', { timeout: 1_000 });
-  const attempt = async () => only((await host.facts()).transfers);
-  const requested = only(posts('transfer')), transferId = requested.key;
-  expect(transferId).toMatch(UUID);
-  expect(await requested.response.json()).toMatchObject({ state: 'REQUESTED', attempt_id: transferId });
-  expect(await attempt()).toEqual([transferId, 'REQUESTED', 'TRANSFERRING']);
-  await page.click('#check-transfer-btn');
-  await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
-  await host.send('pbx', { state: 'RINGING' });
-  await page.click('#check-transfer-btn');
-  await expect(app(page)).toContainText('已查核尚未接通（RINGING');
-  await host.send('pbx', { state: 'BRIDGED_CONNECTED' });
-  await page.click('#check-transfer-btn');
-  await expect(app(page)).toContainText('已查核接通');
-  expect(await attempt()).toEqual([transferId, 'CONNECTED', 'CLOSED']);
-  expect(posts('transfer-evidence').map(c => c.body)).toEqual(Array(3).fill(
-    { case_id: host.voice_case, session_id: host.voice, attempt_id: transferId }));
+    await timer.run('reply', async () => {
+      await page.fill('#reply-text', '已為您查核保留');
+      await page.click('#reply-submit');
+      await expect(page.locator('li.event')).toHaveCount(2);
+      await expect(page.locator('#reply-text')).toHaveValue('');
+      reply = only(posts('reply'));
+      expect(reply.key).toMatch(UUID);
+      expect(reply.body).toEqual({ expected_epoch: 4, causation_id: host.inbound, text: '已為您查核保留' });
+      // 已排入待送，但沒有送達回執，畫面不得顯示為已送出。
+      await expect(page.locator(`li[data-event-id="${reply.key}"]`)).toContainText('尚未確認，不得顯示為已送出');
+      facts = await host.facts();
+      expect(facts).toMatchObject({ replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]],
+        queued: [[reply.key, 4, '已為您查核保留', true]] });
+    });
 
-  await page.fill('#return-summary', '已改期，待系統確認');
-  await page.fill('#return-unresolved', '確認車次\n寄送新票');
-  await page.click('#release-btn');
-  await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
-  await expect(app(page)).toContainText(`Owner：${host.ai}`);
-  const released = only(posts('release'));
-  expect(released.key).toMatch(UUID);
-  expect(released.body).toEqual({ expected_epoch: 4 });
-  expect(only(posts('return-to-ai')).body).toEqual({ case_id: host.case,
-    ai_proposal: { summary: '已改期，待系統確認', unresolved: ['確認車次', '寄送新票'] },
-    expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 5 } });
-  facts = await host.facts();
-  expect(facts).toMatchObject({
-    leases: [...waiting, [4, 'HUMAN_ACTIVE', host.staff], [5, 'AI_RESUME_PENDING', host.staff], [6, 'AI_ACTIVE', host.ai]],
-    case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
-    replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]],
-    queued: [[reply.key, 4, '已為您查核保留', true]] });
-  expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
-  expect(facts.lease_events[3]).toEqual(['RETURN', released.key, 5]);
-  expect(posts().map(c => [c.action, c.status])).toEqual([['claim', 200], ['take-over', 200], ['reply', 200],
-    ['transfer', 200], ['transfer-evidence', 200], ['transfer-evidence', 200], ['transfer-evidence', 200],
-    ['release', 200], ['return-to-ai', 200]]);
-  await page.click('#back-btn');
-  await expect(page.locator('#thread-id-input')).toBeVisible();
+    await timer.run('transfer_check', async () => {
+      const voice = page.locator(`li[data-session-id="${host.voice}"]`);
+      await page.click('#transfer-submit');
+      await expect(app(page)).toContainText('已送出轉接請求');
+      // 轉接中的通話不能再次提出轉接，Session 列要看得出原因。
+      await expect(page.locator('#transfer-submit')).toHaveCount(0);
+      await expect.soft(voice).toContainText('轉接中', { timeout: 1_000 });
+      const attempt = async () => only((await host.facts()).transfers);
+      const requested = only(posts('transfer')), transferId = requested.key;
+      expect(transferId).toMatch(UUID);
+      expect(await requested.response.json()).toMatchObject({ state: 'REQUESTED', attempt_id: transferId });
+      expect(await attempt()).toEqual([transferId, 'REQUESTED', 'TRANSFERRING']);
+      await page.click('#check-transfer-btn');
+      await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
+      await host.send('pbx', { state: 'RINGING' });
+      await page.click('#check-transfer-btn');
+      await expect(app(page)).toContainText('已查核尚未接通（RINGING');
+      await host.send('pbx', { state: 'BRIDGED_CONNECTED' });
+      await page.click('#check-transfer-btn');
+      await expect(app(page)).toContainText('已查核接通');
+      expect(await attempt()).toEqual([transferId, 'CONNECTED', 'CLOSED']);
+      expect(posts('transfer-evidence').map(c => c.body)).toEqual(Array(3).fill(
+        { case_id: host.voice_case, session_id: host.voice, attempt_id: transferId }));
+    });
 
-  await test.step('鍵盤續填交代草稿，只有正式發布內容進入工作', () => reviewProposalDraft(user, false));
-  testInfo.annotations.push({
-    type: 'timing',
-    description: `db_init_ms=${hostInitMs.get(host)}, sign_in_ms=${userSignInMs.get(user)}, login_thread_ms=${loginMs}, steps_ms=${Math.round(performance.now() - stepsStart)}`,
-  });
+    await timer.run('release', async () => {
+      await page.fill('#return-summary', '已改期，待系統確認');
+      await page.fill('#return-unresolved', '確認車次\n寄送新票');
+      await page.click('#release-btn');
+      await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+      await expect(app(page)).toContainText(`Owner：${host.ai}`);
+      const released = only(posts('release'));
+      expect(released.key).toMatch(UUID);
+      expect(released.body).toEqual({ expected_epoch: 4 });
+      expect(only(posts('return-to-ai')).body).toEqual({ case_id: host.case,
+        ai_proposal: { summary: '已改期，待系統確認', unresolved: ['確認車次', '寄送新票'] },
+        expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 5 } });
+      facts = await host.facts();
+      expect(facts).toMatchObject({
+        leases: [...waiting, [4, 'HUMAN_ACTIVE', host.staff], [5, 'AI_RESUME_PENDING', host.staff], [6, 'AI_ACTIVE', host.ai]],
+        case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
+        replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]],
+        queued: [[reply.key, 4, '已為您查核保留', true]] });
+      expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
+      expect(facts.lease_events[3]).toEqual(['RETURN', released.key, 5]);
+      expect(posts().map(c => [c.action, c.status])).toEqual([['claim', 200], ['take-over', 200], ['reply', 200],
+        ['transfer', 200], ['transfer-evidence', 200], ['transfer-evidence', 200], ['transfer-evidence', 200],
+        ['release', 200], ['return-to-ai', 200]]);
+      await page.click('#back-btn');
+      await expect(page.locator('#thread-id-input')).toBeVisible();
+    });
+
+    await timer.run('proposal_draft', () =>
+      test.step('鍵盤續填交代草稿，只有正式發布內容進入工作', () => reviewProposalDraft(user, false)));
+  } finally {
+    timer.finish();
+  }
 });
 
 test('FLOW-DECISION 退款與訂位決定，逐步核對資料庫', async ({ open, signIn }) => {
@@ -3021,47 +3096,62 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
 });
 
 test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核與交還，每次寫入連點四下都只成立一筆', async ({ open, signIn }, testInfo) => {
-  const host = await open();
-  const user = await signIn(host, 'staff');
-  const { page, posts } = user;
-  const loginStart = performance.now();
-  await tapThread(user, host);
-  const loginMs = Math.round(performance.now() - loginStart);
-  const stepsStart = performance.now();
-  await tapRapidly(user, 'claim-btn', 'claim');
-  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
-  await type(page, 'reply-text', '已為您查核保留');
-  await tapRapidly(user, 'reply-submit', 'reply');
-  await expect(page.locator('li.event')).toHaveCount(2);
-  await tapRapidly(user, 'transfer-submit', 'transfer');
-  await expect(app(page)).toContainText('已送出轉接請求');
-  await expect(app(page)).toContainText('尚未接通');
-  const reply = only(posts('reply')), { key, body } = only(posts('transfer'));
-  expect(key).toMatch(UUID);
-  expect(body).toEqual({ session_id: host.voice });
-  for (const [state, text] of [[null, '尚未接通（REQUESTED'], ['RINGING', '尚未接通（RINGING'], ['BRIDGED_CONNECTED', '接通']]) {
-    if (state) await host.send('pbx', { state });
-    await tapRapidly(user, 'check-transfer-btn', 'transfer-evidence');
-    await expect(app(page)).toContainText(`已查核${text}`);
+  const timer = createStepTimer(testInfo);
+  try {
+    const host = await timer.run('db_init', () => open());
+    const user = await timer.run('sign_in', () => signIn(host, 'staff'));
+    const { page, posts } = user;
+    let reply, key;
+
+    await timer.run('login_thread', () => tapThread(user, host));
+
+    await timer.run('claim', async () => {
+      await tapRapidly(user, 'claim-btn', 'claim');
+      await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+    });
+
+    await timer.run('reply', async () => {
+      await type(page, 'reply-text', '已為您查核保留');
+      await tapRapidly(user, 'reply-submit', 'reply');
+      await expect(page.locator('li.event')).toHaveCount(2);
+    });
+
+    await timer.run('transfer_check', async () => {
+      await tapRapidly(user, 'transfer-submit', 'transfer');
+      await expect(app(page)).toContainText('已送出轉接請求');
+      await expect(app(page)).toContainText('尚未接通');
+      reply = only(posts('reply'));
+      const transfer = only(posts('transfer'));
+      key = transfer.key;
+      const { body } = transfer;
+      expect(key).toMatch(UUID);
+      expect(body).toEqual({ session_id: host.voice });
+      for (const [state, text] of [[null, '尚未接通（REQUESTED'], ['RINGING', '尚未接通（RINGING'], ['BRIDGED_CONNECTED', '接通']]) {
+        if (state) await host.send('pbx', { state });
+        await tapRapidly(user, 'check-transfer-btn', 'transfer-evidence');
+        await expect(app(page)).toContainText(`已查核${text}`);
+      }
+      for (const { body: checked } of posts('transfer-evidence')) {
+        expect(checked).toEqual({ case_id: host.voice_case, session_id: host.voice, attempt_id: key });
+      }
+    });
+
+    await timer.run('release', async () => {
+      await type(page, 'return-summary', '已改期，待系統確認');
+      await tapRapidly(user, 'release-btn', 'release');
+      await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+      expect(writes(posts)).toEqual(['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai']);
+      expect(posts().every(c => c.status === 200)).toBe(true);
+      const facts = await host.facts();
+      expect(facts).toMatchObject({ case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
+        replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]], queued: [[reply.key, 4, '已為您查核保留', true]],
+        transfers: [[key, 'CONNECTED', 'CLOSED']], links: [[key]] });
+      expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
+      expect(await host.send('provider')).toBe(1);
+    });
+  } finally {
+    timer.finish();
   }
-  for (const { body: checked } of posts('transfer-evidence')) {
-    expect(checked).toEqual({ case_id: host.voice_case, session_id: host.voice, attempt_id: key });
-  }
-  await type(page, 'return-summary', '已改期，待系統確認');
-  await tapRapidly(user, 'release-btn', 'release');
-  await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
-  expect(writes(posts)).toEqual(['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai']);
-  expect(posts().every(c => c.status === 200)).toBe(true);
-  const facts = await host.facts();
-  expect(facts).toMatchObject({ case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
-    replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]], queued: [[reply.key, 4, '已為您查核保留', true]],
-    transfers: [[key, 'CONNECTED', 'CLOSED']], links: [[key]] });
-  expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
-  expect(await host.send('provider')).toBe(1);
-  testInfo.annotations.push({
-    type: 'timing',
-    description: `db_init_ms=${hostInitMs.get(host)}, sign_in_ms=${userSignInMs.get(user)}, login_thread_ms=${loginMs}, steps_ms=${Math.round(performance.now() - stepsStart)}`,
-  });
 });
 
 test('TOUCH-DECISION-FLOW 只用觸控完成退款與訂位決定，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {

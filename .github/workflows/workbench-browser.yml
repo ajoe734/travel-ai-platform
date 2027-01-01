@@ -252,10 +252,11 @@ jobs:
           echo "PYTHON=$RUNNER_TEMP/venv/bin/python" >> "$GITHUB_ENV"
       - name: Confirm missing or invalid API results fail
         run: |
+          set -o pipefail
           must_fail() {
             local reason=$1 log="$RUNNER_TEMP/negative.log"; shift
-            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; exit 1; fi
-            grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::失敗原因不是「$reason」：$*"; exit 1; }
+            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; return 1; fi
+            grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::失敗原因不是「$reason」：$*"; return 1; }
             echo "如預期失敗：$*"
           }
           gate="$RUNNER_TEMP/gate.mjs" results=api-test-results/results.json
@@ -319,10 +320,10 @@ jobs:
           NEW_TOUCH_CASES='TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-DECISION-RENEW TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS TOUCH-REPAINT-REPLY TOUCH-REPAINT-TRANSFER TOUCH-REPAINT-CUT TOUCH-REPAINT-LOST TOUCH-REPAINT-RESEND TOUCH-RELEASE-AGAIN'
           must_fail_all() {
             local log="$RUNNER_TEMP/negative.log" reasons=$1; shift
-            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; exit 1; fi
+            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; return 1; fi
             while IFS= read -r reason; do
               [ -z "$reason" ] && continue
-              grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::缺少失敗原因「$reason」：$*"; exit 1; }
+              grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::缺少失敗原因「$reason」：$*"; return 1; }
             done <<< "$reasons"
             echo "如預期失敗：$*"
           }
@@ -336,28 +337,13 @@ jobs:
             reasons=$(printf 'chromium-touch %s 有 0 筆結果\nfirefox-touch %s 有 0 筆結果\nwebkit-touch %s 有 0 筆結果' "$id" "$id" "$id")
             must_fail_all "$reasons" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/base-results.json"
           done
-          # 單跑 FLOW-01（三種桌面瀏覽器）與 TOUCH-FLOW（三種觸控瀏覽器），保留單跑結果對照整組耗時、初始化與登入分段。
-          run --grep 'FLOW-01 '
-          cp "$results" "$RUNNER_TEMP/standalone-flow-01-results.json"
-          {
-            echo "### 單跑收證：FLOW-01（對照整組耗時、初始化與登入分段）"
-            env REQUIRED_CASES=FLOW-01 REQUIRED_TOUCH_CASES= node "$gate" "$RUNNER_TEMP/standalone-flow-01-results.json"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          must_fail_all "$(printf 'chromium FLOW-DECISION 有 0 筆結果\nfirefox FLOW-DECISION 有 0 筆結果\nwebkit FLOW-DECISION 有 0 筆結果')" \
-            env REQUIRED_CASES='FLOW-01 FLOW-DECISION' REQUIRED_TOUCH_CASES= node "$gate" "$RUNNER_TEMP/standalone-flow-01-results.json"
-          run --grep 'TOUCH-FLOW '
-          cp "$results" "$RUNNER_TEMP/standalone-touch-flow-results.json"
-          {
-            echo "### 單跑收證：TOUCH-FLOW（對照整組耗時、初始化與登入分段）"
-            env REQUIRED_CASES= REQUIRED_TOUCH_CASES=TOUCH-FLOW node "$gate" "$RUNNER_TEMP/standalone-touch-flow-results.json"
-          } | tee -a "$GITHUB_STEP_SUMMARY"
-          must_fail_all "$(printf 'chromium-touch TOUCH-DECISION-FLOW 有 0 筆結果\nfirefox-touch TOUCH-DECISION-FLOW 有 0 筆結果\nwebkit-touch TOUCH-DECISION-FLOW 有 0 筆結果')" \
-            env REQUIRED_CASES= REQUIRED_TOUCH_CASES='TOUCH-FLOW TOUCH-DECISION-FLOW' node "$gate" "$RUNNER_TEMP/standalone-touch-flow-results.json"
           # 以真實 Playwright 單獨執行新增的桌面與觸控獨立案例，確認可分別重跑且漏跑其他瀏覽器會被拒。
+          rm -rf api-test-results
           run --project=chromium --grep 'FLOW-DECISION '
           env REQUIRED_BROWSERS=chromium REQUIRED_CASES=FLOW-DECISION REQUIRED_TOUCH_CASES= node "$gate" "$results"
           must_fail_all "$(printf 'firefox FLOW-DECISION 有 0 筆結果\nwebkit FLOW-DECISION 有 0 筆結果')" \
             env REQUIRED_CASES=FLOW-DECISION REQUIRED_TOUCH_CASES= node "$gate" "$results"
+          rm -rf api-test-results
           run --project=chromium-touch --grep 'TOUCH-DECISION-RENEW '
           env REQUIRED_BROWSERS=chromium REQUIRED_CASES= REQUIRED_TOUCH_CASES=TOUCH-DECISION-RENEW node "$gate" "$results"
           must_fail_all "$(printf 'firefox-touch TOUCH-DECISION-RENEW 有 0 筆結果\nwebkit-touch TOUCH-DECISION-RENEW 有 0 筆結果')" \
@@ -427,20 +413,247 @@ jobs:
             synth flaky webkit-touch "$id" SRC-01 "TOUCH-ENV $id"
             must_fail "webkit-touch $id 狀態為 flaky（failed、passed）" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/synth.json"
           done
-          # 真實 Playwright runner 前段失敗隔離檢查：僅注入 FLOW-01 或 TOUCH-FLOW 失敗，驗證其餘全部獨立旅程實際執行通過且閘門非零。
+          # 真實 Playwright runner 前段失敗隔離檢查：僅注入 FLOW-01 或 TOUCH-FLOW 失敗，精確核對集合、唯一性、僅目標注入失敗、其餘全過且無其他錯誤。
+          mkdir -p "$RUNNER_TEMP/standalone"
+          check_isolation() {
+            local report_path=$1 project=$2 fail_id=$3 cases_list=$4 kind=$5
+            local gate_log="$RUNNER_TEMP/isolation-gate.log"
+            local req_cases='' req_touch=''
+            if [ "$kind" = 'desktop' ]; then req_cases=$cases_list; else req_touch=$cases_list; fi
+            if env REQUIRED_BROWSERS=chromium REQUIRED_CASES="$req_cases" REQUIRED_TOUCH_CASES="$req_touch" node "$gate" "$report_path" > "$gate_log" 2>&1; then
+              cat "$gate_log"
+              echo "::error::隔離報告閘門應非零卻通過：$report_path"
+              return 1
+            fi
+            node -e '
+              const fs = require("fs");
+              const [reportPath, gateLogPath, project, failId, casesList] = process.argv.slice(1);
+              const report = JSON.parse(fs.readFileSync(reportPath, "utf8"));
+              const gateLog = fs.readFileSync(gateLogPath, "utf8");
+              const expectedIds = casesList.split(/\s+/).filter(Boolean);
+              const expectedKeys = expectedIds.map(id => `${project} ${id}`);
+              const expectedSet = new Set(expectedKeys);
+              const errs = [];
+              if (!Array.isArray(report.errors) || report.errors.length !== 0) {
+                errs.push(`report.errors 非空（${Array.isArray(report.errors) ? report.errors.length : typeof report.errors}）`);
+              }
+              const seen = [];
+              const walk = suite => {
+                for (const spec of suite.specs ?? []) for (const test of spec.tests ?? []) {
+                  const id = spec.title.split(" ")[0];
+                  const key = `${test.projectName} ${id}`;
+                  const results = test.results ?? [];
+                  const runs = results.map(r => r.status);
+                  const messages = results.flatMap(r => [r.error?.message, ...(r.errors ?? []).map(e => e?.message)].filter(Boolean));
+                  seen.push({ key, status: test.status, runs, messages });
+                }
+                for (const child of suite.suites ?? []) walk(child);
+              };
+              for (const suite of report.suites ?? []) walk(suite);
+              if (seen.length !== expectedKeys.length) {
+                errs.push(`總筆數不符：預期 ${expectedKeys.length}，實際 ${seen.length}`);
+              }
+              for (const key of expectedKeys) {
+                const hits = seen.filter(t => t.key === key).length;
+                if (hits !== 1) errs.push(`${key} 出現次數不符：預期 1，實際 ${hits}`);
+              }
+              const targetKey = `${project} ${failId}`;
+              const injectedMarker = `負測注入前段失敗：${failId}`;
+              for (const item of seen) {
+                if (!expectedSet.has(item.key)) {
+                  errs.push(`出現非預期項目：${item.key}`);
+                  continue;
+                }
+                if (item.key === targetKey) {
+                  if (item.status !== "unexpected" || item.runs.length !== 1 || item.runs[0] !== "failed") {
+                    errs.push(`${item.key} 應為單次 unexpected（failed），實際 ${item.status}（${item.runs.join("、") || "未執行"}）`);
+                  }
+                  if (!item.messages.some(m => m.includes(injectedMarker))) {
+                    errs.push(`${item.key} 缺少注入失敗原因「${injectedMarker}」`);
+                  }
+                } else if (item.status !== "expected" || item.runs.length !== 1 || item.runs[0] !== "passed") {
+                  errs.push(`${item.key} 應為單次 expected（passed），實際 ${item.status}（${item.runs.join("、") || "未執行"}）`);
+                }
+              }
+              const gateErrors = gateLog.split(/\r?\n/).filter(line => line.startsWith("錯誤："));
+              const expectedGateError = `錯誤：${targetKey} 狀態為 unexpected（failed）`;
+              if (gateErrors.length !== 1 || gateErrors[0] !== expectedGateError) {
+                errs.push(`gate 錯誤行不符：預期恰為 [${expectedGateError}]，實際 [${gateErrors.join(" | ")}]`);
+              }
+              if (errs.length) {
+                console.log(errs.map(e => `隔離錯誤：${e}`).join("\n"));
+                process.exit(1);
+              }
+              console.log(`隔離核對通過：${project} 共 ${expectedKeys.length} 案，僅 ${failId} 為注入失敗，其餘全數唯一通過且無其他錯誤`);
+            ' "$report_path" "$gate_log" "$project" "$fail_id" "$cases_list" || return 1
+          }
+          mutate_isolation() {
+            local src=$1 dst=$2 mode=$3
+            node -e '
+              const fs = require("fs");
+              const [src, dst, mode] = process.argv.slice(1);
+              const report = JSON.parse(fs.readFileSync(src, "utf8"));
+              const specs = [];
+              const collect = s => { for (const sp of s.specs ?? []) if ((sp.tests ?? []).length) specs.push(sp); for (const c of s.suites ?? []) collect(c); };
+              for (const s of report.suites ?? []) collect(s);
+              if (!specs.length) throw new Error("isolation report has no specs with tests");
+              if (mode === "drop_last") {
+                specs.at(-1).tests = [];
+              } else if (mode === "duplicate_all") {
+                for (const sp of specs) sp.tests = sp.tests.flatMap(t => [t, JSON.parse(JSON.stringify(t))]);
+              } else if (mode === "append_skipped_last") {
+                const last = specs.at(-1);
+                const copy = JSON.parse(JSON.stringify(last.tests.at(-1)));
+                copy.status = "skipped";
+                copy.results = [{ status: "skipped", duration: 0 }];
+                last.tests.push(copy);
+              } else if (mode === "report_errors") {
+                report.errors = [...(report.errors ?? []), { message: "synthetic runner error" }];
+              } else if (mode === "non_injected_fail") {
+                const target = specs[0].tests[0];
+                target.results = [{ ...(target.results?.[0] ?? {}), status: "failed", error: { message: "unexpected non-injected assertion failure" }, errors: [{ message: "unexpected non-injected assertion failure" }] }];
+              } else {
+                throw new Error(`unknown mode: ${mode}`);
+              }
+              const all = specs.flatMap(sp => sp.tests ?? []);
+              report.stats = {
+                ...(report.stats ?? {}),
+                expected: all.filter(t => t.status === "expected").length,
+                unexpected: all.filter(t => t.status === "unexpected").length,
+                flaky: all.filter(t => t.status === "flaky").length,
+                skipped: all.filter(t => t.status === "skipped").length,
+              };
+              fs.writeFileSync(dst, JSON.stringify(report));
+            ' "$src" "$dst" "$mode"
+          }
           DESKTOP_FLOW_GROUP='FLOW-01 FLOW-DECISION FLOW-OPS-DESKTOP FLOW-OPS-NARROW FLOW-SAME-CASE FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS'
+          rm -rf api-test-results
           must_fail '負測注入前段失敗：FLOW-01' env WORKBENCH_TEST_FAIL_CASE=FLOW-01 npm run --silent test:api -- --project=chromium \
             --grep 'FLOW-01 |FLOW-DECISION |FLOW-OPS-DESKTOP |FLOW-OPS-NARROW |FLOW-SAME-CASE |FLOW-TRAVELER |FLOW-MERCHANT-CONTROLS |FLOW-MERCHANT-DOCS '
-          cp "$results" "$RUNNER_TEMP/isolation-desktop-results.json"
-          must_fail_all "$(printf '錯誤：chromium FLOW-01 狀態為 unexpected（failed）\n- chromium FLOW-DECISION: 通過\n- chromium FLOW-OPS-DESKTOP: 通過\n- chromium FLOW-OPS-NARROW: 通過\n- chromium FLOW-SAME-CASE: 通過\n- chromium FLOW-TRAVELER: 通過\n- chromium FLOW-MERCHANT-CONTROLS: 通過\n- chromium FLOW-MERCHANT-DOCS: 通過')" \
-            env REQUIRED_BROWSERS=chromium REQUIRED_CASES="$DESKTOP_FLOW_GROUP" REQUIRED_TOUCH_CASES= node "$gate" "$RUNNER_TEMP/isolation-desktop-results.json"
+          cp "$results" "$RUNNER_TEMP/standalone/isolation-desktop-results.json"
+          check_isolation "$RUNNER_TEMP/standalone/isolation-desktop-results.json" chromium FLOW-01 "$DESKTOP_FLOW_GROUP" desktop
+          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail; do
+            mutate_isolation "$RUNNER_TEMP/standalone/isolation-desktop-results.json" "$RUNNER_TEMP/isolation-desktop-$mode.json" "$mode"
+            must_fail '隔離錯誤：' check_isolation "$RUNNER_TEMP/isolation-desktop-$mode.json" chromium FLOW-01 "$DESKTOP_FLOW_GROUP" desktop
+          done
 
           TOUCH_FLOW_GROUP='TOUCH-FLOW TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-DECISION-RENEW TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS'
+          rm -rf api-test-results
           must_fail '負測注入前段失敗：TOUCH-FLOW' env WORKBENCH_TEST_FAIL_CASE=TOUCH-FLOW npm run --silent test:api -- --project=chromium-touch \
             --grep 'TOUCH-FLOW |TOUCH-DECISION-FLOW |TOUCH-OPS |TOUCH-DECISION-RENEW |TOUCH-TRAVELER |TOUCH-MERCHANT-CONTROLS |TOUCH-MERCHANT-DOCS '
-          cp "$results" "$RUNNER_TEMP/isolation-touch-results.json"
-          must_fail_all "$(printf '錯誤：chromium-touch TOUCH-FLOW 狀態為 unexpected（failed）\n- chromium-touch TOUCH-DECISION-FLOW: 通過\n- chromium-touch TOUCH-OPS: 通過\n- chromium-touch TOUCH-DECISION-RENEW: 通過\n- chromium-touch TOUCH-TRAVELER: 通過\n- chromium-touch TOUCH-MERCHANT-CONTROLS: 通過\n- chromium-touch TOUCH-MERCHANT-DOCS: 通過')" \
-            env REQUIRED_BROWSERS=chromium REQUIRED_CASES= REQUIRED_TOUCH_CASES="$TOUCH_FLOW_GROUP" node "$gate" "$RUNNER_TEMP/isolation-touch-results.json"
+          cp "$results" "$RUNNER_TEMP/standalone/isolation-touch-results.json"
+          check_isolation "$RUNNER_TEMP/standalone/isolation-touch-results.json" chromium-touch TOUCH-FLOW "$TOUCH_FLOW_GROUP" touch
+          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail; do
+            mutate_isolation "$RUNNER_TEMP/standalone/isolation-touch-results.json" "$RUNNER_TEMP/isolation-touch-$mode.json" "$mode"
+            must_fail '隔離錯誤：' check_isolation "$RUNNER_TEMP/isolation-touch-$mode.json" chromium-touch TOUCH-FLOW "$TOUCH_FLOW_GROUP" touch
+          done
+      # 分別單跑 FLOW-01 與 TOUCH-FLOW，無論成敗先保存當次結果與可用 trace，再驗證非零傳遞與漏項／略過反例。
+      - name: Run standalone FLOW-01 and TOUCH-FLOW evidence
+        if: ${{ !cancelled() }}
+        run: |
+          set -o pipefail
+          gate="$RUNNER_TEMP/gate.mjs" results=api-test-results/results.json
+          run() { env -u WORKBENCH_TEST_FAIL_CASE npm run --silent test:api -- "$@"; }
+          must_fail() {
+            local reason=$1 log="$RUNNER_TEMP/standalone-negative.log"; shift
+            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; return 1; fi
+            grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::失敗原因不是「$reason」：$*"; return 1; }
+            echo "如預期失敗：$*"
+          }
+          must_fail_all() {
+            local log="$RUNNER_TEMP/standalone-negative.log" reasons=$1; shift
+            if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; return 1; fi
+            while IFS= read -r reason; do
+              [ -z "$reason" ] && continue
+              grep -F -m1 -- "$reason" "$log" || { cat "$log"; echo "::error::缺少失敗原因「$reason」：$*"; return 1; }
+            done <<< "$reasons"
+            echo "如預期失敗：$*"
+          }
+          mutate_standalone() {
+            local src=$1 dst=$2 mode=$3 target_project=$4
+            node -e '
+              const fs = require("fs");
+              const [src, dst, mode, targetProject] = process.argv.slice(1);
+              const report = JSON.parse(fs.readFileSync(src, "utf8"));
+              const walk = suite => {
+                for (const spec of suite.specs ?? []) {
+                  if (mode === "drop") {
+                    spec.tests = (spec.tests ?? []).filter(t => t.projectName !== targetProject);
+                  } else if (mode === "skip") {
+                    for (const t of spec.tests ?? []) {
+                      if (t.projectName === targetProject) {
+                        t.status = "skipped";
+                        t.results = [{ ...(t.results?.[0] ?? {}), status: "skipped" }];
+                      }
+                    }
+                  } else {
+                    throw new Error(`unknown mode: ${mode}`);
+                  }
+                }
+                for (const child of suite.suites ?? []) walk(child);
+              };
+              for (const suite of report.suites ?? []) walk(suite);
+              const all = [];
+              const count = suite => {
+                for (const spec of suite.specs ?? []) for (const t of spec.tests ?? []) all.push(t);
+                for (const child of suite.suites ?? []) count(child);
+              };
+              for (const suite of report.suites ?? []) count(suite);
+              report.stats = {
+                ...(report.stats ?? {}),
+                expected: all.filter(t => t.status === "expected").length,
+                unexpected: all.filter(t => t.status === "unexpected").length,
+                flaky: all.filter(t => t.status === "flaky").length,
+                skipped: all.filter(t => t.status === "skipped").length,
+              };
+              fs.writeFileSync(dst, JSON.stringify(report));
+            ' "$src" "$dst" "$mode" "$target_project"
+          }
+          standalone_status=0
+          run_standalone() {
+            local slug=$1 title=$2 grep_pattern=$3 req_cases=$4 req_touch=$5 sibling_reasons=$6 sibling_cases=$7 sibling_touch=$8 target_project=$9
+            local out_dir="$RUNNER_TEMP/standalone/$slug"
+            rm -rf api-test-results "$out_dir"
+            mkdir -p "$out_dir"
+            local run_rc=0
+            run --grep "$grep_pattern" || run_rc=$?
+            [ -f "$results" ] && cp "$results" "$out_dir/results.json"
+            [ -d api-test-results/artifacts ] && cp -r api-test-results/artifacts "$out_dir/artifacts"
+            local gate_rc=0
+            {
+              echo "### 單跑收證：$title（對照整組耗時、初始化與登入分段）"
+              if [ -f "$out_dir/results.json" ]; then
+                env REQUIRED_CASES="$req_cases" REQUIRED_TOUCH_CASES="$req_touch" node "$gate" "$out_dir/results.json"
+              else
+                echo "錯誤：$title 單跑未產生 $results（run exit=$run_rc）"
+                false
+              fi
+            } | tee -a "$GITHUB_STEP_SUMMARY" || gate_rc=$?
+            local neg_rc=0
+            if [ -f "$out_dir/results.json" ]; then
+              must_fail_all "$sibling_reasons" \
+                env REQUIRED_CASES="$sibling_cases" REQUIRED_TOUCH_CASES="$sibling_touch" node "$gate" "$out_dir/results.json" || neg_rc=$?
+              mutate_standalone "$out_dir/results.json" "$RUNNER_TEMP/standalone-$slug-drop.json" drop "$target_project"
+              must_fail "$target_project $title 有 0 筆結果" \
+                bash -eo pipefail -c '{ echo "check"; env REQUIRED_CASES="$1" REQUIRED_TOUCH_CASES="$2" node "$3" "$4"; } | tee "$5"' \
+                _ "$req_cases" "$req_touch" "$gate" "$RUNNER_TEMP/standalone-$slug-drop.json" "$RUNNER_TEMP/standalone-neg-summary.log" || neg_rc=$?
+              mutate_standalone "$out_dir/results.json" "$RUNNER_TEMP/standalone-$slug-skip.json" skip "$target_project"
+              must_fail "$target_project $title 狀態為 skipped（skipped）" \
+                bash -eo pipefail -c '{ echo "check"; env REQUIRED_CASES="$1" REQUIRED_TOUCH_CASES="$2" node "$3" "$4"; } | tee "$5"' \
+                _ "$req_cases" "$req_touch" "$gate" "$RUNNER_TEMP/standalone-$slug-skip.json" "$RUNNER_TEMP/standalone-neg-summary.log" || neg_rc=$?
+            fi
+            if [ "$run_rc" -ne 0 ] || [ "$gate_rc" -ne 0 ] || [ "$neg_rc" -ne 0 ]; then
+              echo "::error::單跑 $title 失敗（run_rc=$run_rc, gate_rc=$gate_rc, neg_rc=$neg_rc）"
+              standalone_status=1
+            fi
+          }
+          run_standalone flow-01 FLOW-01 'FLOW-01 ' FLOW-01 '' \
+            "$(printf 'chromium FLOW-DECISION 有 0 筆結果\nfirefox FLOW-DECISION 有 0 筆結果\nwebkit FLOW-DECISION 有 0 筆結果')" \
+            'FLOW-01 FLOW-DECISION' '' webkit
+          run_standalone touch-flow TOUCH-FLOW 'TOUCH-FLOW ' '' TOUCH-FLOW \
+            "$(printf 'chromium-touch TOUCH-DECISION-FLOW 有 0 筆結果\nfirefox-touch TOUCH-DECISION-FLOW 有 0 筆結果\nwebkit-touch TOUCH-DECISION-FLOW 有 0 筆結果')" \
+            '' 'TOUCH-FLOW TOUCH-DECISION-FLOW' webkit-touch
+          exit "$standalone_status"
       # 上一步失敗時仍執行，才看得到各案例的結果。工作本身仍為失敗。
       - name: Run API browser cases
         if: ${{ !cancelled() }}
@@ -450,10 +663,11 @@ jobs:
       - name: Require every API case
         if: ${{ !cancelled() }}
         run: |
-          mkdir -p api-test-results/standalone
-          for f in standalone-flow-01-results.json standalone-touch-flow-results.json isolation-desktop-results.json isolation-touch-results.json; do
-            [ -f "$RUNNER_TEMP/$f" ] && cp "$RUNNER_TEMP/$f" "api-test-results/standalone/$f"
-          done
+          if [ -d "$RUNNER_TEMP/standalone" ]; then
+            rm -rf api-test-results/standalone
+            mkdir -p api-test-results
+            cp -r "$RUNNER_TEMP/standalone" api-test-results/standalone
+          fi
           set -o pipefail
           {
             echo "受測 SHA：$(git rev-parse HEAD)（事件 ${{ github.event_name }}）"
