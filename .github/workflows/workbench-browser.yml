@@ -225,16 +225,20 @@ jobs:
       REQUIRED_CASES: >-
         SRC-01 FLOW-01 FLOW-DECISION FLOW-OPS-DESKTOP FLOW-OPS-NARROW FLOW-SAME-CASE FLOW-TRAVELER
         FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS
-        CUT-REPLY CUT-DECISION CUT-CLAIM CUT-TAKEOVER LOST-TAKEOVER CUT-RELEASE CUT-RETURN CUT-TRANSFER
-        LOST-TRANSFER LATE-TRANSFER RETRY-TRANSFER HALF-TRANSFER DOUBT-TRANSFER RACE-01
-        STATE-01 STATE-DECISION-LIFECYCLE STATE-DECISION-MISMATCH
-        MOVED-TAKEOVER MOVED-RETURN TRANSFER-BUSY TRANSFER-OWNED TENANT-01
+        CUT-REPLY CUT-DECISION CUT-CLAIM CUT-TAKEOVER LOST-TAKEOVER CUT-RELEASE
+        CUT-RETURN CUT-RELOGIN-WORK CUT-SWITCHED-WORK
+        CUT-TRANSFER LOST-TRANSFER LATE-TRANSFER RETRY-TRANSFER HALF-TRANSFER HALF-RESULT-TRANSFER DOUBT-TRANSFER RACE-01
+        STATE-01 STATE-DECISION-CHANGED STATE-DECISION-EXPIRED STATE-DECISION-SWAPPED
+        STATE-DECISION-MOVE STATE-DECISION-STRIP STATE-DECISION-REQUOTE
+        MOVED-TAKEOVER MOVED-RETRY-SAME MOVED-RETRY-SWITCHED MOVED-RETURN TRANSFER-BUSY TRANSFER-OWNED TENANT-01
         REVOKE-WRITE REVOKE-READ REVOKE-DECISION-WRITE REVOKE-DECISION-READ REVOKE-SESSION
         SCOPE-01 SHAPE-01 SHAPE-DECISION PHONE-ENTRY
       # 窄螢幕觸控案例，每種瀏覽器都要在自己的 -touch 專案通過。
       REQUIRED_TOUCH_CASES: >-
         TOUCH-ENV TOUCH-FLOW TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-DECISION-RENEW TOUCH-TRAVELER
-        TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS TOUCH-CUT TOUCH-LOST TOUCH-LATE TOUCH-AGAIN TOUCH-PHONE
+        TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS TOUCH-CUT TOUCH-LOST
+        TOUCH-REPAINT-REPLY TOUCH-REPAINT-TRANSFER TOUCH-REPAINT-CUT TOUCH-REPAINT-LOST TOUCH-REPAINT-RESEND TOUCH-LATE
+        TOUCH-AGAIN TOUCH-RELEASE-AGAIN TOUCH-PHONE
     steps:
       - *checkout
       - *tested-commit
@@ -311,8 +315,8 @@ jobs:
           must_fail 'firefox-touch TOUCH-ENV 狀態為 flaky（failed、passed）' node "$gate" "$RUNNER_TEMP/forged.json"
           # 新增桌面與觸控獨立案例的漏案、重複、略過、失敗、不穩定及前段失敗隔離檢查。
           cp "$results" "$RUNNER_TEMP/base-results.json"
-          NEW_DESKTOP_CASES='FLOW-DECISION FLOW-OPS-DESKTOP FLOW-OPS-NARROW FLOW-SAME-CASE FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS CUT-DECISION STATE-DECISION-LIFECYCLE STATE-DECISION-MISMATCH REVOKE-DECISION-WRITE REVOKE-DECISION-READ SHAPE-DECISION'
-          NEW_TOUCH_CASES='TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-DECISION-RENEW TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS'
+          NEW_DESKTOP_CASES='FLOW-DECISION FLOW-OPS-DESKTOP FLOW-OPS-NARROW FLOW-SAME-CASE FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS CUT-DECISION CUT-RELOGIN-WORK CUT-SWITCHED-WORK HALF-RESULT-TRANSFER STATE-DECISION-CHANGED STATE-DECISION-EXPIRED STATE-DECISION-SWAPPED STATE-DECISION-MOVE STATE-DECISION-STRIP STATE-DECISION-REQUOTE MOVED-RETRY-SAME MOVED-RETRY-SWITCHED REVOKE-DECISION-WRITE REVOKE-DECISION-READ SHAPE-DECISION'
+          NEW_TOUCH_CASES='TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-DECISION-RENEW TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS TOUCH-REPAINT-REPLY TOUCH-REPAINT-TRANSFER TOUCH-REPAINT-CUT TOUCH-REPAINT-LOST TOUCH-REPAINT-RESEND TOUCH-RELEASE-AGAIN'
           must_fail_all() {
             local log="$RUNNER_TEMP/negative.log" reasons=$1; shift
             if "$@" > "$log" 2>&1; then cat "$log"; echo "::error::應失敗卻通過：$*"; exit 1; fi
@@ -332,12 +336,29 @@ jobs:
             reasons=$(printf 'chromium-touch %s 有 0 筆結果\nfirefox-touch %s 有 0 筆結果\nwebkit-touch %s 有 0 筆結果' "$id" "$id" "$id")
             must_fail_all "$reasons" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/base-results.json"
           done
+          # 單跑 FLOW-01（三種桌面瀏覽器）與 TOUCH-FLOW（三種觸控瀏覽器），保留單跑結果對照整組耗時、初始化與登入分段。
+          run --grep 'FLOW-01 '
+          cp "$results" "$RUNNER_TEMP/standalone-flow-01-results.json"
+          {
+            echo "### 單跑收證：FLOW-01（對照整組耗時、初始化與登入分段）"
+            env REQUIRED_CASES=FLOW-01 REQUIRED_TOUCH_CASES= node "$gate" "$RUNNER_TEMP/standalone-flow-01-results.json"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          must_fail_all "$(printf 'chromium FLOW-DECISION 有 0 筆結果\nfirefox FLOW-DECISION 有 0 筆結果\nwebkit FLOW-DECISION 有 0 筆結果')" \
+            env REQUIRED_CASES='FLOW-01 FLOW-DECISION' REQUIRED_TOUCH_CASES= node "$gate" "$RUNNER_TEMP/standalone-flow-01-results.json"
+          run --grep 'TOUCH-FLOW '
+          cp "$results" "$RUNNER_TEMP/standalone-touch-flow-results.json"
+          {
+            echo "### 單跑收證：TOUCH-FLOW（對照整組耗時、初始化與登入分段）"
+            env REQUIRED_CASES= REQUIRED_TOUCH_CASES=TOUCH-FLOW node "$gate" "$RUNNER_TEMP/standalone-touch-flow-results.json"
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+          must_fail_all "$(printf 'chromium-touch TOUCH-DECISION-FLOW 有 0 筆結果\nfirefox-touch TOUCH-DECISION-FLOW 有 0 筆結果\nwebkit-touch TOUCH-DECISION-FLOW 有 0 筆結果')" \
+            env REQUIRED_CASES= REQUIRED_TOUCH_CASES='TOUCH-FLOW TOUCH-DECISION-FLOW' node "$gate" "$RUNNER_TEMP/standalone-touch-flow-results.json"
           # 以真實 Playwright 單獨執行新增的桌面與觸控獨立案例，確認可分別重跑且漏跑其他瀏覽器會被拒。
-          run --project=chromium --grep FLOW-DECISION
+          run --project=chromium --grep 'FLOW-DECISION '
           env REQUIRED_BROWSERS=chromium REQUIRED_CASES=FLOW-DECISION REQUIRED_TOUCH_CASES= node "$gate" "$results"
           must_fail_all "$(printf 'firefox FLOW-DECISION 有 0 筆結果\nwebkit FLOW-DECISION 有 0 筆結果')" \
             env REQUIRED_CASES=FLOW-DECISION REQUIRED_TOUCH_CASES= node "$gate" "$results"
-          run --project=chromium-touch --grep TOUCH-DECISION-RENEW
+          run --project=chromium-touch --grep 'TOUCH-DECISION-RENEW '
           env REQUIRED_BROWSERS=chromium REQUIRED_CASES= REQUIRED_TOUCH_CASES=TOUCH-DECISION-RENEW node "$gate" "$results"
           must_fail_all "$(printf 'firefox-touch TOUCH-DECISION-RENEW 有 0 筆結果\nwebkit-touch TOUCH-DECISION-RENEW 有 0 筆結果')" \
             env REQUIRED_CASES= REQUIRED_TOUCH_CASES=TOUCH-DECISION-RENEW node "$gate" "$results"
@@ -406,22 +427,33 @@ jobs:
             synth flaky webkit-touch "$id" SRC-01 "TOUCH-ENV $id"
             must_fail "webkit-touch $id 狀態為 flaky（failed、passed）" env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-ENV $id" node "$gate" "$RUNNER_TEMP/synth.json"
           done
-          # 前段失敗隔離檢查：FLOW-01 或 TOUCH-FLOW 失敗時，其餘獨立旅程仍各有通過結果，且閘門仍拒絕。
-          synth failed firefox FLOW-01 "FLOW-01 FLOW-DECISION FLOW-OPS-DESKTOP FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS" TOUCH-ENV
-          must_fail_all "$(printf '錯誤：firefox FLOW-01 狀態為 unexpected（failed）\n- firefox FLOW-DECISION: 通過\n- firefox FLOW-OPS-DESKTOP: 通過\n- firefox FLOW-TRAVELER: 通過\n- firefox FLOW-MERCHANT-CONTROLS: 通過\n- firefox FLOW-MERCHANT-DOCS: 通過')" \
-            env REQUIRED_CASES="FLOW-01 FLOW-DECISION FLOW-OPS-DESKTOP FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS" REQUIRED_TOUCH_CASES=TOUCH-ENV node "$gate" "$RUNNER_TEMP/synth.json"
-          synth failed firefox-touch TOUCH-FLOW SRC-01 "TOUCH-FLOW TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS"
-          must_fail_all "$(printf '錯誤：firefox-touch TOUCH-FLOW 狀態為 unexpected（failed）\n- firefox-touch TOUCH-DECISION-FLOW: 通過\n- firefox-touch TOUCH-OPS: 通過\n- firefox-touch TOUCH-TRAVELER: 通過\n- firefox-touch TOUCH-MERCHANT-CONTROLS: 通過\n- firefox-touch TOUCH-MERCHANT-DOCS: 通過')" \
-            env REQUIRED_CASES=SRC-01 REQUIRED_TOUCH_CASES="TOUCH-FLOW TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS" node "$gate" "$RUNNER_TEMP/synth.json"
+          # 真實 Playwright runner 前段失敗隔離檢查：僅注入 FLOW-01 或 TOUCH-FLOW 失敗，驗證其餘全部獨立旅程實際執行通過且閘門非零。
+          DESKTOP_FLOW_GROUP='FLOW-01 FLOW-DECISION FLOW-OPS-DESKTOP FLOW-OPS-NARROW FLOW-SAME-CASE FLOW-TRAVELER FLOW-MERCHANT-CONTROLS FLOW-MERCHANT-DOCS'
+          must_fail '負測注入前段失敗：FLOW-01' env WORKBENCH_TEST_FAIL_CASE=FLOW-01 npm run --silent test:api -- --project=chromium \
+            --grep 'FLOW-01 |FLOW-DECISION |FLOW-OPS-DESKTOP |FLOW-OPS-NARROW |FLOW-SAME-CASE |FLOW-TRAVELER |FLOW-MERCHANT-CONTROLS |FLOW-MERCHANT-DOCS '
+          cp "$results" "$RUNNER_TEMP/isolation-desktop-results.json"
+          must_fail_all "$(printf '錯誤：chromium FLOW-01 狀態為 unexpected（failed）\n- chromium FLOW-DECISION: 通過\n- chromium FLOW-OPS-DESKTOP: 通過\n- chromium FLOW-OPS-NARROW: 通過\n- chromium FLOW-SAME-CASE: 通過\n- chromium FLOW-TRAVELER: 通過\n- chromium FLOW-MERCHANT-CONTROLS: 通過\n- chromium FLOW-MERCHANT-DOCS: 通過')" \
+            env REQUIRED_BROWSERS=chromium REQUIRED_CASES="$DESKTOP_FLOW_GROUP" REQUIRED_TOUCH_CASES= node "$gate" "$RUNNER_TEMP/isolation-desktop-results.json"
+
+          TOUCH_FLOW_GROUP='TOUCH-FLOW TOUCH-DECISION-FLOW TOUCH-OPS TOUCH-DECISION-RENEW TOUCH-TRAVELER TOUCH-MERCHANT-CONTROLS TOUCH-MERCHANT-DOCS'
+          must_fail '負測注入前段失敗：TOUCH-FLOW' env WORKBENCH_TEST_FAIL_CASE=TOUCH-FLOW npm run --silent test:api -- --project=chromium-touch \
+            --grep 'TOUCH-FLOW |TOUCH-DECISION-FLOW |TOUCH-OPS |TOUCH-DECISION-RENEW |TOUCH-TRAVELER |TOUCH-MERCHANT-CONTROLS |TOUCH-MERCHANT-DOCS '
+          cp "$results" "$RUNNER_TEMP/isolation-touch-results.json"
+          must_fail_all "$(printf '錯誤：chromium-touch TOUCH-FLOW 狀態為 unexpected（failed）\n- chromium-touch TOUCH-DECISION-FLOW: 通過\n- chromium-touch TOUCH-OPS: 通過\n- chromium-touch TOUCH-DECISION-RENEW: 通過\n- chromium-touch TOUCH-TRAVELER: 通過\n- chromium-touch TOUCH-MERCHANT-CONTROLS: 通過\n- chromium-touch TOUCH-MERCHANT-DOCS: 通過')" \
+            env REQUIRED_BROWSERS=chromium REQUIRED_CASES= REQUIRED_TOUCH_CASES="$TOUCH_FLOW_GROUP" node "$gate" "$RUNNER_TEMP/isolation-touch-results.json"
       # 上一步失敗時仍執行，才看得到各案例的結果。工作本身仍為失敗。
       - name: Run API browser cases
         if: ${{ !cancelled() }}
         run: |
           rm -rf api-test-results
-          npm run test:api
+          env -u WORKBENCH_TEST_FAIL_CASE npm run test:api
       - name: Require every API case
         if: ${{ !cancelled() }}
         run: |
+          mkdir -p api-test-results/standalone
+          for f in standalone-flow-01-results.json standalone-touch-flow-results.json isolation-desktop-results.json isolation-touch-results.json; do
+            [ -f "$RUNNER_TEMP/$f" ] && cp "$RUNNER_TEMP/$f" "api-test-results/standalone/$f"
+          done
           set -o pipefail
           {
             echo "受測 SHA：$(git rev-parse HEAD)（事件 ${{ github.event_name }}）"
