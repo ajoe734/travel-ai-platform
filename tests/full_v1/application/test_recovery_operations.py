@@ -28,13 +28,6 @@ from tests.full_v1.application.test_merchant_settings import merchant as merchan
 from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult
 
 
-@pytest.fixture(autouse=True)
-def future_clock(managed_store):
-    # 目前登入由工廠以 UTC 核對，資料庫另用可控制的 clock_timestamp 模擬等候。
-    db = managed_store[1]
-    db.today = db.today.replace(year=2090)
-
-
 def inspect(app, task):
     return call(app, "GET", "/v1/support?task_id=" + task)[:2]
 
@@ -368,7 +361,7 @@ def test_order_lookup_revalidates_after_receipt(merchant, monkeypatch, operation
         result = execute(query, params)
         if "INSERT INTO idempotency_key_record" in query:
             if change == "elapsed":
-                db.today += timedelta(minutes=1)
+                db.transaction_time = db.today + timedelta(minutes=1)
             elif change == "revision":
                 db.operation["revision"] += 1
             else:
@@ -441,7 +434,7 @@ def test_notification_rechecks_scope_before_sync_or_resend(merchant, monkeypatch
             if change == "selection":
                 session.switch(TENANT)
             elif change == "elapsed":
-                db.today += timedelta(minutes=1)
+                db.transaction_time = db.today + timedelta(minutes=1)
             elif change == "provider":
                 db.provider = False
             elif change == "revision":
@@ -480,7 +473,7 @@ def test_notification_waiting_for_receipts_rechecks_before_sync(merchant, monkey
             # 正式 review 會等候 notification_condition 鎖及重播原簽收事件。
             monkeypatch.setattr(recovery, "review", original)
             if change == "elapsed":
-                db.today = expiry
+                db.transaction_time = expiry
             elif change == "revision":
                 db.operation["revision"] += 1
             else:
@@ -507,7 +500,7 @@ def test_resend_cannot_outlive_session_while_checking_channel(merchant, monkeypa
     def channel_check(conn, **kwargs):
         if db.synced:
             # 受理後實際保留補送嘗試的交易，渠道授權查核期間登入到期。
-            db.today = expiry
+            db.transaction_time = expiry
         return True
 
     monkeypatch.setattr(db.sender, "authorize", channel_check)
@@ -534,7 +527,7 @@ def test_original_rechecked_after_provider_wait(connection, monkeypatch, operati
     def check_after_wait(self, conn, context, action, route):
         original(self, conn, context, action, route)
         if bool(db.keys) == accepted:
-            db.today = expiry
+            db.transaction_time = expiry
 
     monkeypatch.setattr(runtime, "require_provider", check_after_wait)
     assert submit(app, task)[0] == 403
@@ -654,7 +647,7 @@ def test_publication_rechecks_after_waiting_for_source(connection, monkeypatch, 
         if db.keys and "JOIN LATERAL" in query and "source(status)" in query:
             monkeypatch.setattr(db, "execute", execute)
             if change == "elapsed":
-                db.today += timedelta(minutes=1)
+                db.transaction_time = db.today + timedelta(minutes=1)
             elif change == "rebound":
                 config["onboarding"].connectors[ACCOUNT] = Mock(account=connector.account)
             elif change == "revision":

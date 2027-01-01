@@ -8,7 +8,7 @@ from pathlib import Path
 from unittest import mock
 
 from control_plane.runtime import supervisor_runtime as supervisor
-from orchestrator_test_support import EvidenceOutputIsolation
+from orchestrator_test_support import DiskUsageIsolation, EvidenceOutputIsolation
 
 
 def _ago_iso(**delta) -> str:
@@ -19,7 +19,7 @@ def _ago_iso(**delta) -> str:
 
 
 
-class ProcessQueueDispatchGuardTests(EvidenceOutputIsolation, unittest.TestCase):
+class ProcessQueueDispatchGuardTests(DiskUsageIsolation, EvidenceOutputIsolation, unittest.TestCase):
     def setUp(self) -> None:
         super().setUp()
         self.config = {

@@ -367,7 +367,7 @@ def test_home_lists_open_cases_without_works_only_for_writers():
 
 
 @pytest.fixture
-def managed_store():
+def managed_store(monkeypatch):
     from tests.full_v1.onboarding.test_dynamic_vertical import _FakeResult, _InMemoryConn
 
     org = "cccccccc-cccc-4ccc-8ccc-cccccccccccc"
@@ -376,6 +376,8 @@ def managed_store():
     class Database(_InMemoryConn):
         info = SimpleNamespace(transaction_status=TransactionStatus.IDLE)
         role = "MANAGER"
+        # 僅在模擬資料庫等待時指定交易重查時間。
+        transaction_time = None
         today = datetime.fromisoformat("2026-12-31T17:00:00+00:00")
         case = "dddddddd-dddd-4ddd-8ddd-dddddddddddd"
         open_tasks = []
@@ -396,13 +398,21 @@ def managed_store():
             if "SELECT id FROM case_record" in sql:
                 return _FakeResult((self.case,) if params == (self.case,) else None)
             if sql == "SELECT clock_timestamp()":
-                return _FakeResult((self.today,))
+                return _FakeResult((self.transaction_time or self.today,))
             if "FROM execution_task t" in sql and "operation_schedule" in sql:
                 assert params[-1] == TENANT
                 return _FakeResult(rows=self.open_tasks)
             return super().execute(sql, params)
 
     db = Database()
+
+    # 受管登入在交易前以 UTC 查驗期限，須與交易內 clock_timestamp() 同步。
+    class ManagedDateTime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return db.today.astimezone(tz) if tz is not None else db.today.astimezone().replace(tzinfo=None)
+
+    monkeypatch.setattr("services.application.threads.datetime", ManagedDateTime)
     users = {"Bearer merchant": merchant}
     config = {
         "sessions": SimpleNamespace(resolve=users.get),
