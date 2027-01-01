@@ -1396,7 +1396,7 @@ class OperationsScenario(Scenario):
         self.org, self.staff, self.north, self.south = manager.org, manager.actor, north, south
         tenant, account = north["store"], north["account"]
         with manager.command(manager.switch(tenant)) as ctx:
-            now = ctx.conn.execute("SELECT clock_timestamp()").fetchone()[0]
+            now = ctx.conn.execute("SELECT date_trunc('second', clock_timestamp())").fetchone()[0]
             order_time = (now - timedelta(minutes=5)).isoformat()
             for unit, amount in (("USD", 5), ("TWD", 10)):
                 _create_order_chain(ctx.conn, tenant_id=tenant, case_id=north["case"], currency=unit,
@@ -1495,6 +1495,7 @@ class OperationsScenario(Scenario):
         self.ids = dict(
             tenant=tenant, staff=self.staff, account=account, south=south["store"],
             extend_end=extend_end, support_approval=self.support_approval,
+            checked_at=now.isoformat(),
         )
 
     def dispatch_improvement(self, work_id, *, store_snapshot, lost=True):

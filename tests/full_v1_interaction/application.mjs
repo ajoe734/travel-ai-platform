@@ -1359,8 +1359,9 @@ async function exerciseRecovery({ mode, action, final }) {
   assert.equal(ui.state.data.revision, 4);
   assert.deepEqual(ui.state.actions, action ? [action] : []);
   assert.ok(ui.state.data.source?.account_id && ui.state.data.source?.environment);
-  const envLabel = { SANDBOX: '測試環境', MOCK: '模擬環境', PRODUCTION: '正式環境' }[ui.state.data.source.environment];
-  assert.ok(html().includes(`原來源帳號　${ui.state.data.source.account_id}　環境　${envLabel}`), html());
+  const beforeSource = structuredClone(ui.state.data.source);
+  const envLabel = { SANDBOX: '測試環境', MOCK: '模擬環境', PRODUCTION: '正式環境' }[beforeSource.environment];
+  assert.ok(html().includes(`原來源帳號　${beforeSource.account_id}　環境　${envLabel}`), html());
   const beforeFees = structuredClone(ui.state.data.fees);
   assert.equal(beforeFees.length, 1);
   assert.match(html(), /本工作計費紀錄[\s\S]*WORK_COMPLETED　9007199254740993 JPY（最小單位）　iso4217-JPY/);
@@ -1383,8 +1384,8 @@ async function exerciseRecovery({ mode, action, final }) {
   assert.equal(sent.at(-1).path, '/v1/support?task_id=' + row.task_id);
   assert.equal(ui.state.data.status, final);
   assert.deepEqual(ui.state.data.fees, beforeFees);
-  assert.deepEqual(ui.state.data.source.account_id, ui.state.data.source.account_id);
-  assert.ok(html().includes(`原來源帳號　${ui.state.data.source.account_id}　環境　${envLabel}`));
+  assert.deepEqual(ui.state.data.source, beforeSource);
+  assert.ok(html().includes(`原來源帳號　${beforeSource.account_id}　環境　${envLabel}`));
   assert.match(html(), /WORK_COMPLETED　9007199254740993 JPY（最小單位）　iso4217-JPY/);
   assert.doesNotMatch(html(), /data-act="resend"|data-act="resend-store"/);
   if (mode === 'timeout') assert.match(html(), /無法從最新狀態判定/);

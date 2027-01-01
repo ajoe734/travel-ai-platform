@@ -347,6 +347,7 @@ async function operationsFlow({ open, signIn }, { touch = false, narrowKeyboard 
     work_id: clarifyReceipt.work_id, store_snapshot: snap, lost: true,
   });
   expect(dispatched.status).toBe('UNKNOWN');
+  const beforeReconcileFees = (await host.facts()).fees;
   const [queue] = await Promise.all([
     page.waitForResponse(r => r.url() === host.url + '/v1/support'),
     press(user, 'open-support-btn'),
@@ -379,6 +380,7 @@ async function operationsFlow({ open, signIn }, { touch = false, narrowKeyboard 
   await expect(app(page)).toContainText('WORK_COMPLETED　9007199254740993 TWD（最小單位）　iso4217-TWD');
   await expect(page.locator('[data-act="reconcile"], [data-act="resend"]')).toHaveCount(0);
   await verifyWidth();
+  expect((await host.facts()).fees).toEqual(beforeReconcileFees);
 
   // 5. UI-15 同一 Work 查成果與調整觀察（EXTEND → STOP）
   await press(user, 'open-work-' + clarifyReceipt.work_id);
@@ -411,8 +413,24 @@ async function operationsFlow({ open, signIn }, { touch = false, narrowKeyboard 
   await press(supportUser, 'login-btn');
   await input(supportUser, 'approval-id', host.support_approval);
   await press(supportUser, 'inspect-btn', 'inspect');
+  await expect.poll(() => supportUser.posts('inspect').filter(c => c.status).length).toBe(1);
   await expect(app(supportUser.page)).toContainText('查閱已結束。渠道 OTA');
-  await expect(app(supportUser.page)).toContainText('尚無查核紀錄');
+  await expect(app(supportUser.page)).not.toContainText('尚無查核紀錄');
+  const inspectCall = only(supportUser.posts('inspect'));
+  expect(inspectCall.status).toBe(200);
+  const inspectReceipt = await inspectCall.response.json();
+  expect(inspectReceipt.checked_at).not.toBeNull();
+  expect(inspectReceipt).toEqual({ channel: 'OTA', checked_at: host.checked_at });
+  const checkedTime = supportUser.page.locator('#threadApp p[role="status"] time');
+  await expect(checkedTime).toHaveAttribute('datetime', host.checked_at);
+  const expectedTimeText = await supportUser.page.evaluate(
+    value => new Date(value).toLocaleString('zh-TW', {
+      year: 'numeric', month: 'numeric', day: 'numeric',
+      hour: '2-digit', minute: '2-digit', hour12: false, timeZoneName: 'short',
+    }),
+    host.checked_at,
+  );
+  await expect(checkedTime).toHaveText(expectedTimeText);
   expect(await app(supportUser.page).innerHTML()).not.toContain(host.support_approval);
   if (narrow) expect(await supportUser.page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
   expect(supportUser.sent.map(c => [c.method, c.path, c.status])).toEqual([
@@ -424,7 +442,10 @@ async function operationsFlow({ open, signIn }, { touch = false, narrowKeyboard 
   expect(facts.submit_calls).toEqual([[host.tenant, dispatched.business_key]]);
   expect(facts.reconcile_calls).toEqual([[host.tenant, dispatched.business_key]]);
   expect(facts.attempts.filter(r => r[0] === dispatched.task_id).map(r => r[2])).toEqual(['DISPATCH', 'RECONCILE']);
-  expect(facts.fees).toEqual([[dispatched.fee_id, 'WORK_COMPLETED', '9007199254740993', 'TWD', 'iso4217-TWD']]);
+  expect(facts.fees).toEqual(beforeReconcileFees);
+  expect(facts.fees.filter(r => r[0] === dispatched.fee_id)).toEqual([
+    [dispatched.fee_id, 'WORK_COMPLETED', '9007199254740993', 'TWD', 'iso4217-TWD'],
+  ]);
   expect(facts.support_audit).toEqual(['AUTHORIZE', 'ENTER', 'INSPECT', 'EXIT']);
 }
 
