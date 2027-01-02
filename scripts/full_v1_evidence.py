@@ -56,7 +56,12 @@ DEFAULT_SCENARIOS = ROOT / "docs/verification/full-v1-evidence/cross-channel/sce
 DEFAULT_REPO = "ajoe734/travel-ai-platform"
 DEFAULT_WORKFLOW = "repository-validation.yml"
 # 這些事件的 head_sha 是分支 head，實際檢出的卻是與 base 合併後的提交或 base。
-PR_EVENTS = ("pull_request", "pull_request_target")
+PR_EVENTS = (
+    "pull_request",
+    "pull_request_target",
+    "pull_request_review",
+    "pull_request_review_comment",
+)
 EXTERNAL_ONLY_IDS = frozenset({"V1-AT-047", "V1-AT-059", "V1-AT-060"})
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 DEVICE_EVIDENCE = {
@@ -769,6 +774,48 @@ def _resolve_github_workflow(repo, workflow):
     return {"id": wf_id, "path": wf_path, "api_ref": spec["api_ref"]}
 
 
+def _is_valid_git_ref_name(ref):
+    """檢核單一 git ref 名稱格式，避免空白、控制字元或無效路徑片段。"""
+    if not isinstance(ref, str) or not ref or ref != ref.strip():
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ref):
+        return False
+    if ".." in ref or "//" in ref or any(ch in ref for ch in ("@", "\\", "?", "#", "~", "^", ":", "*", "[")):
+        return False
+    if ref.startswith("/") or ref.endswith("/"):
+        return False
+    segments = ref.split("/")
+    if any(seg in ("", ".", "..") for seg in segments):
+        return False
+    return True
+
+
+def _matches_workflow_path(record_path, expected_path, *, head_branch, sha):
+    """核對 run/attempt 的 workflow path，接受精確裸路徑或可核實的 @ref（不採寬鬆前綴比對）。"""
+    if not isinstance(record_path, str):
+        return False
+    if record_path == expected_path:
+        return True
+    prefix = f"{expected_path}@"
+    if not record_path.startswith(prefix):
+        return False
+    ref = record_path[len(prefix):]
+    if not _is_valid_git_ref_name(ref):
+        return False
+    allowed_refs = set()
+    if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha):
+        allowed_refs.add(sha)
+    if _is_valid_git_ref_name(head_branch):
+        if head_branch.startswith("refs/"):
+            if head_branch.startswith(("refs/heads/", "refs/tags/")) and len(head_branch.split("/", 2)[2]) > 0:
+                allowed_refs.add(head_branch)
+        else:
+            allowed_refs.add(head_branch)
+            allowed_refs.add(f"refs/heads/{head_branch}")
+            allowed_refs.add(f"refs/tags/{head_branch}")
+    return ref in allowed_refs
+
+
 def _validate_workflow_run_record(
     record,
     *,
@@ -801,7 +848,12 @@ def _validate_workflow_run_record(
         raise ValueError(f"run {rec_id} 的來源 repository 不符（expected={repo}, actual={full_name}）")
     if (
         _api_positive_int(record.get("workflow_id")) != workflow_info["id"]
-        or record.get("path") != workflow_info["path"]
+        or not _matches_workflow_path(
+            record.get("path"),
+            workflow_info["path"],
+            head_branch=record.get("head_branch"),
+            sha=sha,
+        )
     ):
         raise ValueError(
             f"run {rec_id} 不屬於指定工作流 {workflow_info['path']}"
@@ -813,7 +865,7 @@ def _validate_workflow_run_record(
     if not present(event):
         raise ValueError(f"run {rec_id} 缺少有效的 event")
     normalized_event = event.strip().casefold()
-    is_pr_event = normalized_event in PR_EVENTS
+    is_pr_event = _is_pr_event(event)
     if is_pr_event and not allow_pr:
         raise ValueError(f"run {rec_id} 是 PR 執行，檢出的不是 {sha}。請改用合併後 dev 的 SHA")
     if not is_pr_event and (
