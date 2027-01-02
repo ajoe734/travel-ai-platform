@@ -3,8 +3,9 @@
 任務 `VOICE-E2E-TRAVEL-01-DEV-52`（Chromium）、`VOICE-E2E-TRAVEL-01-DEV-60`（加入 Firefox 與 WebKit）、
 `VOICE-E2E-TRAVEL-01-DEV-61`（串接正式 API 與 PostgreSQL）、`VOICE-E2E-TRAVEL-01-DEV-62`（併入 Work 的查核與
 租約衝突）、`VOICE-E2E-TRAVEL-01-DEV-63`（轉接的查核與再送）、`VOICE-E2E-TRAVEL-01-DEV-64`（轉接先提交再外呼）、
-`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）、`VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出）與
-`VOICE-E2E-TRAVEL-01-DEV-71`（訂位與退款決定），原卡 `VOICE-E2E-TRAVEL-01`。
+`VOICE-E2E-TRAVEL-01-DEV-65`（窄螢幕觸控）、`VOICE-E2E-TRAVEL-01-DEV-66`（重點原位置與誤登出）、
+`VOICE-E2E-TRAVEL-01-DEV-71`（訂位與退款決定）與 `DEV-FIX-8083868370B789AA`（獨立旅程隔離與逐案收證），
+原卡 `VOICE-E2E-TRAVEL-01`。
 
 **證據層級是瀏覽器引擎模擬，屬於開發證據。** 瀏覽器在 GitHub 的 Linux 主機載入 repo 內正式的
 `clients/full_v1/thread-workbench.html` 與四個 mjs 模組。兩套案例分開執行：
@@ -12,11 +13,149 @@
 | 工作 | `/v1` 由誰處理 | 核對重點 |
 | --- | --- | --- |
 | `workbench-browser` | [合成伺服器](../../../tests/full_v1_browser/server.mjs) | 鍵盤、焦點、重排、錯誤畫面，63 筆 |
-| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還與拒絕情境的實際寫入結果，桌面 78 筆、窄螢幕觸控 18 筆 |
+| `workbench-api-browser` | [測試主機](../../../tests/full_v1_browser/api_server.py)轉交正式 `Application`、`ThreadRuntime` 與 PostgreSQL 16 | 接手、回覆、轉接、交還、決定、營運、旅客、商家設定與文件及拒絕情境的實際寫入結果，桌面 147 筆（49×3）、窄螢幕觸控 57 筆（19×3），合計 **204 筆**（`origin/dev@ba9fe7bc` 歷史 102 筆、首輪候選 `2ef52489` 159 筆，分別標明於下節） |
 
 這份結果不是實機、輔助科技、正式環境、真實渠道或 Google 設計審查，**不得登錄為 `real_channels`、
 `design_and_devices`、V1-AT-047 或 V1-AT-060 的證據**。WebKit 是 Playwright 自行建置的 Linux 版本，
 **不得稱為 Safari 或 iPhone 實測**。
+
+## 正式 API 瀏覽器流程隔離與逐案收證（DEV-FIX-8083868370B789AA）
+
+### 原卡與接回位置
+
+- 共用問題「工作台正式 API 瀏覽器流程隔離與逐案收證」，分支 `antigravity/dev-fix-8083868370b789aa`（base `origin/dev@ba9fe7bc504f5e4327644df1f923c34baab423de`）。
+- 原卡 `VOICE-E2E-TRAVEL-01` 保留原交付與外部驗收（`operational_acceptance_sha`、`real_channels`、`native_voice_media`、`ragflow_measurements`、`design_and_devices`、`release_matrix`、`canary_recovery` 皆不由本卡關閉）。
+- 本卡僅修改 `tests/full_v1_browser/api.spec.mjs`、`.github/workflows/workbench-browser.yml` 與本文件；接回位置即此三檔，未更動任何產品碼、原卡或候選。
+
+### 首因定位與修正前耗時對照
+
+`git diff 370cf894..ba9fe7bc -- tests/full_v1_browser/ .github/workflows/workbench-browser.yml` 為空，三筆 hosted `dev` push 執行跑的是完全相同的測試與工作流：
+
+| 執行（`attempt 1`） | SHA | `workbench-api-browser` artifact | 統計 | `firefox FLOW-01` | `chromium FLOW-01` | `webkit FLOW-01` | `chromium-touch TOUCH-FLOW` | `firefox-touch TOUCH-FLOW` | `webkit-touch TOUCH-FLOW` |
+| --- | --- | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| [53183567899](https://github.com/ajoe734/travel-ai-platform/actions/runs/53183567899) | `7cbc4c32` | `18420426293` | 102 通過、0 失敗 | 92.99s（passed，含 teardown） | 76.13s | 80.82s | 69.93s（69931ms） | 77.32s（77323ms） | 69.37s（69371ms） |
+| [53202474799](https://github.com/ajoe734/travel-ai-platform/actions/runs/53202474799) | `370cf894` | `18427577136` | 101 通過、1 失敗（`timedOut`） | **96.31s（timedOut：90.00s + 6.32s After Hooks）** | 78.01s | 81.74s | 71.53s（71531ms） | 77.05s | 70.73s（70725ms） |
+| [53209966814](https://github.com/ajoe734/travel-ai-platform/actions/runs/53209966814) | `ba9fe7bc` | `18429942668` | 102 通過、0 失敗 | 81.26s（passed） | 66.41s | 66.25s | 64.77s（64770ms） | 66.69s | 59.64s（59642ms） |
+
+**首因結論（`53202474799/1` job `164752578150` artifact `18427577136` 之 `trace.zip`／`test.trace`）**：支持**多組獨立 `open(...)` PostgreSQL 環境串接於單一測試案例導致累積逾時**，未見最終業務斷言失敗、亦非等待條件卡死或登入／資料庫初始化失敗。依 `test.trace` 精確時間線：
+
+- `+89.867s`：`cleared(...)` 結束。
+- `+89.867s → +90.003s`：等候舊版第 1751 行 `await host.facts()` 期間觸發 `90_000ms` timeout（先記 timeout）。
+- `+90.003s`：開始 `After Hooks`。
+- `+90.030s → +90.035s`：舊版第 1752–1759 行 `expect(facts.documents/withdrawals/ingestion/onboarding_revisions/frozen_kinds/bank_events)` 才於 teardown 並行期間依序通過。
+- `+96.316s`：最後一份 `api_server.log` attach 完成（總耗時 `96.31s`）。
+
+| `firefox FLOW-01` 分段（`trace.zip`） | 時間區間 | 耗時 | 環境／流程 |
+| --- | --- | ---: | --- |
+| 1 | `+0.00s → +5.93s` | 5.93s | 預設 `open()`：接手、回覆、轉接查核、交還 |
+| 2 | `+5.93s → +8.81s` | 2.88s | 同 `host`/`user`：`reviewProposalDraft(user, false)`（保留於 `FLOW-01`） |
+| 3 | `+8.81s → +14.46s` | 5.65s | `open({ kind: 'decisions' })`：退款與訂位決定 |
+| 4 | `+14.46s → +22.18s` | 7.72s | `open({ kind: 'operations' })`：受管營運桌面鍵盤 |
+| 5 | `+22.18s → +30.63s` | 8.45s | `open({ kind: 'operations' })`：受管營運窄屏 320px 鍵盤 |
+| 6 | `+30.63s → +48.14s` | 17.51s | `open({ voice_case: 'same', same_case_content: true })`：同案文字／AI／語音／斷線接回／轉接未接／停舊 AI／撤權 |
+| 7 | `+48.14s → +69.50s` | 21.36s | `open({ kind: 'journey' })`：旅客本人與店長核對同一張訂單 |
+| 8 | `+69.50s → +82.54s` | 13.04s | `open({ kind: 'merchant' })`：商家設定、渠道連線、持續授權規則與導入 |
+| 9 | `+82.54s → +90.035s` | 7.50s | `open({ kind: 'documents' })`：受管文件對帳、題庫補測與撤回遺失回應（`+89.867s` 結束 `cleared()` 後觸發 `90_000ms` 逾時，`+90.003s` 進入 After Hooks，舊版 1752–1759 行於 `+90.030s–+90.035s` 通過） |
+
+修正前其他複合案例耗時（`origin/dev` 歷史基線，`53202474799/1`／`53209966814/1`）：
+
+| 原複合案例 | `53202474799/1`（chr / ff / wk；觸控為 `-touch`） | `53209966814/1`（chr / ff / wk；觸控為 `-touch`） |
+| --- | --- | --- |
+| `STATE-01` | 37.02s / 44.64s / 31.36s | 35.06s / 39.32s / 27.22s |
+| `CUT-REPLY` | 7.78s / 10.32s / 8.51s | 7.54s / 8.35s / 8.31s |
+| `CUT-RETURN` | 15.09s / 16.77s / 15.03s | 10.85s / 12.77s / 11.10s |
+| `HALF-TRANSFER` | 6.91s / 6.84s / 7.14s | 5.64s / 5.54s / 5.35s |
+| `MOVED-TAKEOVER` | 13.04s / 14.79s / 11.20s | 9.64s / 12.95s / 8.08s |
+| `REVOKE-WRITE` | 7.83s / 7.39s / 5.70s | 6.41s / 6.48s / 4.82s |
+| `REVOKE-READ` | 8.09s / 7.87s / 5.62s | 7.62s / 5.89s / 4.92s |
+| `SHAPE-01` | 11.06s / 12.73s / 9.15s | 8.94s / 9.71s / 7.97s |
+| `TOUCH-LATE` | 22.59s / 26.02s / 22.34s | 18.79s / 21.09s / 18.77s |
+| `TOUCH-AGAIN` | 9.67s / 10.54s / 10.02s | 7.96s / 7.97s / 7.86s |
+
+### 獨立旅程清單與分母變更（102 → 159 → 204）
+
+版本分母歷程（歷史數字均保留並標明適用版本）：
+
+- `origin/dev@ba9fe7bc`（歷史基準）：桌面 27×3=81、觸控 7×3=21，合計 **102**。
+- 首輪候選 `2ef52489`（Codex 退修）：桌面 40×3=120、觸控 13×3=39，合計 **159**。首輪仍留有 7 案在單一測試回呼內開啟多組獨立主機（`CUT-RETURN`、`HALF-TRANSFER`、`STATE-DECISION-LIFECYCLE`、`STATE-DECISION-MISMATCH`、`MOVED-TAKEOVER`、`TOUCH-LATE`、`TOUCH-AGAIN`）。
+- 本輪候選（PR #673 第二輪）：桌面 **49×3=147**、觸控 **19×3=57**，合計 **204**。共 68 個頂層測試：65 案為單一 `open(...)` 主機、2 案為獨立 `phone-acceptance` 資料庫（`PHONE-ENTRY`、`TOUCH-PHONE`）、1 案 `TOUCH-LATE` 保留成對的「遠離登出 → 對準登出」共用 `target` 高度測量（其餘 5 組獨立落點情境已分拆為 `TOUCH-REPAINT-*`）。
+
+未放寬任何逾時、未增加重試、未刪除任何斷言或操作。先前紀錄曾誤以「1055 行」概括 `api.spec.mjs` 的 `expect` 數量；改用可重跑正則核對 `2ef52489`、`390df4b2`、`7343ebc6` 與本版結果完全一致：`\bexpect\(` = **1032**、`\bexpect\.soft\(` = **13**、`\bexpect\.poll\(` = **19**、呼叫合計 `\bexpect(?:\.soft|\.poll)?\(` = **1064**（較 `origin/dev@ba9fe7bc` 的 **1063** 多 1，未刪除任何斷言）、含 `\bexpect\b` 行數 = **1065**（含第 11 行 `import`）、`\bexpect\b` token 總數 = **1071**。`merchantControls` 內七個共用 helper 維持 `merchantHelpers(touch)`，全部獨立生命週期皆具唯一、互不為子字串且可被 `--grep '<ID> '` 精確單一命中的識別碼。
+
+| 新增案例識別碼 | 專案類型 | 原所屬案例 | 隔離環境／生命週期 | 引入輪次 | 保留內容 |
+| --- | --- | --- | --- | --- | --- |
+| `FLOW-DECISION` | 桌面（×3） | `FLOW-01` | `open({ kind: 'decisions' })` | 首輪 `2ef52489` | 退款與訂位決定、資料庫核對與 `finish_refund` |
+| `FLOW-OPS-DESKTOP` | 桌面（×3） | `FLOW-01` | `open({ kind: 'operations' })` | 首輪 `2ef52489` | 受管營運報表、交辦、決定、觀察期、查核與支援票（桌面鍵盤） |
+| `FLOW-OPS-NARROW` | 桌面（×3） | `FLOW-01` | `open({ kind: 'operations' })` | 首輪 `2ef52489` | 受管營運工作台窄屏 320px 鍵盤流程 |
+| `FLOW-SAME-CASE` | 桌面（×3） | `FLOW-01` | `open({ voice_case: 'same', same_case_content: true })` | 首輪 `2ef52489` | 同案文字／AI／逐字稿錄音、斷線接回、轉接未接、停舊 AI、交還與撤權 |
+| `FLOW-TRAVELER` | 桌面（×3） | `FLOW-01` | `open({ kind: 'journey' })` | 首輪 `2ef52489` | 旅客本人與店長核對同一張訂單 |
+| `FLOW-MERCHANT-CONTROLS` | 桌面（×3） | `FLOW-01` | `open({ kind: 'merchant' })` | 首輪 `2ef52489` | 商家設定、渠道連線、持續授權規則與導入 |
+| `FLOW-MERCHANT-DOCS` | 桌面（×3） | `merchantControls`（原巢狀於 `FLOW-01`） | `open({ kind: 'documents' })` | 首輪 `2ef52489` | 受管文件對帳、題庫補測與撤回遺失回應 |
+| `CUT-DECISION` | 桌面（×3） | `CUT-REPLY` | `open({ kind: 'decisions' })` | 首輪 `2ef52489` | 決定提交後中斷、查核原操作與拒重送 |
+| `CUT-RELOGIN-WORK` | 桌面（×3） | `CUT-RETURN` | 單一 `open()` | 本輪補齊 | 接手與交還各中斷一次，重登後用鍵盤從清單查回原工作（保留同庫連續流程與請求序列斷言） |
+| `CUT-SWITCHED-WORK` | 桌面（×3） | `CUT-RETURN` | 單一 `open()` | 本輪補齊 | 交還失聯後同案換工作，從清單查核原工作不能冒認成功 |
+| `HALF-RESULT-TRANSFER` | 桌面（×3） | `HALF-TRANSFER` | 單一 `open()`（`stage: 'RESULT'`） | 本輪補齊 | 轉接受理後結果未落帳，以原鍵查回結果且不再送出（`HALF-TRANSFER` 保留 `INTENT` 階段） |
+| `STATE-DECISION-CHANGED` | 桌面（×3） | `STATE-DECISION-LIFECYCLE` | `open({ kind: 'decisions' })` | 本輪補齊（替代首輪複合案） | 決定開啟後變更或由他人拒絕時舊畫面送出遭拒與 `finish_refund` 409 |
+| `STATE-DECISION-EXPIRED` | 桌面（×3） | `STATE-DECISION-LIFECYCLE` | `open({ kind: 'decisions' })` | 本輪補齊（替代首輪複合案） | 退款決定開啟後過期，送出遭拒且不寫入 |
+| `STATE-DECISION-SWAPPED` | 桌面（×3） | `STATE-DECISION-LIFECYCLE` | `open({ kind: 'decisions' })` | 本輪補齊（替代首輪複合案） | 退款選項對調與新版同意不誤示原決定，同主機續完成訂位第二版核准 |
+| `STATE-DECISION-MOVE` | 桌面（×3） | `STATE-DECISION-MISMATCH` | `open({ kind: 'decisions' })` | 本輪補齊（替代首輪複合案） | 訂位決策換工作時拒絕且不阻擋同清單退款 |
+| `STATE-DECISION-STRIP` | 桌面（×3） | `STATE-DECISION-MISMATCH` | `open({ kind: 'decisions' })` | 本輪補齊（替代首輪複合案） | 訂位決策缺內容時拒絕且不阻擋同清單退款 |
+| `STATE-DECISION-REQUOTE` | 桌面（×3） | `STATE-DECISION-MISMATCH` | `open({ kind: 'decisions' })` | 本輪補齊（替代首輪複合案） | 訂位報價換版時拒絕且不阻擋同清單退款 |
+| `MOVED-RETRY-SAME` | 桌面（×3） | `MOVED-TAKEOVER` | 單一 `open()` | 本輪補齊 | 接手未送達且另一分頁交還後保留原工作，409 後先讀租約再查本人事件 |
+| `MOVED-RETRY-SWITCHED` | 桌面（×3） | `MOVED-TAKEOVER` | 單一 `open()` | 本輪補齊 | 接手未送達且另一分頁交還後換工作，409 後先讀租約再查本人事件 |
+| `REVOKE-DECISION-WRITE` | 桌面（×3） | `REVOKE-WRITE` | `open({ kind: 'decisions' })` | 首輪 `2ef52489` | 停在決定畫面撤權後寫入遭拒並清空畫面 |
+| `REVOKE-DECISION-READ` | 桌面（×3） | `REVOKE-READ` | `open({ kind: 'decisions' })` | 首輪 `2ef52489` | 停在決定畫面撤權後讀取遭拒並清空畫面 |
+| `SHAPE-DECISION` | 桌面（×3） | `SHAPE-01` | `open({ kind: 'decisions' })` + 合成伺服器 | 首輪 `2ef52489`（本輪修正標題） | 比對決定 API 合成與正式之 JSON 欄位及收據業務狀態 `accepted.status`（**未**比對兩端 HTTP 狀態碼與標頭） |
+| `TOUCH-DECISION-FLOW` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'decisions' })` | 首輪 `2ef52489` | 觸控連點完成退款與訂位決定 |
+| `TOUCH-OPS` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'operations' })` | 首輪 `2ef52489` | 320px 觸控受管營運全流程 |
+| `TOUCH-DECISION-RENEW` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'decisions' })` | 首輪 `2ef52489` | 觸控完成訂位決策第二版核准（附圖 `TOUCH-DECISION-RENEW-booking-v2-320.png`） |
+| `TOUCH-TRAVELER` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'journey' })` | 首輪 `2ef52489` | 觸控旅客本人與店長核對同一張訂單 |
+| `TOUCH-MERCHANT-CONTROLS` | 觸控（×3） | `TOUCH-FLOW` | `open({ kind: 'merchant' })` | 首輪 `2ef52489` | 觸控商家設定、渠道連線、持續授權規則與導入 |
+| `TOUCH-MERCHANT-DOCS` | 觸控（×3） | `merchantControls`（原巢狀於 `TOUCH-FLOW`） | `open({ kind: 'documents' })` | 首輪 `2ef52489` | 觸控商家受管文件對帳、題庫補測與撤回遺失回應 |
+| `TOUCH-REPAINT-REPLY` | 觸控（×3） | `TOUCH-LATE` | 單一 `open()` | 本輪補齊 | 回覆重繪後同位置再點一下不送出第二筆寫入 |
+| `TOUCH-REPAINT-TRANSFER` | 觸控（×3） | `TOUCH-LATE` | 單一 `open()` | 本輪補齊 | 轉接重繪後同位置再點一下不送出第二筆寫入 |
+| `TOUCH-REPAINT-CUT` | 觸控（×3） | `TOUCH-LATE` | 單一 `open()` | 本輪補齊 | 轉接後中斷重繪後同位置再點一下不送出第二筆且不登出 |
+| `TOUCH-REPAINT-LOST` | 觸控（×3） | `TOUCH-LATE` | 單一 `open()` | 本輪補齊 | 轉接未送達後查核重繪再點一下不送出第二筆 |
+| `TOUCH-REPAINT-RESEND` | 觸控（×3） | `TOUCH-LATE` | 單一 `open()` | 本輪補齊 | 再次送出轉接重繪後同位置再點一下不送出第二筆 |
+| `TOUCH-RELEASE-AGAIN` | 觸控（×3） | `TOUCH-AGAIN` | 單一 `open()` | 本輪補齊 | 交還成立後重點原位置，仍在原 Thread 且保留轉接收據（`TOUCH-AGAIN` 保留接手與後續回覆／查核） |
+
+### 工作流閘門與配對負測更新
+
+- `REQUIRED_CASES`（49）與 `REQUIRED_TOUCH_CASES`（19）逐案雙射對應 `tests/full_v1_browser/api.spec.mjs` 全部 68 個頂層 `test(`；`NEW_DESKTOP_CASES`（22）與 `NEW_TOUCH_CASES`（12）涵蓋相對於 `origin/dev@ba9fe7bc` 的全部 34 個新識別碼。
+- `gate.mjs` 保留全部既有錯誤訊息字串，包含：
+  1. 必要清單本身重複偵測（`${key} 重複列於必要清單（${count} 次）`）。
+  2. 逐案耗時輸出（`- ${key}: ${status}（${(durationMs / 1000).toFixed(2)}s）`）。
+- `Confirm missing or invalid API results fail`（首行啟用 `set -o pipefail`，`must_fail`／`must_fail_all` 改用 `return 1` 支援 `|| rc=$?` 捕捉）保留既有負測，並補齊：
+  1. 桌面／觸控必要清單重複拒絕。
+  2. 全部 22 個新增桌面識別碼與 12 個新增觸控識別碼於三種瀏覽器的漏案拒絕。
+  3. 單一引擎重跑 `FLOW-DECISION`（Chromium）與 `TOUCH-DECISION-RENEW`（Chromium-touch）前先清除 `api-test-results`，確認可獨立執行且漏跑其他瀏覽器被拒。
+  4. 全部 34 個新識別碼的重複、略過、失敗、不穩定拒絕檢查（合成 `synth` 僅用於驗收閘門規則）。
+  5. **真實 Playwright runner 前段失敗隔離檢查**：透過 `WORKBENCH_TEST_FAIL_CASE=FLOW-01`（涵蓋全部 8 個桌面 `FLOW` 群組案，含 `FLOW-OPS-NARROW`、`FLOW-SAME-CASE`）與 `WORKBENCH_TEST_FAIL_CASE=TOUCH-FLOW`（涵蓋全部 7 個觸控 `FLOW` 群組案，含 `TOUCH-DECISION-RENEW`），實際呼叫 `npm run --silent test:api`（執行前先清除 `api-test-results`）。除要求正式 `gate.mjs` 非零外，由 `check_isolation` 核對 `report.errors` 為空、案例集合與總筆數完全雙射且每案恰 1 次、目標為單次 `unexpected/failed`，並依 Playwright 1.66.1 `JSONReporter` 契約**分欄精確核對**首錯 `results[0].error`（原始訊息須精確等於 `Error: 負測注入前段失敗：<ID>`，無 `value`/`cause`，若附 `stack` 其首行與堆疊行須合法）與完整陣列 `results[0].errors`（恰 1 筆，去除 ANSI 後首行精確等於同一錯誤訊息、僅容許 reporter 附加的來源片段與堆疊行且與原始 `error`/`location` 一致，拒絕子字串夾帶／錯 ID 後綴／額外錯誤行／`[cause]`／重複注入／缺首錯），其餘各案為單次 `expected/passed` 且不含 `error`/`errors`，`gate.mjs` 的 `錯誤：` 行恰為唯一預期一筆。同時以 `mutate_isolation` 對兩組實際報告驗證 `stack_only` 正例變體及配對重播 11 類異常（`drop_last`、`duplicate_all`、`append_skipped_last`、`report_errors`、`non_injected_fail`、`wrapped_marker_error`、`missing_first_error`、`extra_target_error`、`duplicate_injected_error`、`mismatch_first_error`、`passed_with_error`），並保存於 `api-test-results/standalone/isolation-{desktop,touch}-results.json`。
+- 新增獨立步驟 `Run standalone FLOW-01 and TOUCH-FLOW evidence`（`if: ${{ !cancelled() }}`、`set -o pipefail`）：
+  1. 分別執行 `FLOW-01`（三種桌面瀏覽器）與 `TOUCH-FLOW`（三種觸控瀏覽器）；每組執行前先清除 `api-test-results` 與對應輸出目錄避免讀到前次報告。
+  2. 無論 `run` 成功或失敗（`|| run_rc=$?`），先保存當次 `results.json` 與可用 `artifacts/`（含失敗 trace）至 `$RUNNER_TEMP/standalone/{flow-01,touch-flow}/`；複製、JSON 結構解析（`node -e` 驗 `JSON.parse` 與 `suites` 陣列）、變異及負測錯誤皆限於當組（`copy_rc`、`parse_rc`、`neg_rc`），遇到空檔或截斷報告仍保留原始檔與 trace，確實執行第二組並保存結果後再以 `exit "$standalone_status"` 總結非零。
+  3. 透過 `set -o pipefail` 確保 `gate.mjs | tee -a "$GITHUB_STEP_SUMMARY"` 漏掉、略過瀏覽器或遇到空檔／截斷報告時必回傳非零；內建空檔（0 位元組）與截斷檔（`{"suites":[`）負測，以及 `mutate_standalone` 針對 `webkit`／`webkit-touch` 配對重播漏項與略過反例（驗證 `bash -eo pipefail` 管線退出碼為 1）。
+  4. 搭配 `api.spec.mjs` 的 `createStepTimer(testInfo)` 與 `stepTimers` `WeakMap`（鍵為 `testInfo`），為 `FLOW-01`（`db_init`、`sign_in`、`login_thread`、`claim`、`reply`、`transfer_check`、`release`、`proposal_draft`）與 `TOUCH-FLOW`（`db_init`、`sign_in`、`login_thread`、`claim`、`reply`、`transfer_check`、`release`）逐業務步驟記錄具名耗時、`steps_total_ms` 與 `first_failed_action`（涵蓋成功、拋錯、`expect.soft` 與逾時邊界）。`annotation.description` 以 getter 在 `timedOut`/`interrupted` 序列化或 `signIn`/`open`/`test.afterEach` 清理邊界首次凍結並轉為一般屬性，以 `Math.min(now, testStarted + testInfo.timeout)` 記錄未完成步驟的實際等待耗時（`in_flight_ms`），避免混入清理時間或被晚返回覆寫。
+     - **計時架構版本區別**：`390df4b2` 使用 `hostInitMs`/`signInMs` `WeakMap` 僅在成功末尾輸出合計 `steps_ms`；`7343ebc6` 移除該 `WeakMap` 改用 `createStepTimer`，但只在步驟開始時計算 `in_flight_ms`（等待逾時時恆為 `0`）；本版保留 `createStepTimer` 並新增 `stepTimers` `WeakMap`、`test.afterEach`／fixture 邊界凍結與 getter，修正逾時耗時計算。
+- 正式 `Run API browser cases` 顯式 `env -u WORKBENCH_TEST_FAIL_CASE npm run test:api`，保留純淨的 204 筆正式整組報告 `api-test-results/results.json`；`Require every API case` 將 `$RUNNER_TEMP/standalone` 整目錄複製回 `api-test-results/standalone/`，由 `Upload API evidence` 一併上傳且與正式整組報告完全分離。
+
+### 交付品質與驗收證據表（依 `AI_COLLABORATION_GUIDE.md` §0.7）
+
+| Finding／驗收項 | 原始碼依據與修改位置 | 舊版重現 → 修正版結果 | 命令、退出碼、執行版本與證據位置 | 未驗項與具體限制 |
+| --- | --- | --- | --- | --- |
+| 首輪退修 1／驗收 2、3：剩餘 7 組多主機測試仍共用單一結果 | `tests/full_v1_browser/api.spec.mjs`（`CUT-RETURN`、`HALF-TRANSFER`、`STATE-DECISION-LIFECYCLE`、`STATE-DECISION-MISMATCH`、`MOVED-TAKEOVER`、`TOUCH-LATE`、`TOUCH-AGAIN`）；`.github/workflows/workbench-browser.yml`（`REQUIRED_CASES`、`REQUIRED_TOUCH_CASES`、`NEW_*_CASES`） | `2ef52489` Node probe 顯示 53 案（40 桌面／13 觸控），上述 7 案各具多組獨立 `open()`／迴圈，首個 `open()` 拋錯即中止後續 → 本輪 68 案（49 桌面／19 觸控，204 筆）：65 案單 `open()`、2 案 `phone-acceptance`、`TOUCH-LATE` 保留成對 `target` 測量；雙射、子字串、精確 grep、`TOUCH-` 分區均通過，`expect` 正則核對一致（先前誤記 1055 行，實際呼叫數 1064） | Node 唯讀註冊與 `open()` 注入 probe 對照 `2ef52489` 與工作樹、`expect` 正則比對、`node --check tests/full_v1_browser/api.spec.mjs`（退出碼 0） | 實際三瀏覽器與 PostgreSQL 實跑 204/204 待獨審核准後 hosted `ci-full` 執行回填 |
+| 首輪退修 2／驗收 2、4：隔離檢查改用真實 runner 並補單跑 `FLOW-01`／`TOUCH-FLOW` 分段收證 | `tests/full_v1_browser/api.spec.mjs`（`390df4b2` 使用 `hostInitMs`/`signInMs` `WeakMap`；`7343ebc6` 移除並改用 `createStepTimer`；本版保留 `createStepTimer` 並新增 `stepTimers` `WeakMap`）；`.github/workflows/workbench-browser.yml`（單跑與隔離步驟、`api-test-results/standalone/`） | `2ef52489` 僅以寫死 `passed` 的 `synth` 測閘門展示且漏列 `FLOW-OPS-NARROW`/`FLOW-SAME-CASE`/`TOUCH-DECISION-RENEW`，缺單跑 `FLOW-01`/`TOUCH-FLOW` → 改用真實 runner 單一前段失敗注入（8 桌面／7 觸控完整群組），並新增三瀏覽器單跑 `FLOW-01`/`TOUCH-FLOW` 分段計時與 JSON 保存；`WORKBENCH_TEST_FAIL_CASE` 僅命中目標案例 | Node probe 驗證 `FailFixtureCheck` 僅命中 `FLOW-01`／`TOUCH-FLOW`；抽取 `gate.mjs` 驗證 204 筆通過、714 項（34 新 ID × 3 引擎 × 7 類異常）全數拒絕、單跑及隔離閘門輸出；YAML 與 14 個 `run` 步驟 `bash -n`（退出碼 0） | 本 VM 禁止啟動 Playwright／PG，真實 runner 單跑與前段失敗隔離結果待核准後 hosted `ci-full` 實跑 |
+| 首輪退修 3／驗收 1、4：`test.trace` 時序與 `SHAPE-DECISION` 標題／說明對齊 | `docs/verification/workbench-browser/README.md`（本節時間線、分母歷程、5 個額外複合案例耗時、`SHAPE-DECISION` 說明）；`tests/full_v1_browser/api.spec.mjs`（`SHAPE-DECISION` 標題） | `2ef52489` README 誤寫「`+90.04s` 通過全部斷言後逾時」，且 `SHAPE-DECISION` 宣稱比對 HTTP 狀態碼與標頭 → 本輪依 `53202474799/1` job `164752578150` artifact `18427577136` 之 `test.trace` 更正（`+89.867s` `cleared()` 結束後逾時、`+90.003s` After Hooks、`+90.030–90.035s` 舊版 1752–1759 行通過），並將 `SHAPE-DECISION` 對齊為 JSON 欄位與業務狀態 `accepted.status` | `gh api` 解析 artifact `18427577136`／`18429942668` 之 `results.json` 與 `trace.zip`（退出碼 0）；`python3 scripts/validate_repository.py`、`check_secret_hygiene.py`、`git diff --check`（退出碼 0） | 未驗項同上；歷史 DEV-52～DEV-71 章節原文保留 |
+| 驗收 1（首輪紀錄保留）：定位 `53202474799/1` 首因 | `tests/full_v1_browser/api.spec.mjs`（`FLOW-01`、`TOUCH-FLOW`、`merchantControls`、`merchantDocuments`） | `53202474799/1`（`370cf894`）`firefox FLOW-01` 累積逾時 `96.31s`（`timedOut`）；對照 `53183567899/1`（`92.99s` 通過）與 `53209966814/1`（`81.26s` 通過），未見最終業務斷言失敗 | `gh run view 53202474799`／`53209966814`／`53183567899` 與 `trace.zip`；正式 `gate.mjs` 重播 `18427577136` 拒絕 `timedOut` 與 102（34×3）缺案（退出碼 1，如預期） | 修正後 hosted 三瀏覽器逐案耗時待 `ci-full` 回填 |
+| 驗收 3、4（綜合回歸）：倉庫與 CI 契約驗證 | `.github/workflows/workbench-browser.yml`、`docs/verification/workbench-browser/README.md` | 保留既有 `paths`、`if: *full`、`concurrency`、鎖定安裝步驟與歷史章節 | `python3 -m pytest -q tests/ci/test_ci_fast_then_full_workflows.py tests/full_v1/acceptance/test_travel_voice_candidate_regressions.py`（14 passed，退出碼 0）；`pr-fast` 結果於 PR #673 查核 | 舊候選 `pr-fast` 參考：`2ef52489` run `53211741391`（checkout `963aadc4`）、`390df4b2` run `53214494688`（checkout `af9a8feb`）、`7343ebc6` run `53217118631` job `164798992544`（checkout `fc7787f4`）、`448f1c78` run `53219830420` job `164807578948`（checkout `5b1f9212`）；本輪新 SHA 須核對新 `pr-fast` 及核准後 `ci-full` |
+| 第二輪退修 1／驗收 3、4：單跑閘門 `| tee` 缺少 `pipefail`，漏掉或略過瀏覽器仍退出 0 | `.github/workflows/workbench-browser.yml`（`Confirm missing or invalid API results fail`、`Run standalone FLOW-01 and TOUCH-FLOW evidence`） | 從 `53209966814/1` artifact `18429942668` 擷取 `FLOW-01`／`TOUCH-FLOW` 三筆並刪除／略過 `webkit` 或 `webkit-touch`：`390df4b2` 原管線於 `bash -e` 四例皆退出 0（已印錯誤） → 本輪獨立單跑步驟啟用 `set -o pipefail` 並內建 `mutate_standalone` 反例，於 `bash -e` 重播完整 3+3 退出 0、四例異常全數退出 1 且摘要保留確切錯誤訊息 | Python 抽取舊／新 YAML 管線與 `gate.mjs` 以 `bash -e` 實跑重播（退出碼符合預期）；14 段 `bash -n` 與 PyYAML 解析（退出碼 0） | 真實三瀏覽器單跑結果待獨審核准後 hosted `ci-full` 執行回填 |
+| 第二輪退修 2／驗收 2、3、4：隔離負測僅以 `must_fail_all` 查訊息，未排除重複、追加略過或額外錯誤 | `.github/workflows/workbench-browser.yml`（`check_isolation`、`mutate_isolation`、`isolation-{desktop,touch}-results.json`） | 以 8 案桌面／7 案觸控合成報告重播：`390df4b2` 原 `must_fail_all` 對 `duplicate_all`、`append_skipped_last`、`report_errors` 兩組皆退出 0 → 本輪 `check_isolation` 通過正例（退出 0），並以退出碼 1 拒絕全部 7 類異常（`drop_last`、`duplicate_all`、`append_skipped_last`、`report_errors`、`non_injected_fail`、`target_passed`、`extra_unexpected`） | Python 抽取舊 `must_fail_all` 與新 `check_isolation`／`mutate_isolation`／`gate.mjs` 對照重播（退出碼符合預期）；整組 `gate.mjs` 重播 `18427577136` 拒絕、模擬 63/204 通過、34×3×7=714/714 異常拒絕 | 真實 Playwright runner 單一前段失敗注入報告待核准後 hosted `ci-full` 執行回填 |
+| 第二輪退修 3A／驗收 1、4：`run` 失敗會在 `cp` 前退出、跳過次案且整組 `rm -rf` 會遺失單跑失敗 JSON 與 trace | `.github/workflows/workbench-browser.yml`（`Run standalone FLOW-01 and TOUCH-FLOW evidence`、`Require every API case`） | `390df4b2` 原兩段 `bash -e` 遇 `run` 回傳 1 即退出且未複製、跳過觸控並遭後續 `rm -rf` 清除 → 本輪重播 Case A（`FLOW-01` 失敗附 `trace.zip`、`TOUCH-FLOW` 通過）：兩組均執行、失敗 JSON 與 trace 保存於 `standalone/flow-01/`、`standalone/touch-flow/` 另存、整步退出 1，且與模擬整組 204 筆報告分離；Case B（預埋舊通過報告、`FLOW-01` 未產生新檔即失敗）：拒絕複製舊檔、摘要記錄未產生新報告、次案仍執行且整步退出 1 | Python 抽取新單跑與整組步驟以 `bash -e` 重播 Case A／Case B（退出碼與檔案隔離核對皆通過） | 本 VM 禁止啟動 PG／Playwright，實際 trace 檔案與 hosted `ci-full` artifact 待核准後回填 |
+| 第二輪退修 3B／驗收 1、4：`FLOW-01`／`TOUCH-FLOW` 僅末尾記錄合計 `steps_ms`，無法讀出各業務步驟耗時與首個失敗動作 | `tests/full_v1_browser/api.spec.mjs`（`sanitizeTimingError`、`createStepTimer`、`FLOW-01`、`TOUCH-FLOW`） | `390df4b2` 僅末尾寫入 `steps_ms`（拋錯即遺失） → `7343ebc6` 改由 `createStepTimer(testInfo)` 即時更新單一 `timing` annotation（但逾時 `in_flight_ms` 恆為 `0`，已於下方第三輪退修 3 修正）；`expect` 可重跑正則核對：`expect(`=1032、`expect.soft(`=13、`expect.poll(`=19、`expect(?:\.soft|\.poll)?\(`=1064、含 `\bexpect\b` 行=1065、token=1071（與 `2ef52489`、`390df4b2`、`7343ebc6` 完全一致） | Node probe、`node --check tests/full_v1_browser/api.spec.mjs`、`python3 scripts/validate_repository.py`、`check_secret_hygiene.py`、`git diff --check`、兩檔 pytest 14 passed（全數退出 0） | 真實三瀏覽器各步耗時與 `first_failed_action` 數據待核准後 hosted `ci-full` 回填 |
+| 第三輪退修 1／驗收 2、3、4：隔離負測攤平 `result.error` 與 `result.errors`，吞掉並存的 fixture 清理錯誤 | `.github/workflows/workbench-browser.yml`（`check_isolation`、`mutate_isolation`、桌面與觸控 7 項變異迴圈） | 以 YAML 原 `gate.mjs` 與隔離區段在 `bash -e` 下只替換 `npm` 邊界（8 桌面／7 觸控各一組）：正例（`error.message === errors[0].message === "Error: 負測注入前段失敗：<ID>"`、其餘 `expected/passed`）兩版皆退出 0；目標 `results[0].errors` 追加 `{message:"Error: fixture teardown failed"}`（`report.errors: []`）時 `7343ebc6` 完整區段與單呼皆退出 0（吞錯） → `448f1c78` 分欄核對拒額外錯誤（`extra_target_error` 由 0 改為 1），但其同字串比較誤拒正式 Playwright 序列化格式並保留 `includes` 寬鬆匹配（已於下方第四輪退修 1 修正） | Python 抽取 `7343ebc6` 與工作樹 YAML `gate.mjs` 及隔離區段以 `bash -e` 實跑（退出碼符合預期）；YAML 解析與 14 段 `bash -n`（退出碼 0） | 真實 Playwright runner 前段失敗注入報告待獨審核准後 hosted `ci-full` 實跑回填 |
+| 第三輪退修 2／驗收 1、4：單跑首案失敗留下空／截斷報告時，無保護呼叫 `mutate_standalone` 導致提前退出並跳過次案 | `.github/workflows/workbench-browser.yml`（`Run standalone FLOW-01 and TOUCH-FLOW evidence`、`Require every API case`） | 以 `bash -e` 實跑原單跑步驟（只替換 `npm` 邊界）：`FLOW-01` 返回 1 附 `trace.zip` 與零位元組 `results.json` 或截斷檔 `{"suites":[` 時，`7343ebc6` 僅呼叫 `FLOW-01` 即提前退出 1 且無觸控報告 → 本版新增空檔與截斷檔 `SyntaxError` 負測、將 `cp`/`JSON.parse`/`suites` 陣列驗證/`mutate_standalone`/負測全限於當組（`copy_rc`、`parse_rc`、`neg_rc`）：空檔、截斷檔、合法失敗、預埋舊通過檔+無報告四例皆確實呼叫兩組、保留原始壞檔或拒複製舊檔並保存 `trace.zip` 與 `touch-flow/results.json`，摘要標示無法解析，總結退出 1 且與模擬整組 204 筆報告分離；正例兩組皆過且退出 0 | Python 抽取 `7343ebc6` 與工作樹單跑及 `Require every API case` 步驟以 `bash -e` 實跑（`REQUIRED_BROWSERS='chromium firefox webkit'`，退出碼與檔案隔離核對全數通過） | 本 VM 禁止啟動 PG／Playwright，實際壞檔／trace 與 hosted `ci-full` artifact 待核准後回填 |
+| 第三輪退修 3／驗收 1、4：`createStepTimer` 只在開始時算 `in_flight_ms`，等待逾時時恆為 `0` | `tests/full_v1_browser/api.spec.mjs`（`stepTimers` `WeakMap`、`finalizeStepTimer`、`createStepTimer`、`open`/`signIn`/`test.afterEach` 邊界凍結）；`docs/verification/workbench-browser/README.md`（`TOUCH-FLOW` 修正前耗時、`WeakMap` 與 `expect` 口徑） | Node 唯讀 loader 收集兩案實際 `test` 回呼與 `afterEach`，可控 `performance.now`：`open` 987ms 後 `signIn` 懸置至 `t=90000`（`timedOut`+timeout error），`7343ebc6` 在 `t=90000` 與 `t=96000` 兩案皆輸出 `in_flight_ms=0`（`db_init` 懸置亦為 `0`） → 本版在 `timedOut`/`interrupted` 序列化 getter 與清理邊界首次凍結並以 `Math.min(now, testStarted + timeout)` 計算：兩案在 `afterEach` 與 getter 兩種路徑下皆穩定輸出 `db_init_ms=987, steps_total_ms=987, first_failed_action=sign_in, in_flight_ms=89013`（`db_init` 懸置為 `90000`），晚 reject／resolve 不覆寫首敗；正常成功（8 步／7 步 sum 一致、`first_failed_action=none`）、`db_init`/`sign_in` 拋錯、`expect.soft`（及 `soft` 後接同/後步拋錯）均保留首敗且不混入清理時間 | Node ESM loader probe 對照 `7343ebc6` 與工作樹（全數通過，退出碼 0）；`gh api` 讀取 artifact `18420426293` 補全 `TOUCH-FLOW` 基準耗時；`node --check tests/full_v1_browser/api.spec.mjs`（退出碼 0） | 真實 Playwright `workerProcessEntry.js` `Promise.race` 逾時序列化待核准後 hosted `ci-full` 實跑驗證 |
+| 第四輪退修 1／驗收 2、3、4：`check_isolation` 以全文相等誤拒 Playwright 1.66.1 合法 `JSONReporter` 呈現，且 `includes` 誤收夾帶標記的非目標錯誤 | `.github/workflows/workbench-browser.yml`（`check_isolation`、`mutate_isolation`、桌面／觸控 `stack_only` 正例與 11 類變異迴圈）；參考鎖定 `playwright@1.66.1` `workerProcessEntry.js:45-63`、`lib/runner/index.js:1588-1613, 1907-1964, 4535-4563, 6121-6122` 與 `tests/full_v1_browser/api.spec.mjs:238-240` | 由 `package-lock.json` 取得並驗證兩份 1.66.1 tgz SHA-512（`playwright` `dc9JMi1m…`、`playwright-core` `lP5efAl+…`），以 Node `vm`（宿主 `Error` realm）收集兩案真實回呼與 `open` fixture，經鎖定 `serializeError`、`addLocationAndSnippetToError`、`JSONReporter._serializeTestResult` 序列化：有／無片段（含無色／ANSI 上色）與最短等價輸入共 5 類正例，`7343ebc6` 皆 `0/0`、`448f1c78` 兩組皆退出 `1`（報訊息不一致，完整 `bash -e` 在桌面即終止 `calls=1`）；兩欄同為 `Error: got Error: 負測注入前段失敗：<ID>-other` 時 `7343ebc6` 與 `448f1c78` 兩組皆誤收退出 `0` → 本版按 reporter 契約精確核對原始首錯與去 ANSI 後之格式化首行／片段／堆疊一致性：6 類正例（4 類真實序列化、`shortest_equiv`、`same_string`）兩組單呼皆 `0`、完整 `bash -e` 退出 `0` 且呼叫兩組（`calls=2`）；正式 `gate.mjs` 各自只報單一預期注入失敗並退出 `1`；17 類負例（`wrapped_marker_error`、`wrong_id_suffix`、`prefix_wrapped`、`formatted_extra_error_line`、`formatted_cause_line`、`raw_formatted_stack_mismatch`、`missing_first_error`、`extra_target_error`、`duplicate_injected_error`、`mismatch_first_error`、`non_injected_fail`、`passed_with_error`、`passed_with_errors_array`、`drop_last`、`duplicate_all`、`append_skipped_last`、`report_errors`）兩組單呼與完整 `bash -e` 全數退出 `1` | 臨時驗證腳本 `verify_isolation_r4.mjs`（exit 0，全數斷言通過）；`YAML + 14 段 bash -n`、`node --check tests/full_v1_browser/api.spec.mjs`、`git diff --check`、`python3 scripts/validate_repository.py`、`python3 scripts/check_secret_hygiene.py`、兩檔 pytest `14 passed`（全數退出碼 0） | 本 VM 禁止啟動瀏覽器或 PG，真實 204 筆、單跑與前段失敗隔離報告待獨審核准後 hosted `ci-full` 執行回填；本輪未改 `api.spec.mjs`、產品碼、逾時、重試或母卡 |
 
 ## 必要處理事項與訂位、退款決定（DEV-71）
 

@@ -82,14 +82,168 @@ async function startHost(options) {
   }
 }
 
+function sanitizeTimingError(error) {
+  return String(error ?? '')
+    .replace(/\x1b\[[0-9;]*m/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 160);
+}
+
+const stepTimers = new WeakMap();
+
+function finalizeStepTimer(testInfo) {
+  stepTimers.get(testInfo)?.finalize();
+}
+
+function createStepTimer(testInfo) {
+  const testStarted = performance.now();
+  const completed = [];
+  let current = null;
+  let firstFailed = null;
+  let frozenInFlight = null;
+  let frozen = false;
+  let frozenDescription = null;
+  const isBoundaryStatus = () => testInfo.status === 'timedOut' || testInfo.status === 'interrupted';
+  const boundaryNow = () => {
+    const now = performance.now();
+    if (testInfo.status === 'timedOut' && typeof testInfo.timeout === 'number' && testInfo.timeout > 0) {
+      return Math.min(now, testStarted + testInfo.timeout);
+    }
+    return now;
+  };
+  const extractBoundaryError = errorsBefore => {
+    const added = Array.isArray(testInfo.errors) ? testInfo.errors.slice(errorsBefore) : [];
+    const candidate = added.find(e => e?.message || e?.value)
+      ?? testInfo.error
+      ?? (Array.isArray(testInfo.errors) ? testInfo.errors.at(-1) : null);
+    if (candidate) return sanitizeTimingError(candidate.message ?? candidate.value ?? candidate);
+    if (testInfo.status === 'timedOut') return 'timedOut';
+    if (testInfo.status === 'interrupted') return 'interrupted';
+    return 'unfinished';
+  };
+  const format = () => {
+    const parts = completed.map(([name, ms]) => `${name}_ms=${ms}`);
+    parts.push(`steps_total_ms=${completed.reduce((sum, [, ms]) => sum + ms, 0)}`);
+    if (firstFailed) {
+      parts.push(`first_failed_action=${firstFailed.name}`);
+      if (firstFailed.inFlightMs != null) parts.push(`in_flight_ms=${firstFailed.inFlightMs}`);
+      else parts.push(`first_failed_ms=${firstFailed.ms}`);
+      parts.push(`first_failed_error=${firstFailed.error}`);
+      if (frozenInFlight) {
+        parts.push(`in_flight_action=${frozenInFlight.name}`);
+        parts.push(`in_flight_ms=${frozenInFlight.ms}`);
+      } else if (current) {
+        parts.push(`in_flight_action=${current.name}`);
+        parts.push(`in_flight_ms=${Math.max(0, Math.round(performance.now() - current.started))}`);
+      }
+    } else if (current) {
+      parts.push(`first_failed_action=${current.name}`);
+      parts.push(`in_flight_ms=${Math.max(0, Math.round(performance.now() - current.started))}`);
+    } else {
+      parts.push('first_failed_action=none');
+    }
+    return parts.join(', ');
+  };
+  const finalize = () => {
+    if (frozen) return;
+    if (current) {
+      const ms = Math.max(0, Math.round(boundaryNow() - current.started));
+      const error = extractBoundaryError(current.errorsBefore);
+      if (!firstFailed) {
+        firstFailed = { name: current.name, inFlightMs: ms, error };
+      } else {
+        frozenInFlight = { name: current.name, ms };
+      }
+      current = null;
+    } else if (!firstFailed && isBoundaryStatus()) {
+      firstFailed = { name: 'after_last_step', ms: 0, error: extractBoundaryError(0) };
+    }
+    frozen = true;
+    frozenDescription = format();
+    Object.defineProperty(annotation, 'description', {
+      value: frozenDescription,
+      enumerable: true,
+      writable: true,
+      configurable: true,
+    });
+  };
+  const annotation = {
+    type: 'timing',
+    get description() {
+      if (!frozen && isBoundaryStatus()) finalize();
+      return frozenDescription ?? format();
+    },
+  };
+  testInfo.annotations.push(annotation);
+  const timer = {
+    async run(name, fn) {
+      if (frozen) return fn();
+      if (isBoundaryStatus()) {
+        finalize();
+        return fn();
+      }
+      const started = performance.now();
+      const errorsBefore = testInfo.errors?.length ?? 0;
+      current = { name, started, errorsBefore };
+      try {
+        const result = await fn();
+        if (frozen) return result;
+        if (isBoundaryStatus()) {
+          finalize();
+          return result;
+        }
+        const ms = Math.max(0, Math.round(performance.now() - started));
+        completed.push([name, ms]);
+        if ((testInfo.errors?.length ?? 0) > errorsBefore && !firstFailed) {
+          firstFailed = {
+            name,
+            ms,
+            error: sanitizeTimingError(testInfo.errors[errorsBefore]?.message ?? 'soft assertion failed'),
+          };
+        }
+        current = null;
+        return result;
+      } catch (error) {
+        if (frozen) throw error;
+        if (isBoundaryStatus()) {
+          finalize();
+          throw error;
+        }
+        const ms = Math.max(0, Math.round(performance.now() - started));
+        if (!firstFailed) {
+          const hasSoft = (testInfo.errors?.length ?? 0) > errorsBefore;
+          firstFailed = {
+            name,
+            ms,
+            error: sanitizeTimingError(hasSoft ? (testInfo.errors[errorsBefore]?.message ?? error?.message ?? error) : (error?.message ?? error)),
+          };
+        }
+        current = null;
+        finalize();
+        throw error;
+      }
+    },
+    finalize,
+    finish: finalize,
+  };
+  stepTimers.set(testInfo, timer);
+  return timer;
+}
+
 const test = base.extend({
   open: async ({}, use, testInfo) => {
     const hosts = [];
     await use(async options => {
+      const failCase = process.env.WORKBENCH_TEST_FAIL_CASE;
+      if (failCase && testInfo.title.split(' ')[0] === failCase) {
+        throw new Error(`負測注入前段失敗：${failCase}`);
+      }
       const host = await startHost(options);
       hosts.push(host);
       return host;
     });
+    finalizeStepTimer(testInfo);
     for (const host of hosts) {
       // 每個案例結束時的資料庫紀錄留在結果檔，摘要由工作流程列出。
       const { fingerprint, ...facts } = await host.facts();
@@ -130,7 +284,7 @@ const test = base.extend({
   },
   // 每次登入各用一個瀏覽器 context。sent 記錄瀏覽器送出的 /v1 請求與收到的回應標頭。
   // 依賴 open，讓主機在核對完 trace 之後才結束。
-  signIn: async ({ browser, open }, use) => {
+  signIn: async ({ browser, open }, use, testInfo) => {
     const contexts = [], problems = [], pairs = [];
     await use(async (host, token) => {
       const context = await browser.newContext(token ? { extraHTTPHeaders: { Authorization: `Bearer ${token}` } } : {});
@@ -155,8 +309,10 @@ const test = base.extend({
       });
       pairs.push({ host, sent });
       await page.goto(`${host.url}/thread-workbench.html`);
-      return { context, page, sent, posts: action => sent.filter(c => c.method === 'POST' && (!action || c.action === action)) };
+      const user = { context, page, sent, posts: action => sent.filter(c => c.method === 'POST' && (!action || c.action === action)) };
+      return user;
     });
+    finalizeStepTimer(testInfo);
     // 瀏覽器收到的每個 /v1 回應都對得上 Application 產生的 trace，沒有其他來源。
     for (const host of new Set(pairs.map(pair => pair.host))) {
       const traces = new Set((await host.send('calls')).map(call => call.trace));
@@ -170,6 +326,12 @@ const test = base.extend({
     expect(problems).toEqual([]);
   },
 });
+
+if (typeof test.afterEach === 'function') {
+  test.afterEach(({}, testInfo) => {
+    finalizeStepTimer(testInfo);
+  });
+}
 
 const app = page => page.locator('#threadApp');
 
@@ -229,7 +391,7 @@ async function cleared(page, host, extra = []) {
 }
 
 // -- 必要處理事項 -----------------------------------------------------------
-// 由正式組裝建立一筆待核准訂位與一筆超出自動上限的退款，登入者是店長。案例併入既有編號，必要清單不變。
+// 由正式組裝建立一筆待核准訂位與一筆超出自動上限的退款，登入者是店長。獨立建立為必要清單中的獨立決定案例，由工作流程逐筆核對。
 
 const deciding = { refund: ['decide', 'APPROVE_EXCEPTION'], booking: ['approve', 'approve'] };
 
@@ -911,305 +1073,333 @@ test('SRC-01 正式頁面、正式 Application 與非管理員資料庫連線', 
   await cleared(desk, host, [text]);
 });
 
-test('FLOW-01 接手、回覆、轉接查核、交還，以及退款與訂位決定，逐步核對資料庫', async ({ open, signIn }) => {
-  const host = await open();
-  const user = await signIn(host, 'staff');
-  const { page, posts } = user;
-  await queued(user, host);
-  await expect(page.locator(`li[data-event-id="${host.inbound}"]`)).toBeVisible();
-  let facts = await host.facts();
-  const waiting = [[1, 'AI_ACTIVE', host.ai], [2, 'HUMAN_REQUESTED', host.ai], [3, 'HUMAN_QUEUED', host.ai]];
-  expect(facts).toMatchObject({ leases: waiting, case: ['AI_AGENT', host.ai, 0], ownership: [], work_events: [],
-    replies: [], reply_outbox: [], queued: [], transfers: [] });
+test('FLOW-01 接手、回覆、轉接查核、交還與鍵盤交代草稿，逐步核對資料庫', async ({ open, signIn }, testInfo) => {
+  const timer = createStepTimer(testInfo);
+  try {
+    const host = await timer.run('db_init', () => open());
+    const user = await timer.run('sign_in', () => signIn(host, 'staff'));
+    const { page, posts } = user;
+    const waiting = [[1, 'AI_ACTIVE', host.ai], [2, 'HUMAN_REQUESTED', host.ai], [3, 'HUMAN_QUEUED', host.ai]];
+    let facts, reply;
 
-  await page.fill('#take-over-reason', '   ');
-  await page.locator('#claim-btn').press('Enter');
-  await expect(page.locator('#claim-error')).toContainText('請填寫接手原因');
-  await expect(page.locator('#take-over-reason')).toBeFocused();
-  expect(posts()).toHaveLength(0);
-  await unchanged(host, facts, '接手原因空白');
-  await page.fill('#take-over-reason', '旅客要求改期');
-  await page.click('#claim-btn');
-  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
-  await expect(app(page)).toContainText(`Owner：${host.staff}`);
-  const claimed = only(posts('claim'));
-  expect(claimed.key).toMatch(UUID);
-  expect(claimed.body).toEqual({ expected_epoch: 3 });
-  expect(only(posts('take-over')).body).toEqual({ case_id: host.case, reason: '旅客要求改期',
-    expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } });
-  facts = await host.facts();
-  expect(facts).toMatchObject({ leases: [...waiting, [4, 'HUMAN_ACTIVE', host.staff]],
-    case: ['EMPLOYEE', host.staff, 1], ownership: [[1, 'EXECUTION', host.staff], [1, 'REPLY', host.staff]],
-    work_events: [['work.taken_over', 1]] });
-  expect(facts.lease_events.at(-1)).toEqual(['CLAIM', claimed.key, 4]);
-
-  await page.fill('#reply-text', '已為您查核保留');
-  await page.click('#reply-submit');
-  await expect(page.locator('li.event')).toHaveCount(2);
-  await expect(page.locator('#reply-text')).toHaveValue('');
-  const reply = only(posts('reply'));
-  expect(reply.key).toMatch(UUID);
-  expect(reply.body).toEqual({ expected_epoch: 4, causation_id: host.inbound, text: '已為您查核保留' });
-  // 已排入待送，但沒有送達回執，畫面不得顯示為已送出。
-  await expect(page.locator(`li[data-event-id="${reply.key}"]`)).toContainText('尚未確認，不得顯示為已送出');
-  facts = await host.facts();
-  expect(facts).toMatchObject({ replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]],
-    queued: [[reply.key, 4, '已為您查核保留', true]] });
-
-  const voice = page.locator(`li[data-session-id="${host.voice}"]`);
-  await page.click('#transfer-submit');
-  await expect(app(page)).toContainText('已送出轉接請求');
-  // 轉接中的通話不能再次提出轉接，Session 列要看得出原因。
-  await expect(page.locator('#transfer-submit')).toHaveCount(0);
-  await expect.soft(voice).toContainText('轉接中', { timeout: 1_000 });
-  const attempt = async () => only((await host.facts()).transfers);
-  const requested = only(posts('transfer')), transferId = requested.key;
-  expect(transferId).toMatch(UUID);
-  expect(await requested.response.json()).toMatchObject({ state: 'REQUESTED', attempt_id: transferId });
-  expect(await attempt()).toEqual([transferId, 'REQUESTED', 'TRANSFERRING']);
-  await page.click('#check-transfer-btn');
-  await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
-  await host.send('pbx', { state: 'RINGING' });
-  await page.click('#check-transfer-btn');
-  await expect(app(page)).toContainText('已查核尚未接通（RINGING');
-  await host.send('pbx', { state: 'BRIDGED_CONNECTED' });
-  await page.click('#check-transfer-btn');
-  await expect(app(page)).toContainText('已查核接通');
-  expect(await attempt()).toEqual([transferId, 'CONNECTED', 'CLOSED']);
-  expect(posts('transfer-evidence').map(c => c.body)).toEqual(Array(3).fill(
-    { case_id: host.voice_case, session_id: host.voice, attempt_id: transferId }));
-
-  await page.fill('#return-summary', '已改期，待系統確認');
-  await page.fill('#return-unresolved', '確認車次\n寄送新票');
-  await page.click('#release-btn');
-  await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
-  await expect(app(page)).toContainText(`Owner：${host.ai}`);
-  const released = only(posts('release'));
-  expect(released.key).toMatch(UUID);
-  expect(released.body).toEqual({ expected_epoch: 4 });
-  expect(only(posts('return-to-ai')).body).toEqual({ case_id: host.case,
-    ai_proposal: { summary: '已改期，待系統確認', unresolved: ['確認車次', '寄送新票'] },
-    expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 5 } });
-  facts = await host.facts();
-  expect(facts).toMatchObject({
-    leases: [...waiting, [4, 'HUMAN_ACTIVE', host.staff], [5, 'AI_RESUME_PENDING', host.staff], [6, 'AI_ACTIVE', host.ai]],
-    case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
-    replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]],
-    queued: [[reply.key, 4, '已為您查核保留', true]] });
-  expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
-  expect(facts.lease_events[3]).toEqual(['RETURN', released.key, 5]);
-  expect(posts().map(c => [c.action, c.status])).toEqual([['claim', 200], ['take-over', 200], ['reply', 200],
-    ['transfer', 200], ['transfer-evidence', 200], ['transfer-evidence', 200], ['transfer-evidence', 200],
-    ['release', 200], ['return-to-ai', 200]]);
-  await page.click('#back-btn');
-  await expect(page.locator('#thread-id-input')).toBeVisible();
-
-  await test.step('鍵盤續填交代草稿，只有正式發布內容進入工作', () => reviewProposalDraft(user, false));
-  await test.step('退款與訂位決定', async () => {
-    const { host: shop, user: manager } = await decisions({ open, signIn });
-    const before = await shop.facts();
-    for (const kind of ['refund', 'booking']) {
-      await openDecision(manager, shop, kind);
-      expect(await decisionFacts(shop, kind)).toEqual(undecided);
-      await optionFor(manager.page, kind === 'refund' ? '同意本次例外' : '核准這份訂位').click();
-      await manager.page.click('#choose-btn');
-      await expect(manager.page.locator('#decision-status')).toContainText('已同意');
-      await submitted(manager, shop, kind);
-      await manager.page.click('#back-btn');
-      await expect(manager.page.locator(`#open-decision-${shop[kind]}`)).toHaveCount(0);
-    }
-    await expect(manager.page.locator('#decisions-empty')).toBeVisible();
-    // 商家同意不等於已退款。旅客確認後才執行，而且只退一次。
-    expect(await shop.facts()).toMatchObject({ tasks: before.tasks + 1, refunds: [] });
-    expect(await shop.send('finish_refund')).toBe(200);
-    expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
-  });
-  await test.step('受管營運報表、方案交辦、改善決定、觀察期控制、原操作查核與支援票（桌面鍵盤）',
-    () => operationsFlow({ open, signIn }));
-  await test.step('受管營運工作台窄屏 320px 鍵盤流程',
-    () => operationsFlow({ open, signIn }, { narrowKeyboard: true }));
-
-  await test.step('同一案件接手前後實讀文字、AI 回覆與語音改口逐字稿及錄音、斷線接回、轉接未接、停舊 AI、交還與撤權', async () => {
-    const same = await open({ voice_case: 'same', same_case_content: true });
-    const reviewer = await signIn(same, 'staff');
-    const desk = reviewer.page;
-    const activeId = () => desk.evaluate(() => (document.activeElement === document.body ? 'body' : document.activeElement.id));
-    await openThread(desk, same);
-    await expect(app(desk)).toContainText('HUMAN_QUEUED　epoch 3');
-    await expect(desk.locator('#thread-heading')).toBeFocused();
-
-    // 鍵盤順序：事件清單內已授權按鈕（含 AI 回覆與逐字稿錄音）排在三個子頁按鈕之前。
-    const expectedTabs = [
-      `open-text-${same.inbound}`,
-      `open-text-${same.ai_reply}`,
-      `open-text-${same.transcript}`,
-      `open-audio-${same.transcript}`,
-      'view-citations-btn',
-      'view-receipts-btn',
-    ];
-    for (const target of expectedTabs) {
-      await desk.keyboard.press('Tab');
-      expect(await activeId()).toBe(target);
-    }
-
-    // 接手前實讀 LINE、AI 回覆與語音改口逐字稿，並播放在線錄音 WAV。
-    for (const [eid, expectedText] of [
-      [same.inbound, same.line_text],
-      [same.ai_reply, same.ai_text],
-      [same.transcript, same.voice_text],
-    ]) {
-      const btn = desk.locator(`#open-text-${eid}`);
-      const row = desk.locator(`li[data-event-id="${eid}"]`);
-      await expect(row).not.toContainText(expectedText);
-      await btn.press('Enter');
-      await expect(row).toContainText(expectedText);
-      await expect(btn).toHaveText('收起文字');
-      await btn.press('Enter');
-      await expect(row).not.toContainText(expectedText);
-      await expect(btn).toHaveText(/查看(正文|逐字稿)/);
-    }
-    const trRow = desk.locator(`li[data-event-id="${same.transcript}"]`);
-    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
-    const player = trRow.locator('audio');
-    await expect(player).toBeVisible();
-    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
-    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
-    expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
-
-    // 同案斷線與認證接回：確認畫面連線狀態文字與授權正文、錄音仍可讀，無新增通話。
-    const voiceRow = desk.locator(`li[data-session-id="${same.voice}"]`);
-    await expect(voiceRow).toContainText('未接通');
-    await expect(desk.locator('#transfer-submit')).toBeVisible();
-    expect(await same.send('disconnect_voice')).toEqual({
-      state: 'DISCONNECTED', status: 'DISCONNECTED', connection_generation: 1,
+    await timer.run('login_thread', async () => {
+      await queued(user, host);
+      await expect(page.locator(`li[data-event-id="${host.inbound}"]`)).toBeVisible();
+      facts = await host.facts();
+      expect(facts).toMatchObject({ leases: waiting, case: ['AI_AGENT', host.ai, 0], ownership: [], work_events: [],
+        replies: [], reply_outbox: [], queued: [], transfers: [] });
     });
-    await redraw(desk, () => desk.click('#thread-refresh-btn'));
-    await expect(voiceRow).toContainText('已斷線');
-    await expect(desk.locator('#transfer-submit')).toHaveCount(0);
-    await expect(app(desk)).toContainText('目前沒有可轉接的語音 session。');
-    expect(await same.facts()).toMatchObject({
-      voice_sessions: [[same.voice, same.case, 'DISCONNECTED']],
-      case: ['AI_AGENT', same.ai, 0],
+
+    await timer.run('claim', async () => {
+      await page.fill('#take-over-reason', '   ');
+      await page.locator('#claim-btn').press('Enter');
+      await expect(page.locator('#claim-error')).toContainText('請填寫接手原因');
+      await expect(page.locator('#take-over-reason')).toBeFocused();
+      expect(posts()).toHaveLength(0);
+      await unchanged(host, facts, '接手原因空白');
+      await page.fill('#take-over-reason', '旅客要求改期');
+      await page.click('#claim-btn');
+      await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+      await expect(app(page)).toContainText(`Owner：${host.staff}`);
+      const claimed = only(posts('claim'));
+      expect(claimed.key).toMatch(UUID);
+      expect(claimed.body).toEqual({ expected_epoch: 3 });
+      expect(only(posts('take-over')).body).toEqual({ case_id: host.case, reason: '旅客要求改期',
+        expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } });
+      facts = await host.facts();
+      expect(facts).toMatchObject({ leases: [...waiting, [4, 'HUMAN_ACTIVE', host.staff]],
+        case: ['EMPLOYEE', host.staff, 1], ownership: [[1, 'EXECUTION', host.staff], [1, 'REPLY', host.staff]],
+        work_events: [['work.taken_over', 1]] });
+      expect(facts.lease_events.at(-1)).toEqual(['CLAIM', claimed.key, 4]);
     });
-    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
-    await expect(trRow).toContainText(same.voice_text);
-    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
-    await expect(player).toBeVisible();
-    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
-    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
-    expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
 
-    expect(await same.send('reconnect_voice')).toEqual({
-      state: 'ACTIVE', status: 'ACTIVE', connection_generation: 2, session_id: same.voice, case_id: same.case,
+    await timer.run('reply', async () => {
+      await page.fill('#reply-text', '已為您查核保留');
+      await page.click('#reply-submit');
+      await expect(page.locator('li.event')).toHaveCount(2);
+      await expect(page.locator('#reply-text')).toHaveValue('');
+      reply = only(posts('reply'));
+      expect(reply.key).toMatch(UUID);
+      expect(reply.body).toEqual({ expected_epoch: 4, causation_id: host.inbound, text: '已為您查核保留' });
+      // 已排入待送，但沒有送達回執，畫面不得顯示為已送出。
+      await expect(page.locator(`li[data-event-id="${reply.key}"]`)).toContainText('尚未確認，不得顯示為已送出');
+      facts = await host.facts();
+      expect(facts).toMatchObject({ replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]],
+        queued: [[reply.key, 4, '已為您查核保留', true]] });
     });
-    await redraw(desk, () => desk.click('#thread-refresh-btn'));
-    await expect(voiceRow).toContainText('未接通');
-    await expect(voiceRow).not.toContainText('已斷線');
-    await expect(desk.locator('#transfer-submit')).toBeVisible();
-    expect((await same.facts()).voice_sessions).toEqual([[same.voice, same.case, 'ACTIVE']]);
-    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
-    await expect(trRow).toContainText(same.voice_text);
-    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
-    await expect(player).toBeVisible();
-    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
-    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
 
-    // 同案轉接未接（FAILED_NO_AGENT）：案件未轉給真人、跟催留在原案，重整後正文與錄音仍可讀。
-    await desk.click('#transfer-submit');
-    await expect(app(desk)).toContainText('已送出轉接請求');
-    await expect(voiceRow).toContainText('轉接中（尚未接通）');
-    await expect(desk.locator('#transfer-submit')).toHaveCount(0);
-    const missedTransfer = only(reviewer.posts('transfer'));
-    expect(missedTransfer.key).toMatch(UUID);
-    expect(missedTransfer.body).toEqual({ session_id: same.voice });
-    await same.send('pbx', { state: 'FAILED_NO_AGENT' });
-    await desk.click('#check-transfer-btn');
-    await expect(app(desk)).toContainText('上次轉接結果：已查核未接通（失敗');
-    await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
-    expect(only(reviewer.posts('transfer-evidence')).body).toEqual({
-      case_id: same.case, session_id: same.voice, attempt_id: missedTransfer.key,
+    await timer.run('transfer_check', async () => {
+      const voice = page.locator(`li[data-session-id="${host.voice}"]`);
+      await page.click('#transfer-submit');
+      await expect(app(page)).toContainText('已送出轉接請求');
+      // 轉接中的通話不能再次提出轉接，Session 列要看得出原因。
+      await expect(page.locator('#transfer-submit')).toHaveCount(0);
+      await expect.soft(voice).toContainText('轉接中', { timeout: 1_000 });
+      const attempt = async () => only((await host.facts()).transfers);
+      const requested = only(posts('transfer')), transferId = requested.key;
+      expect(transferId).toMatch(UUID);
+      expect(await requested.response.json()).toMatchObject({ state: 'REQUESTED', attempt_id: transferId });
+      expect(await attempt()).toEqual([transferId, 'REQUESTED', 'TRANSFERRING']);
+      await page.click('#check-transfer-btn');
+      await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
+      await host.send('pbx', { state: 'RINGING' });
+      await page.click('#check-transfer-btn');
+      await expect(app(page)).toContainText('已查核尚未接通（RINGING');
+      await host.send('pbx', { state: 'BRIDGED_CONNECTED' });
+      await page.click('#check-transfer-btn');
+      await expect(app(page)).toContainText('已查核接通');
+      expect(await attempt()).toEqual([transferId, 'CONNECTED', 'CLOSED']);
+      expect(posts('transfer-evidence').map(c => c.body)).toEqual(Array(3).fill(
+        { case_id: host.voice_case, session_id: host.voice, attempt_id: transferId }));
     });
-    await redraw(desk, () => desk.click('#thread-refresh-btn'));
-    await expect(voiceRow).toContainText('未接通');
-    await expect(voiceRow).not.toContainText('轉接中');
-    await expect(desk.locator('#transfer-submit')).toBeVisible();
-    await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
-    expect(await same.facts()).toMatchObject({
-      transfers: [[missedTransfer.key, 'FAILED', 'ACTIVE']],
-      case: ['AI_AGENT', same.ai, 0],
-      voice_sessions: [[same.voice, same.case, 'ACTIVE']],
-      followup_works: [[missedTransfer.key, same.case, 'VOICE_TRANSFER_FOLLOWUP', 'RUNNING']],
+
+    await timer.run('release', async () => {
+      await page.fill('#return-summary', '已改期，待系統確認');
+      await page.fill('#return-unresolved', '確認車次\n寄送新票');
+      await page.click('#release-btn');
+      await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+      await expect(app(page)).toContainText(`Owner：${host.ai}`);
+      const released = only(posts('release'));
+      expect(released.key).toMatch(UUID);
+      expect(released.body).toEqual({ expected_epoch: 4 });
+      expect(only(posts('return-to-ai')).body).toEqual({ case_id: host.case,
+        ai_proposal: { summary: '已改期，待系統確認', unresolved: ['確認車次', '寄送新票'] },
+        expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 5 } });
+      facts = await host.facts();
+      expect(facts).toMatchObject({
+        leases: [...waiting, [4, 'HUMAN_ACTIVE', host.staff], [5, 'AI_RESUME_PENDING', host.staff], [6, 'AI_ACTIVE', host.ai]],
+        case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
+        replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]],
+        queued: [[reply.key, 4, '已為您查核保留', true]] });
+      expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
+      expect(facts.lease_events[3]).toEqual(['RETURN', released.key, 5]);
+      expect(posts().map(c => [c.action, c.status])).toEqual([['claim', 200], ['take-over', 200], ['reply', 200],
+        ['transfer', 200], ['transfer-evidence', 200], ['transfer-evidence', 200], ['transfer-evidence', 200],
+        ['release', 200], ['return-to-ai', 200]]);
+      await page.click('#back-btn');
+      await expect(page.locator('#thread-id-input')).toBeVisible();
     });
-    expect(await same.send('provider')).toBe(1);
-    const lineRow = desk.locator(`li[data-event-id="${same.inbound}"]`);
-    await desk.locator(`#open-text-${same.inbound}`).press('Enter');
-    await expect(lineRow).toContainText(same.line_text);
-    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
-    await expect(trRow).toContainText(same.voice_text);
-    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
-    await expect(player).toBeVisible();
-    await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
-    await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
 
-    // 真人接手後停舊 AI，並於接手後實讀舊 AI 回覆與改口逐字稿。
-    await desk.fill('#take-over-reason', '改口週五改期接手');
-    await desk.click('#claim-btn');
-    await expect(app(desk)).toContainText('HUMAN_ACTIVE　epoch 4');
-    expect([403, 409]).toContain(await same.send('try_stale_ai_turn'));
-    const aiRow = desk.locator(`li[data-event-id="${same.ai_reply}"]`);
-    await expect(aiRow).toContainText('舊回合（換手前）');
-    await desk.locator(`#open-text-${same.ai_reply}`).press('Enter');
-    await expect(aiRow).toContainText(same.ai_text);
-    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
-    await expect(trRow).toContainText(same.voice_text);
-
-    // 真人回覆在未核發授權前不得出現必然失敗按鈕，核發並重新整理後可實讀。
-    const replyText = '已依週五需求為您保留';
-    await desk.fill('#reply-text', replyText);
-    await desk.click('#reply-submit');
-    const replyCall = only(reviewer.posts('reply'));
-    const replyRow = desk.locator(`li[data-event-id="${replyCall.key}"]`);
-    await expect(replyRow).toContainText('無可讀文字');
-    await expect(desk.locator(`#open-text-${replyCall.key}`)).toHaveCount(0);
-    await same.send('authorize_event', { event_id: replyCall.key, kind: 'TEXT', text: replyText });
-    await redraw(desk, () => desk.click('#thread-refresh-btn'));
-    await desk.locator(`#open-text-${replyCall.key}`).press('Enter');
-    await expect(replyRow).toContainText(replyText);
-
-    // 交還並獨立撤銷音訊與文字；確認音訊留言 AUDIO_MESSAGE 與即時語音通話分開紀錄。
-    await desk.fill('#return-summary', '已完成改口核對並交還');
-    await desk.fill('#return-unresolved', '等待系統確認');
-    await desk.click('#release-btn');
-    await expect(app(desk)).toContainText('AI_ACTIVE　epoch 6');
-    await desk.locator(`#open-text-${same.transcript}`).press('Enter');
-    await expect(trRow).toContainText(same.voice_text);
-    await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
-    await expect(player).toBeVisible();
-    await same.send('revoke_event_content', { event_id: same.transcript, kind: 'AUDIO' });
-    await expect(player).toBeHidden({ timeout: 10000 });
-    await expect(trRow).toContainText(same.voice_text);
-    await same.send('revoke_event_content', { event_id: same.transcript, kind: 'TEXT' });
-    await expect(trRow).not.toContainText(same.voice_text, { timeout: 10000 });
-    await redraw(desk, () => desk.click('#thread-refresh-btn'));
-    await expect(desk.locator(`#open-audio-${same.transcript}`)).toHaveCount(0);
-    await expect(desk.locator(`#open-text-${same.transcript}`)).toHaveCount(0);
-    await expect(trRow).toContainText('目前身分或範圍沒有播放這段錄音的權限');
-    await expect(trRow).toContainText('無可讀文字');
-    expect((await same.facts()).async_media).toEqual([['AUDIO_MESSAGE', 'RECEIVED']]);
-    await desk.click('#logout-btn');
-    await cleared(desk, same, [same.line_text, same.ai_text, same.voice_text, replyText, missedTransfer.key]);
-  });
-  await test.step('旅客本人與店長核對同一張訂單', async () => {
-    await travelerBooking({ open, signIn }, false);
-  });
-  await test.step('商家工作台設定、渠道連線與持續授權規則', async () => {
-    await merchantControls({ open, signIn }, false);
-  });
+    await timer.run('proposal_draft', () =>
+      test.step('鍵盤續填交代草稿，只有正式發布內容進入工作', () => reviewProposalDraft(user, false)));
+  } finally {
+    timer.finish();
+  }
 });
 
-// 商家三組（settings、connection、rules）由預設工作台走正式 WSGI 與隔離 PostgreSQL。
-async function merchantControls({ open, signIn }, touch) {
-  const host = await open({ kind: 'merchant' });
+test('FLOW-DECISION 退款與訂位決定，逐步核對資料庫', async ({ open, signIn }) => {
+  const { host: shop, user: manager } = await decisions({ open, signIn });
+  const before = await shop.facts();
+  for (const kind of ['refund', 'booking']) {
+    await openDecision(manager, shop, kind);
+    expect(await decisionFacts(shop, kind)).toEqual(undecided);
+    await optionFor(manager.page, kind === 'refund' ? '同意本次例外' : '核准這份訂位').click();
+    await manager.page.click('#choose-btn');
+    await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+    await submitted(manager, shop, kind);
+    await manager.page.click('#back-btn');
+    await expect(manager.page.locator(`#open-decision-${shop[kind]}`)).toHaveCount(0);
+  }
+  await expect(manager.page.locator('#decisions-empty')).toBeVisible();
+  // 商家同意不等於已退款。旅客確認後才執行，而且只退一次。
+  expect(await shop.facts()).toMatchObject({ tasks: before.tasks + 1, refunds: [] });
+  expect(await shop.send('finish_refund')).toBe(200);
+  expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+});
+
+test('FLOW-OPS-DESKTOP 受管營運報表、方案交辦、改善決定、觀察期控制、原操作查核與支援票（桌面鍵盤）', async ({ open, signIn }) => {
+  await operationsFlow({ open, signIn });
+});
+
+test('FLOW-OPS-NARROW 受管營運工作台窄屏 320px 鍵盤流程', async ({ open, signIn }) => {
+  await operationsFlow({ open, signIn }, { narrowKeyboard: true });
+});
+
+test('FLOW-SAME-CASE 同一案件接手前後實讀文字、AI 回覆與語音改口逐字稿及錄音、斷線接回、轉接未接、停舊 AI、交還與撤權', async ({ open, signIn }) => {
+  const same = await open({ voice_case: 'same', same_case_content: true });
+  const reviewer = await signIn(same, 'staff');
+  const desk = reviewer.page;
+  const activeId = () => desk.evaluate(() => (document.activeElement === document.body ? 'body' : document.activeElement.id));
+  await openThread(desk, same);
+  await expect(app(desk)).toContainText('HUMAN_QUEUED　epoch 3');
+  await expect(desk.locator('#thread-heading')).toBeFocused();
+
+  // 鍵盤順序：事件清單內已授權按鈕（含 AI 回覆與逐字稿錄音）排在三個子頁按鈕之前。
+  const expectedTabs = [
+    `open-text-${same.inbound}`,
+    `open-text-${same.ai_reply}`,
+    `open-text-${same.transcript}`,
+    `open-audio-${same.transcript}`,
+    'view-citations-btn',
+    'view-receipts-btn',
+  ];
+  for (const target of expectedTabs) {
+    await desk.keyboard.press('Tab');
+    expect(await activeId()).toBe(target);
+  }
+
+  // 接手前實讀 LINE、AI 回覆與語音改口逐字稿，並播放在線錄音 WAV。
+  for (const [eid, expectedText] of [
+    [same.inbound, same.line_text],
+    [same.ai_reply, same.ai_text],
+    [same.transcript, same.voice_text],
+  ]) {
+    const btn = desk.locator(`#open-text-${eid}`);
+    const row = desk.locator(`li[data-event-id="${eid}"]`);
+    await expect(row).not.toContainText(expectedText);
+    await btn.press('Enter');
+    await expect(row).toContainText(expectedText);
+    await expect(btn).toHaveText('收起文字');
+    await btn.press('Enter');
+    await expect(row).not.toContainText(expectedText);
+    await expect(btn).toHaveText(/查看(正文|逐字稿)/);
+  }
+  const trRow = desk.locator(`li[data-event-id="${same.transcript}"]`);
+  await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+  const player = trRow.locator('audio');
+  await expect(player).toBeVisible();
+  await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+  await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+  expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
+
+  // 同案斷線與認證接回：確認畫面連線狀態文字與授權正文、錄音仍可讀，無新增通話。
+  const voiceRow = desk.locator(`li[data-session-id="${same.voice}"]`);
+  await expect(voiceRow).toContainText('未接通');
+  await expect(desk.locator('#transfer-submit')).toBeVisible();
+  expect(await same.send('disconnect_voice')).toEqual({
+    state: 'DISCONNECTED', status: 'DISCONNECTED', connection_generation: 1,
+  });
+  await redraw(desk, () => desk.click('#thread-refresh-btn'));
+  await expect(voiceRow).toContainText('已斷線');
+  await expect(desk.locator('#transfer-submit')).toHaveCount(0);
+  await expect(app(desk)).toContainText('目前沒有可轉接的語音 session。');
+  expect(await same.facts()).toMatchObject({
+    voice_sessions: [[same.voice, same.case, 'DISCONNECTED']],
+    case: ['AI_AGENT', same.ai, 0],
+  });
+  await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+  await expect(trRow).toContainText(same.voice_text);
+  await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+  await expect(player).toBeVisible();
+  await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+  await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+  expect(await player.evaluate(el => el.duration)).toBeCloseTo(1, 1);
+
+  expect(await same.send('reconnect_voice')).toEqual({
+    state: 'ACTIVE', status: 'ACTIVE', connection_generation: 2, session_id: same.voice, case_id: same.case,
+  });
+  await redraw(desk, () => desk.click('#thread-refresh-btn'));
+  await expect(voiceRow).toContainText('未接通');
+  await expect(voiceRow).not.toContainText('已斷線');
+  await expect(desk.locator('#transfer-submit')).toBeVisible();
+  expect((await same.facts()).voice_sessions).toEqual([[same.voice, same.case, 'ACTIVE']]);
+  await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+  await expect(trRow).toContainText(same.voice_text);
+  await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+  await expect(player).toBeVisible();
+  await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+  await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+
+  // 同案轉接未接（FAILED_NO_AGENT）：案件未轉給真人、跟催留在原案，重整後正文與錄音仍可讀。
+  await desk.click('#transfer-submit');
+  await expect(app(desk)).toContainText('已送出轉接請求');
+  await expect(voiceRow).toContainText('轉接中（尚未接通）');
+  await expect(desk.locator('#transfer-submit')).toHaveCount(0);
+  const missedTransfer = only(reviewer.posts('transfer'));
+  expect(missedTransfer.key).toMatch(UUID);
+  expect(missedTransfer.body).toEqual({ session_id: same.voice });
+  await same.send('pbx', { state: 'FAILED_NO_AGENT' });
+  await desk.click('#check-transfer-btn');
+  await expect(app(desk)).toContainText('上次轉接結果：已查核未接通（失敗');
+  await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
+  expect(only(reviewer.posts('transfer-evidence')).body).toEqual({
+    case_id: same.case, session_id: same.voice, attempt_id: missedTransfer.key,
+  });
+  await redraw(desk, () => desk.click('#thread-refresh-btn'));
+  await expect(voiceRow).toContainText('未接通');
+  await expect(voiceRow).not.toContainText('轉接中');
+  await expect(desk.locator('#transfer-submit')).toBeVisible();
+  await expect(desk.locator(`#open-work-${missedTransfer.key}`)).toBeVisible();
+  expect(await same.facts()).toMatchObject({
+    transfers: [[missedTransfer.key, 'FAILED', 'ACTIVE']],
+    case: ['AI_AGENT', same.ai, 0],
+    voice_sessions: [[same.voice, same.case, 'ACTIVE']],
+    followup_works: [[missedTransfer.key, same.case, 'VOICE_TRANSFER_FOLLOWUP', 'RUNNING']],
+  });
+  expect(await same.send('provider')).toBe(1);
+  const lineRow = desk.locator(`li[data-event-id="${same.inbound}"]`);
+  await desk.locator(`#open-text-${same.inbound}`).press('Enter');
+  await expect(lineRow).toContainText(same.line_text);
+  await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+  await expect(trRow).toContainText(same.voice_text);
+  await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+  await expect(player).toBeVisible();
+  await player.evaluate(el => { el.muted = true; el.loop = true; return el.play(); });
+  await expect.poll(() => player.evaluate(el => el.currentTime)).toBeGreaterThan(0);
+
+  // 真人接手後停舊 AI，並於接手後實讀舊 AI 回覆與改口逐字稿。
+  await desk.fill('#take-over-reason', '改口週五改期接手');
+  await desk.click('#claim-btn');
+  await expect(app(desk)).toContainText('HUMAN_ACTIVE　epoch 4');
+  expect([403, 409]).toContain(await same.send('try_stale_ai_turn'));
+  const aiRow = desk.locator(`li[data-event-id="${same.ai_reply}"]`);
+  await expect(aiRow).toContainText('舊回合（換手前）');
+  await desk.locator(`#open-text-${same.ai_reply}`).press('Enter');
+  await expect(aiRow).toContainText(same.ai_text);
+  await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+  await expect(trRow).toContainText(same.voice_text);
+
+  // 真人回覆在未核發授權前不得出現必然失敗按鈕，核發並重新整理後可實讀。
+  const replyText = '已依週五需求為您保留';
+  await desk.fill('#reply-text', replyText);
+  await desk.click('#reply-submit');
+  const replyCall = only(reviewer.posts('reply'));
+  const replyRow = desk.locator(`li[data-event-id="${replyCall.key}"]`);
+  await expect(replyRow).toContainText('無可讀文字');
+  await expect(desk.locator(`#open-text-${replyCall.key}`)).toHaveCount(0);
+  await same.send('authorize_event', { event_id: replyCall.key, kind: 'TEXT', text: replyText });
+  await redraw(desk, () => desk.click('#thread-refresh-btn'));
+  await desk.locator(`#open-text-${replyCall.key}`).press('Enter');
+  await expect(replyRow).toContainText(replyText);
+
+  // 交還並獨立撤銷音訊與文字；確認音訊留言 AUDIO_MESSAGE 與即時語音通話分開紀錄。
+  await desk.fill('#return-summary', '已完成改口核對並交還');
+  await desk.fill('#return-unresolved', '等待系統確認');
+  await desk.click('#release-btn');
+  await expect(app(desk)).toContainText('AI_ACTIVE　epoch 6');
+  await desk.locator(`#open-text-${same.transcript}`).press('Enter');
+  await expect(trRow).toContainText(same.voice_text);
+  await desk.locator(`#open-audio-${same.transcript}`).press('Enter');
+  await expect(player).toBeVisible();
+  await same.send('revoke_event_content', { event_id: same.transcript, kind: 'AUDIO' });
+  await expect(player).toBeHidden({ timeout: 10000 });
+  await expect(trRow).toContainText(same.voice_text);
+  await same.send('revoke_event_content', { event_id: same.transcript, kind: 'TEXT' });
+  await expect(trRow).not.toContainText(same.voice_text, { timeout: 10000 });
+  await redraw(desk, () => desk.click('#thread-refresh-btn'));
+  await expect(desk.locator(`#open-audio-${same.transcript}`)).toHaveCount(0);
+  await expect(desk.locator(`#open-text-${same.transcript}`)).toHaveCount(0);
+  await expect(trRow).toContainText('目前身分或範圍沒有播放這段錄音的權限');
+  await expect(trRow).toContainText('無可讀文字');
+  expect((await same.facts()).async_media).toEqual([['AUDIO_MESSAGE', 'RECEIVED']]);
+  await desk.click('#logout-btn');
+  await cleared(desk, same, [same.line_text, same.ai_text, same.voice_text, replyText, missedTransfer.key]);
+});
+
+test('FLOW-TRAVELER 旅客本人與店長核對同一張訂單', async ({ open, signIn }) => {
+  await travelerBooking({ open, signIn }, false);
+});
+
+test('FLOW-MERCHANT-CONTROLS 商家工作台設定、渠道連線、持續授權規則與導入', async ({ open, signIn }) => {
+  await merchantControls({ open, signIn }, false);
+});
+
+test('FLOW-MERCHANT-DOCS 商家受管文件對帳、題庫補測與撤回遺失回應', async ({ open, signIn }) => {
+  await merchantDocuments({ open, signIn }, false);
+});
+
+// 商家共用操作 helper，供設定／連線／規則／導入與受管文件案例各自獨立啟動時沿用。
+function merchantHelpers(touch) {
   const press = async (user, id) => {
     if (touch) return tap(user.page, id);
     await user.page.locator(`#${id}`).press('Enter');
@@ -1248,6 +1438,13 @@ async function merchantControls({ open, signIn }, touch) {
     },
     [method, path, snapshot, body, key],
   );
+  return { press, input, check, assertNarrow, latestJson, latestSnapshot, apiCall };
+}
+
+// 商家三組（settings、connection、rules）由預設工作台走正式 WSGI 與隔離 PostgreSQL。
+async function merchantControls({ open, signIn }, touch) {
+  const host = await open({ kind: 'merchant' });
+  const { press, input, check, assertNarrow, latestJson, latestSnapshot, apiCall } = merchantHelpers(touch);
 
   // 1) 無權成員（VIEWER）：不顯示四組入口，直呼四組 GET 皆回 403。
   const viewer = await signIn(host, 'viewer');
@@ -1611,13 +1808,10 @@ async function merchantControls({ open, signIn }, touch) {
   await press(merchant, 'logout-btn');
   await cleared(page, host, ['fixture:terms', 'provider-a', 'provider-b', 'doc-a', 'doc-b',
     '海風旅行社', '珊瑚潛水社', '甲車行', '乙車行', '店內規範第一版']);
-
-  await test.step('受管文件對帳、題庫補測與撤回遺失回應', () => merchantDocuments({
-    open, signIn, touch, input, press, check, latestSnapshot, latestJson, apiCall,
-  }));
 }
 
-async function merchantDocuments({ open, signIn, touch, input, press, check, latestSnapshot, latestJson, apiCall }) {
+async function merchantDocuments({ open, signIn }, touch) {
+  const { press, input, check, latestSnapshot, latestJson, apiCall } = merchantHelpers(touch);
   const host = await open({ kind: 'documents' });
   const path = '/v1/onboarding/commands';
   const enter = async token => {
@@ -1761,7 +1955,7 @@ async function merchantDocuments({ open, signIn, touch, input, press, check, lat
 }
 
 
-test('CUT-REPLY 回覆或決定提交後中斷，只查核原操作', async ({ open, signIn }) => {
+test('CUT-REPLY 回覆提交後中斷，只查核原操作', async ({ open, signIn }) => {
   const host = await open();
   const user = await signIn(host, 'staff');
   const { page, posts } = user;
@@ -1781,25 +1975,25 @@ test('CUT-REPLY 回覆或決定提交後中斷，只查核原操作', async ({ o
   // 以原鍵重送同一內容，伺服器拒絕而不產生第二筆。
   expect(await post(page, `/v1/threads/${host.thread}/reply`, body, key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
   await unchanged(host, after, '查核與原鍵重送');
+});
 
-  await test.step('決定提交後中斷', async () => {
-    const { host: shop, user: manager } = await decisions({ open, signIn });
-    for (const kind of ['refund', 'booking']) {
-      await openDecision(manager, shop, kind);
-      await manager.page.check('#decision-option-0');
-      await shop.send('cut', { action: deciding[kind][0] });
-      await manager.page.click('#choose-btn');
-      await expect(app(manager.page)).toContainText('這次決定的結果尚未確認，請勿重新送出');
-      const recorded = await shop.facts();
-      await manager.page.click('#recheck-btn');
-      await expect(manager.page.locator('#decision-status')).toContainText('已同意');
-      const command = await submitted(manager, shop, kind);
-      // 沒有頁面取得的確認，直接重送同一內容也不成立。
-      expect(await post(manager.page, command.path, command.body, randomUUID())).toMatchObject({ status: 400 });
-      expect(await shop.facts()).toEqual(recorded);
-      await manager.page.click('#back-btn');
-    }
-  });
+test('CUT-DECISION 決定提交後中斷，只查核原操作', async ({ open, signIn }) => {
+  const { host: shop, user: manager } = await decisions({ open, signIn });
+  for (const kind of ['refund', 'booking']) {
+    await openDecision(manager, shop, kind);
+    await manager.page.check('#decision-option-0');
+    await shop.send('cut', { action: deciding[kind][0] });
+    await manager.page.click('#choose-btn');
+    await expect(app(manager.page)).toContainText('這次決定的結果尚未確認，請勿重新送出');
+    const recorded = await shop.facts();
+    await manager.page.click('#recheck-btn');
+    await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+    const command = await submitted(manager, shop, kind);
+    // 沒有頁面取得的確認，直接重送同一內容也不成立。
+    expect(await post(manager.page, command.path, command.body, randomUUID())).toMatchObject({ status: 400 });
+    expect(await shop.facts()).toEqual(recorded);
+    await manager.page.click('#back-btn');
+  }
 });
 
 test('CUT-CLAIM 接手提交後中斷，查核原鍵並確認後才續辦', async ({ open, signIn }) => {
@@ -1934,97 +2128,97 @@ test('CUT-RETURN 恢復 AI 提交後中斷，重讀原 Thread 確認', async ({ 
   await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
   expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
   await unchanged(host, after, '查核');
+});
 
-  await test.step('接手與交還各中斷一次，重登後用鍵盤從清單查回原工作', async () => {
-    const shop = await open();
-    const user = await signIn(shop, 'staff');
-    const { page, sent, posts } = user;
-    const press = id => page.locator('#' + id).press('Enter');
-    await page.setViewportSize({ width: 320, height: 800 });
-    await queued(user, shop);
-    for (const action of ['take-over', 'return-to-ai']) {
-      const claim = action === 'take-over';
-      const input = claim ? '重登前的接手原因' : '重登前的交還摘要';
-      await page.fill(claim ? '#take-over-reason' : '#return-summary', input);
-      if (!claim) await page.fill('#return-unresolved', '重登前的未完事項');
-      await shop.send('cut', { action });
-      await press(claim ? 'claim-btn' : 'release-btn');
-      await expect(app(page)).toContainText('Work 操作查核中');
-      const applied = await shop.facts();
-      expect(applied.leases.at(-1)).toEqual(claim ? [4, 'HUMAN_ACTIVE', shop.staff] : [6, 'AI_ACTIVE', shop.ai]);
-      expect(applied.work_events.at(-1)).toEqual(claim ? ['work.taken_over', 1] : ['work.returned_to_ai', 2]);
-      await press('logout-btn');
-      await expect(page.locator('#login-owner')).toBeVisible();
-      await cleared(page, shop, [input, '重登前的未完事項']);
-      await login(page);
-      await press('open-works-btn');
-      await press('open-work-' + shop.work);
-      await expect(page.locator('#work-heading')).toBeFocused();
-      await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
-      await expect(app(page)).not.toContainText(/重登前的/);
-      expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
-      const start = sent.length;
-      await press('recheck-btn');
-      await expect(page.locator('#work-heading')).toHaveText('工作詳情');
-      const status = '/v1/workbench/works/' + shop.work + '/status';
-      expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
-        ['GET', status, 200],
-        ['GET', '/v1/threads/' + shop.thread + '/timeline', 200],
-        ...(claim ? [['POST', '/v1/threads/' + shop.thread + '/takeover-evidence', 200]] : []),
-        ['GET', status, 200],
-      ]);
-      if (claim) expect(only(posts('takeover-evidence')).body).toEqual({
-        case_id: shop.case, work_id: shop.work, attempt_id: shop.attempt, owner_epoch: 4,
-      });
-      expect(posts(action)).toHaveLength(1);
-      await unchanged(shop, applied, '重登後查核');
-      await press('back-btn');
-      await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
-      if (claim) {
-        await press('open-work-' + shop.work);
-        await press('open-thread-' + shop.thread);
-        await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
-      }
-    }
-    expect(posts().map(c => c.action)).toEqual(['claim', 'take-over', 'takeover-evidence', 'release', 'return-to-ai']);
-  });
-
-  await test.step('交還失聯後同案換工作，從清單查核原工作不能冒認成功', async () => {
-    const shop = await open();
-    const clerk = await signIn(shop, 'staff');
-    const { page, sent, posts } = clerk;
-    const press = id => page.locator('#' + id).press('Enter');
-    await page.setViewportSize({ width: 320, height: 800 });
-    await claim(clerk, shop);
-    await shop.send('cut', { action: 'return-to-ai' });
-    await press('release-btn');
+test('CUT-RELOGIN-WORK 接手與交還各中斷一次，重登後用鍵盤從清單查回原工作', async ({ open, signIn }) => {
+  const shop = await open();
+  const user = await signIn(shop, 'staff');
+  const { page, sent, posts } = user;
+  const press = id => page.locator('#' + id).press('Enter');
+  await page.setViewportSize({ width: 320, height: 800 });
+  await queued(user, shop);
+  for (const action of ['take-over', 'return-to-ai']) {
+    const claim = action === 'take-over';
+    const input = claim ? '重登前的接手原因' : '重登前的交還摘要';
+    await page.fill(claim ? '#take-over-reason' : '#return-summary', input);
+    if (!claim) await page.fill('#return-unresolved', '重登前的未完事項');
+    await shop.send('cut', { action });
+    await press(claim ? 'claim-btn' : 'release-btn');
     await expect(app(page)).toContainText('Work 操作查核中');
-    const next = await shop.send('switch_running_work');
-    const before = await shop.facts();
-    expect(before.leases.at(-1)).toEqual([6, 'AI_ACTIVE', shop.ai]);
-    expect(before.work_events.at(-1)).toEqual(['work.returned_to_ai', 2]);
-    await press('back-btn');
-    await expect(app(page)).toContainText('活動 Work：' + next);
-    await press('back-btn');
+    const applied = await shop.facts();
+    expect(applied.leases.at(-1)).toEqual(claim ? [4, 'HUMAN_ACTIVE', shop.staff] : [6, 'AI_ACTIVE', shop.ai]);
+    expect(applied.work_events.at(-1)).toEqual(claim ? ['work.taken_over', 1] : ['work.returned_to_ai', 2]);
+    await press('logout-btn');
+    await expect(page.locator('#login-owner')).toBeVisible();
+    await cleared(page, shop, [input, '重登前的未完事項']);
+    await login(page);
     await press('open-works-btn');
     await press('open-work-' + shop.work);
+    await expect(page.locator('#work-heading')).toBeFocused();
     await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
+    await expect(app(page)).not.toContainText(/重登前的/);
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
     const start = sent.length;
     await press('recheck-btn');
     await expect(page.locator('#work-heading')).toHaveText('工作詳情');
-    await expect(page.locator('#work-error')).toContainText(/原租約.*無法確認/);
-    await expect(app(page)).not.toContainText(/已交還|交還成功|查核暫時失敗/);
     const status = '/v1/workbench/works/' + shop.work + '/status';
     expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
-      ['GET', status, 200], ['GET', '/v1/threads/' + shop.thread + '/timeline', 200], ['GET', status, 200],
+      ['GET', status, 200],
+      ['GET', '/v1/threads/' + shop.thread + '/timeline', 200],
+      ...(claim ? [['POST', '/v1/threads/' + shop.thread + '/takeover-evidence', 200]] : []),
+      ['GET', status, 200],
     ]);
-    expect((await sent[start + 1].response.json()).header.active_work.id).toBe(next);
-    expect(await sent.at(-1).response.json()).toMatchObject({ work_id: shop.work, status: 'VERIFYING' });
-    expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
+    if (claim) expect(only(posts('takeover-evidence')).body).toEqual({
+      case_id: shop.case, work_id: shop.work, attempt_id: shop.attempt, owner_epoch: 4,
+    });
+    expect(posts(action)).toHaveLength(1);
+    await unchanged(shop, applied, '重登後查核');
     await press('back-btn');
     await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
-    await unchanged(shop, before, '換工作後查核交還');
-  });
+    if (claim) {
+      await press('open-work-' + shop.work);
+      await press('open-thread-' + shop.thread);
+      await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+    }
+  }
+  expect(posts().map(c => c.action)).toEqual(['claim', 'take-over', 'takeover-evidence', 'release', 'return-to-ai']);
+});
+
+test('CUT-SWITCHED-WORK 交還失聯後同案換工作，從清單查核原工作不能冒認成功', async ({ open, signIn }) => {
+  const shop = await open();
+  const clerk = await signIn(shop, 'staff');
+  const { page, sent, posts } = clerk;
+  const press = id => page.locator('#' + id).press('Enter');
+  await page.setViewportSize({ width: 320, height: 800 });
+  await claim(clerk, shop);
+  await shop.send('cut', { action: 'return-to-ai' });
+  await press('release-btn');
+  await expect(app(page)).toContainText('Work 操作查核中');
+  const next = await shop.send('switch_running_work');
+  const before = await shop.facts();
+  expect(before.leases.at(-1)).toEqual([6, 'AI_ACTIVE', shop.ai]);
+  expect(before.work_events.at(-1)).toEqual(['work.returned_to_ai', 2]);
+  await press('back-btn');
+  await expect(app(page)).toContainText('活動 Work：' + next);
+  await press('back-btn');
+  await press('open-works-btn');
+  await press('open-work-' + shop.work);
+  await expect(page.locator('#work-heading')).toHaveText('Work 操作查核中');
+  const start = sent.length;
+  await press('recheck-btn');
+  await expect(page.locator('#work-heading')).toHaveText('工作詳情');
+  await expect(page.locator('#work-error')).toContainText(/原租約.*無法確認/);
+  await expect(app(page)).not.toContainText(/已交還|交還成功|查核暫時失敗/);
+  const status = '/v1/workbench/works/' + shop.work + '/status';
+  expect(sent.slice(start).map(c => [c.method, c.path, c.status])).toEqual([
+    ['GET', status, 200], ['GET', '/v1/threads/' + shop.thread + '/timeline', 200], ['GET', status, 200],
+  ]);
+  expect((await sent[start + 1].response.json()).header.active_work.id).toBe(next);
+  expect(await sent.at(-1).response.json()).toMatchObject({ work_id: shop.work, status: 'VERIFYING' });
+  expect([posts('release').length, posts('return-to-ai').length]).toEqual([1, 1]);
+  await press('back-btn');
+  await expect(page.locator('#open-work-' + shop.work)).toBeFocused();
+  await unchanged(shop, before, '換工作後查核交還');
 });
 
 // 送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。
@@ -2149,7 +2343,7 @@ test('RETRY-TRANSFER 查核為 FAILED 後再次轉接使用新鍵並成立', asy
   expect(await host.send('provider')).toBe(2);
 });
 
-test('HALF-TRANSFER 提交失敗時供應商零受理，受理後沒有落帳則以原鍵查回', async ({ open, signIn }) => {
+test('HALF-TRANSFER 轉接意圖提交失敗時供應商零受理，真人再送才成立', async ({ open, signIn }) => {
   // 呼叫供應商之前就提交失敗：沒有送出，真人再送才成立。
   const early = await open();
   const first = await signIn(early, 'staff');
@@ -2168,7 +2362,9 @@ test('HALF-TRANSFER 提交失敗時供應商零受理，受理後沒有落帳則
   expect(await post(first.page, lost.path, lost.body, lost.key)).toMatchObject(refusal(409, 'THREAD_CONFLICT'));
   await unchanged(early, sent, '晚到的原請求');
   expect(await early.send('provider')).toBe(1);
+});
 
+test('HALF-RESULT-TRANSFER 轉接受理後結果未落帳，以原鍵查回結果且不再送出', async ({ open, signIn }) => {
   // 供應商已受理，只有結果沒有落帳：查核補回結果，不再送出。
   const late = await open();
   const user = await signIn(late, 'staff');
@@ -2242,7 +2438,7 @@ async function offers(page, ids) {
   }
 }
 
-test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒絕，不登出也不寫入', async ({ open, signIn }) => {
+test('STATE-01 租約不符時由伺服器拒絕，不登出也不寫入', async ({ open, signIn }) => {
   const host = await open();
   const thread = `/v1/threads/${host.thread}`;
   // 繞過頁面直接送出，核對伺服器在各種 epoch 與接手者的拒絕。
@@ -2292,116 +2488,129 @@ test('STATE-01 租約不符、決定過期或內容已變更時由伺服器拒�
     await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
     await offers(page, []);
   }
+});
 
-  await test.step('開啟後才過期、變更或由另一個畫面處理的決定', async () => {
-    const { host: shop, user: manager } = await decisions({ open, signIn });
-    const other = await signIn(shop, 'dev-merchant');
-    await login(other.page);
-    await other.page.click('#open-decisions-btn');
-    // 每一輪先在兩個畫面開啟，再改變狀態，最後由舊畫面送出。
-    const late = async (kind, change, label) => {
-      const { page, posts } = manager;
-      await openDecision(manager, shop, kind);
-      await page.check('#decision-option-0');
-      await change();
-      const expected = await shop.facts();
-      await page.click('#choose-btn');
-      await expect(page.locator('#decision-notice'), label).toContainText('這次決定沒有成立');
-      await expect(page.locator('#decision-status'), label).toContainText(label);
-      await expect(page.locator('#choose-btn')).toHaveCount(0);
-      expect(posts(deciding[kind][0]).at(-1).status, label).toBe(409);
-      expect(await shop.facts(), label).toEqual(expected);
-      await page.click('#back-btn');
-      await expect(page.locator('#decisions-heading')).toBeVisible();
-    };
-    await late('booking', () => shop.send('revise'), '內容已變更');
-    await late('refund', async () => {
-      await openDecision(other, shop, 'refund');
-      await optionFor(other.page, '維持原條件').click();
-      await other.page.click('#choose-btn');
-      await expect(other.page.locator('#decision-status')).toContainText('已拒絕');
-      await expect(app(other.page)).toContainText('決定內容：維持原條件（由您決定）');
-      expect(await decisionFacts(shop, 'refund')).toEqual({ ...undecided, status: 'REJECTED', option: 'KEEP_ORIGINAL' });
-    }, '已拒絕');
-    expect(await shop.send('finish_refund')).toBe(409);
-    expect((await shop.facts()).refunds).toEqual([]);
-    const { host: expiring, user: slow } = await decisions({ open, signIn });
-    await openDecision(slow, expiring, 'refund');
-    await slow.page.check('#decision-option-0');
-    await expiring.send('expire', { decision: expiring.refund });
-    await slow.page.click('#choose-btn');
-    await expect(slow.page.locator('#decision-notice')).toContainText('決策已過期');
-    await expect(slow.page.locator('#decision-status')).toContainText('已過期');
-    expect(await decisionFacts(expiring, 'refund')).toEqual(undecided);
-    // 新版只把兩個選項的說明對調。舊畫面送不出去，重新開啟也不提供選項。
-    const { host: swapped, user: reader } = await decisions({ open, signIn });
-    await openDecision(reader, swapped, 'refund');
-    await optionFor(reader.page, '維持原條件').click();
-    await swapped.send('swap', { decision: swapped.refund });
-    const recorded = await swapped.facts();
-    await reader.page.click('#choose-btn');
-    await expect(reader.page.locator('#decision-notice')).toContainText('這次決定沒有成立');
+test('STATE-DECISION-CHANGED 決定開啟後變更或由他人拒絕時舊畫面送出遭拒', async ({ open, signIn }) => {
+  const { host: shop, user: manager } = await decisions({ open, signIn });
+  const other = await signIn(shop, 'dev-merchant');
+  await login(other.page);
+  await other.page.click('#open-decisions-btn');
+  // 每一輪先在兩個畫面開啟，再改變狀態，最後由舊畫面送出。
+  const late = async (kind, change, label) => {
+    const { page, posts } = manager;
+    await openDecision(manager, shop, kind);
+    await page.check('#decision-option-0');
+    await change();
+    const expected = await shop.facts();
+    await page.click('#choose-btn');
+    await expect(page.locator('#decision-notice'), label).toContainText('這次決定沒有成立');
+    await expect(page.locator('#decision-status'), label).toContainText(label);
+    await expect(page.locator('#choose-btn')).toHaveCount(0);
+    expect(posts(deciding[kind][0]).at(-1).status, label).toBe(409);
+    expect(await shop.facts(), label).toEqual(expected);
+    await page.click('#back-btn');
+    await expect(page.locator('#decisions-heading')).toBeVisible();
+  };
+  await late('booking', () => shop.send('revise'), '內容已變更');
+  await late('refund', async () => {
+    await openDecision(other, shop, 'refund');
+    await optionFor(other.page, '維持原條件').click();
+    await other.page.click('#choose-btn');
+    await expect(other.page.locator('#decision-status')).toContainText('已拒絕');
+    await expect(app(other.page)).toContainText('決定內容：維持原條件（由您決定）');
+    expect(await decisionFacts(shop, 'refund')).toEqual({ ...undecided, status: 'REJECTED', option: 'KEEP_ORIGINAL' });
+  }, '已拒絕');
+  expect(await shop.send('finish_refund')).toBe(409);
+  expect((await shop.facts()).refunds).toEqual([]);
+});
+
+test('STATE-DECISION-EXPIRED 退款決定開啟後過期，送出遭拒且不寫入', async ({ open, signIn }) => {
+  const { host: expiring, user: slow } = await decisions({ open, signIn });
+  await openDecision(slow, expiring, 'refund');
+  await slow.page.check('#decision-option-0');
+  await expiring.send('expire', { decision: expiring.refund });
+  await slow.page.click('#choose-btn');
+  await expect(slow.page.locator('#decision-notice')).toContainText('決策已過期');
+  await expect(slow.page.locator('#decision-status')).toContainText('已過期');
+  expect(await decisionFacts(expiring, 'refund')).toEqual(undecided);
+});
+
+test('STATE-DECISION-SWAPPED 退款選項對調與新版同意不誤示原決定，同主機續完成訂位第二版核准', async ({ open, signIn }) => {
+  // 新版只把兩個選項的說明對調。舊畫面送不出去，重新開啟也不提供選項。
+  const { host: swapped, user: reader } = await decisions({ open, signIn });
+  await openDecision(reader, swapped, 'refund');
+  await optionFor(reader.page, '維持原條件').click();
+  await swapped.send('swap', { decision: swapped.refund });
+  const recorded = await swapped.facts();
+  await reader.page.click('#choose-btn');
+  await expect(reader.page.locator('#decision-notice')).toContainText('這次決定沒有成立');
+  for (const again of [false, true]) {
+    if (again) {
+      await reader.page.click('#back-btn');
+      await reader.page.click(`#open-decision-${swapped.refund}`);
+    }
+    await expect(reader.page.locator('#decision-status')).toContainText('內容已變更');
+    await expect(reader.page.locator('#decision-panel, #choose-btn')).toHaveCount(0);
+  }
+  expect(only(reader.posts('decide')).status).toBe(409);
+  expect(await swapped.facts()).toEqual(recorded);
+  expect(await decisionFacts(swapped, 'refund')).toEqual(undecided);
+  // 這個新版另外取得同意。畫面不得把它的選項、決定人或下一步當成原試算的決定。
+  await swapped.send('settle', { decision: swapped.refund });
+  // 重讀前後的狀態文字相同，先標記舊標題，確定畫面已換過才核對。
+  await reader.page.locator('#decision-heading').evaluate(el => { el.dataset.old = '1'; });
+  await reader.page.click('#decision-refresh-btn');
+  await expect(reader.page.locator('#decision-heading:not([data-old])')).toBeVisible();
+  await expect(reader.page.locator('#decision-status')).toContainText('內容已變更');
+  for (const claim of ['決定內容', '由您決定', '退款仍須旅客確認', '同意本次例外', '維持原條件']) {
+    await expect(app(reader.page), claim).not.toContainText(claim);
+  }
+  expect(await swapped.send('finish_refund')).toBe(409);
+  expect((await swapped.facts()).refunds).toEqual([]);
+  await reader.page.click('#back-btn');
+  await approveSecondVersion(reader, swapped, id => reader.page.click(`#${id}`));
+});
+
+// 訂位的新版換到同案另一個工作，或缺少原因所依據的內容，或旅客同意的報價本身換版且金額不同。
+// 舊畫面送出後重讀，以及從清單重開，都仍是原來那一筆。
+for (const [change, id, summary] of [
+  ['move', 'STATE-DECISION-MOVE', '訂位決策換工作時拒絕且不阻擋同清單退款'],
+  ['strip', 'STATE-DECISION-STRIP', '訂位決策缺內容時拒絕且不阻擋同清單退款'],
+  ['requote', 'STATE-DECISION-REQUOTE', '訂位報價換版時拒絕且不阻擋同清單退款'],
+]) {
+  test(`${id} ${summary}`, async ({ open, signIn }) => {
+    const { host: moved, user: clerk } = await decisions({ open, signIn });
+    const { page } = clerk;
+    await openDecision(clerk, moved, 'booking');
+    await page.check('#decision-option-0');
+    const [decision] = (await moved.facts()).decisions.filter(([, type]) => type === 'BOOKING_APPROVAL').at(-1);
+    await moved.send(change, { decision });
+    const kept = await moved.facts();
+    await page.click('#choose-btn');
+    await expect(page.locator('#decision-notice'), change).toContainText('這次決定沒有成立');
     for (const again of [false, true]) {
       if (again) {
-        await reader.page.click('#back-btn');
-        await reader.page.click(`#open-decision-${swapped.refund}`);
+        await page.click('#back-btn');
+        await expect(page.locator('#decisions-list li'), change).toHaveCount(2);
+        await expect(page.locator('#decisions-list'), change).not.toContainText('旅客已同意');
+        await page.click(`#open-decision-${moved.booking}`);
       }
-      await expect(reader.page.locator('#decision-status')).toContainText('內容已變更');
-      await expect(reader.page.locator('#decision-panel, #choose-btn')).toHaveCount(0);
+      await expect(page.locator('#decision-status'), change).toContainText('內容已變更');
+      await expect(app(page), change).toContainText(moved.booking);
+      await expect(app(page), change).toContainText('3600 TWD');
+      await expect(page.locator('#decision-panel, #choose-btn'), change).toHaveCount(0);
     }
-    expect(only(reader.posts('decide')).status).toBe(409);
-    expect(await swapped.facts()).toEqual(recorded);
-    expect(await decisionFacts(swapped, 'refund')).toEqual(undecided);
-    // 這個新版另外取得同意。畫面不得把它的選項、決定人或下一步當成原試算的決定。
-    await swapped.send('settle', { decision: swapped.refund });
-    // 重讀前後的狀態文字相同，先標記舊標題，確定畫面已換過才核對。
-    await reader.page.locator('#decision-heading').evaluate(el => { el.dataset.old = '1'; });
-    await reader.page.click('#decision-refresh-btn');
-    await expect(reader.page.locator('#decision-heading:not([data-old])')).toBeVisible();
-    await expect(reader.page.locator('#decision-status')).toContainText('內容已變更');
-    for (const claim of ['決定內容', '由您決定', '退款仍須旅客確認', '同意本次例外', '維持原條件']) {
-      await expect(app(reader.page), claim).not.toContainText(claim);
-    }
-    expect(await swapped.send('finish_refund')).toBe(409);
-    expect((await swapped.facts()).refunds).toEqual([]);
-    // 訂位的新版換到同案另一個工作，或缺少原因所依據的內容，或旅客同意的報價本身換版且金額不同。
-    // 舊畫面送出後重讀，以及從清單重開，都仍是原來那一筆。
-    for (const change of ['move', 'strip', 'requote']) {
-      const { host: moved, user: clerk } = await decisions({ open, signIn });
-      const { page } = clerk;
-      await openDecision(clerk, moved, 'booking');
-      await page.check('#decision-option-0');
-      const [decision] = (await moved.facts()).decisions.filter(([, type]) => type === 'BOOKING_APPROVAL').at(-1);
-      await moved.send(change, { decision });
-      const kept = await moved.facts();
-      await page.click('#choose-btn');
-      await expect(page.locator('#decision-notice'), change).toContainText('這次決定沒有成立');
-      for (const again of [false, true]) {
-        if (again) {
-          await page.click('#back-btn');
-          await expect(page.locator('#decisions-list li'), change).toHaveCount(2);
-          await expect(page.locator('#decisions-list'), change).not.toContainText('旅客已同意');
-          await page.click(`#open-decision-${moved.booking}`);
-        }
-        await expect(page.locator('#decision-status'), change).toContainText('內容已變更');
-        await expect(app(page), change).toContainText(moved.booking);
-        await expect(app(page), change).toContainText('3600 TWD');
-        await expect(page.locator('#decision-panel, #choose-btn'), change).toHaveCount(0);
-      }
-      expect(only(clerk.posts('approve')).status, change).toBe(409);
-      expect(await moved.facts(), change).toEqual(kept);
-      // 同一份清單的退款照常完成。
-      await page.click('#back-btn');
-      await openDecision(clerk, moved, 'refund');
-      await optionFor(page, '同意本次例外').click();
-      await page.click('#choose-btn');
-      await expect(page.locator('#decision-status'), change).toContainText('已同意');
-      expect(await decisionFacts(moved, 'refund'), change).toEqual({ status: 'APPROVED', option: 'APPROVE_EXCEPTION', approvals: 1 });
-    }
-    await reader.page.click('#back-btn');
-    await approveSecondVersion(reader, swapped, id => reader.page.click(`#${id}`));
+    expect(only(clerk.posts('approve')).status, change).toBe(409);
+    expect(await moved.facts(), change).toEqual(kept);
+    // 同一份清單的退款照常完成。
+    await page.click('#back-btn');
+    await openDecision(clerk, moved, 'refund');
+    await optionFor(page, '同意本次例外').click();
+    await page.click('#choose-btn');
+    await expect(page.locator('#decision-status'), change).toContainText('已同意');
+    expect(await decisionFacts(moved, 'refund'), change).toEqual({ status: 'APPROVED', option: 'APPROVE_EXCEPTION', approvals: 1 });
   });
-});
+}
 
 // 在頁面的請求送達前，先由同一位員工的另一個工作階段改變租約。
 async function overtake(page, other, action, path, body) {
@@ -2430,9 +2639,13 @@ test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出',
   await expect(app(page)).toContainText('AI_RESUME_PENDING　epoch 5');
   expect(posts('take-over')).toHaveLength(1);
   await unchanged(host, facts, '衝突後重新讀取');
+});
 
-  for (const changed of [false, true]) await test.step(
-    `第一次未送達，另一分頁交還後${changed ? '換工作' : '保留原工作'}，409 後先讀租約再查本人事件`, async () => {
+for (const [changed, id, desc] of [
+  [false, 'MOVED-RETRY-SAME', '保留原工作'],
+  [true, 'MOVED-RETRY-SWITCHED', '換工作'],
+]) {
+  test(`${id} 接手未送達且另一分頁交還後${desc}，409 後先讀租約再查本人事件`, async ({ open, signIn }) => {
     const shop = await open();
     const clerk = await signIn(shop, 'staff'), second = await signIn(shop, 'staff');
     const { page, posts, sent } = clerk;
@@ -2477,7 +2690,7 @@ test('MOVED-TAKEOVER 併入 Work 前租約已變動，顯示衝突且不登出',
     await expect(page.locator('#work-heading')).toBeFocused();
     await unchanged(shop, previous, '租約失效後查核及重開工作');
   });
-});
+}
 
 test('MOVED-RETURN 恢復 AI 前租約已變動，顯示衝突且不登出', async ({ open, signIn }) => {
   const host = await open();
@@ -2575,21 +2788,23 @@ for (const when of ['寫入', '讀取']) {
     await expect(app(page)).toContainText('工作階段已被收回');
     await cleared(page, host);
     await unchanged(host, before, '撤權後');
+  });
+}
 
-    await test.step('停在決定畫面時撤權', async () => {
-      const { host: shop, user: manager } = await decisions({ open, signIn });
-      await openDecision(manager, shop, 'refund');
-      const card = await manager.posts('challenge').at(-1).response.json();
-      await manager.page.check('#decision-option-0');
-      await shop.send('revoke_membership');
-      const pending = await shop.facts();
-      await manager.page.click(when === '寫入' ? '#choose-btn' : '#decision-refresh-btn');
-      await expect(app(manager.page)).toContainText('工作階段已被收回');
-      expect(manager.sent.at(-1)).toMatchObject({ action: when === '寫入' ? 'decide' : 'challenge', status: 403 });
-      await cleared(manager.page, shop, [card.reason, card.evidence_summary, card.payload_hash]);
-      expect(await shop.facts()).toEqual(pending);
-      expect(await decisionFacts(shop, 'refund')).toEqual(undecided);
-    });
+for (const when of ['寫入', '讀取']) {
+  test(`REVOKE-DECISION-${when === '寫入' ? 'WRITE' : 'READ'} 停在決定畫面時撤權後${when}，由正式 API 拒絕並清空畫面`, async ({ open, signIn }) => {
+    const { host: shop, user: manager } = await decisions({ open, signIn });
+    await openDecision(manager, shop, 'refund');
+    const card = await manager.posts('challenge').at(-1).response.json();
+    await manager.page.check('#decision-option-0');
+    await shop.send('revoke_membership');
+    const pending = await shop.facts();
+    await manager.page.click(when === '寫入' ? '#choose-btn' : '#decision-refresh-btn');
+    await expect(app(manager.page)).toContainText('工作階段已被收回');
+    expect(manager.sent.at(-1)).toMatchObject({ action: when === '寫入' ? 'decide' : 'challenge', status: 403 });
+    await cleared(manager.page, shop, [card.reason, card.evidence_summary, card.payload_hash]);
+    expect(await shop.facts()).toEqual(pending);
+    expect(await decisionFacts(shop, 'refund')).toEqual(undecided);
   });
 }
 
@@ -2684,110 +2899,123 @@ test('SHAPE-01 合成伺服器的狀態碼、標頭與欄位和正式 API 一致
   // 同一組動作與拒絕情境，依序送給合成伺服器。
   const scenario = new Scenario();
   const server = await startServer(scenario);
-  const claimKey = sent.find(c => c.action === 'claim').key, replyKey = sent.find(c => c.action === 'reply').key;
-  const swap = { [host.thread]: ID.thread, [host.case]: ID.case, [host.voice_case]: ID.voiceCase, [host.work]: ID.work, [host.attempt]: ID.attempt,
-    [host.inbound]: ID.inbound, [host.voice]: scenario.sessions.find(s => s.channel_type === 'VOICE').session_id };
-  const translate = value => value === undefined ? undefined : JSON.parse(Object.entries(swap)
-    .reduce((text, [from, to]) => text.replaceAll(from, to), JSON.stringify(value)));
-  const shift = body => {
-    // 合成情境從 epoch 2 開始，正式資料從 epoch 3 開始。
-    const copy = translate(body);
-    if (copy?.expected_epoch) copy.expected_epoch -= 1;
-    if (copy?.expected_lease) copy.expected_lease.owner_epoch -= 1;
-    if (copy?.owner_epoch) copy.owner_epoch -= 1;
-    return copy;
-  };
-  // 時間線除了欄位，也比對租約與語音會話的狀態值。
-  const states = ({ header, sessions }) => {
-    const voice = sessions?.find(s => s.channel_type === 'VOICE');
-    return header && [header.ownership.state, header.ownership.human_connected, voice.raw_status, voice.connection_status].join();
-  };
-  const compare = async (label, formal, method, path, key, body) => {
-    const copy = shift(body);
-    const response = await fetch(server.url + translate(path), { method, body: copy && JSON.stringify(copy),
-      headers: key ? { 'Idempotency-Key': key } : {} });
-    const json = await response.json();
-    return [...['status', 'content-type', 'x-trace-id'].flatMap(name => {
-      const values = [formal[name], name === 'status' ? response.status : response.headers.get(name)];
-      const [a, b] = name === 'x-trace-id' ? values.map(value => UUID.test(value)) : values;
-      return a === b ? [] : [`${label} ${name}：正式 ${a}，合成 ${b}`];
-    }), ...(states(formal.json) === states(json) ? [] : [`${label} 狀態：正式 ${states(formal.json)}，合成 ${states(json)}`]),
-    // 錯誤代碼、查核結論與轉接的鍵也要相同。
-    ...['code', 'verified', 'connected', 'attempt_id'].flatMap(name => formal.json[name] === json[name] ? [] :
-      [`${label} ${name}：正式 ${formal.json[name]}，合成 ${json[name]}`]),
-    // work_events 以 Work 識別值為鍵，先換成合成伺服器的識別值再比對。
-    ...differences(translate(formal.json), json, label)];
-  };
-  const found = [];
-  for (const { action, method, path, key, body, response } of [...sent]) {
-    found.push(...await compare(action, { status: response.status(), ...response.headers(), json: await response.json() },
-      method, path, key, body));
+  try {
+    const claimKey = sent.find(c => c.action === 'claim').key, replyKey = sent.find(c => c.action === 'reply').key;
+    const swap = { [host.thread]: ID.thread, [host.case]: ID.case, [host.voice_case]: ID.voiceCase, [host.work]: ID.work, [host.attempt]: ID.attempt,
+      [host.inbound]: ID.inbound, [host.voice]: scenario.sessions.find(s => s.channel_type === 'VOICE').session_id };
+    const translate = value => value === undefined ? undefined : JSON.parse(Object.entries(swap)
+      .reduce((text, [from, to]) => text.replaceAll(from, to), JSON.stringify(value)));
+    const shift = body => {
+      // 合成情境從 epoch 2 開始，正式資料從 epoch 3 開始。
+      const copy = translate(body);
+      if (copy?.expected_epoch) copy.expected_epoch -= 1;
+      if (copy?.expected_lease) copy.expected_lease.owner_epoch -= 1;
+      if (copy?.owner_epoch) copy.owner_epoch -= 1;
+      return copy;
+    };
+    // 時間線除了欄位，也比對租約與語音會話的狀態值。
+    const states = ({ header, sessions }) => {
+      const voice = sessions?.find(s => s.channel_type === 'VOICE');
+      return header && [header.ownership.state, header.ownership.human_connected, voice.raw_status, voice.connection_status].join();
+    };
+    const compare = async (label, formal, method, path, key, body) => {
+      const copy = shift(body);
+      const response = await fetch(server.url + translate(path), { method, body: copy && JSON.stringify(copy),
+        headers: key ? { 'Idempotency-Key': key } : {} });
+      const json = await response.json();
+      return [...['status', 'content-type', 'x-trace-id'].flatMap(name => {
+        const values = [formal[name], name === 'status' ? response.status : response.headers.get(name)];
+        const [a, b] = name === 'x-trace-id' ? values.map(value => UUID.test(value)) : values;
+        return a === b ? [] : [`${label} ${name}：正式 ${a}，合成 ${b}`];
+      }), ...(states(formal.json) === states(json) ? [] : [`${label} 狀態：正式 ${states(formal.json)}，合成 ${states(json)}`]),
+      // 錯誤代碼、查核結論與轉接的鍵也要相同。
+      ...['code', 'verified', 'connected', 'attempt_id'].flatMap(name => formal.json[name] === json[name] ? [] :
+        [`${label} ${name}：正式 ${formal.json[name]}，合成 ${json[name]}`]),
+      // work_events 以 Work 識別值為鍵，先換成合成伺服器的識別值再比對。
+      ...differences(translate(formal.json), json, label)];
+    };
+    const found = [];
+    for (const { action, method, path, key, body, response } of [...sent]) {
+      found.push(...await compare(action, { status: response.status(), ...response.headers(), json: await response.json() },
+        method, path, key, body));
+    }
+    const thread = `/v1/threads/${host.thread}`;
+    const { key: transferKey } = sent.find(c => c.action === 'transfer');
+    const transferred = { case_id: host.voice_case, session_id: host.voice, attempt_id: transferKey };
+    const takeover = { case_id: host.case, work_id: host.work, attempt_id: host.attempt, owner_epoch: 4 };
+    for (const [label, path, body, key] of [
+      ['查核併入 Work', `${thread}/takeover-evidence`, takeover],
+      ['以別的 epoch 查核併入 Work', `${thread}/takeover-evidence`, { ...takeover, owner_epoch: 5 }],
+      ['以別的 attempt 查核併入 Work', `${thread}/takeover-evidence`, { ...takeover, attempt_id: randomUUID() }],
+      ['查核併入 Work 缺欄位', `${thread}/takeover-evidence`, { ...takeover, work_id: undefined }],
+      ['重送 claim', `${thread}/claim`, { expected_epoch: 3 }, claimKey],
+      ['重送 reply', `${thread}/reply`, { expected_epoch: 4, causation_id: host.inbound, text: '比對欄位' }, replyKey],
+      ['非標準 UUID 的鍵', `${thread}/claim`, { expected_epoch: 6 }, 'not-a-uuid'],
+      ['空白回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: ' ' }, replyKey],
+      ['轉接中再轉接', `${thread}/transfer`, { session_id: host.voice }, randomUUID()],
+      ['重送 transfer', `${thread}/transfer`, { session_id: host.voice }, transferKey],
+      ['轉接缺少鍵', `${thread}/transfer`, { session_id: host.voice }],
+      ['轉接使用非標準 UUID 的鍵', `${thread}/transfer`, { session_id: host.voice }, 'not-a-uuid'],
+      ['轉接未知會話', `${thread}/transfer`, { session_id: randomUUID() }, randomUUID()],
+      ['查核未知的轉接', `${thread}/transfer-evidence`, { ...transferred, attempt_id: randomUUID() }],
+      ['以別的 Case 查核轉接', `${thread}/transfer-evidence`, { ...transferred, case_id: host.case }],
+      ['查核轉接缺欄位', `${thread}/transfer-evidence`, { ...transferred, case_id: undefined }],
+      ['交還後回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: '已交還' }, randomUUID()],
+      ['交還後再交還', `${thread}/release`, { expected_epoch: 6 }, randomUUID()],
+      ['交還後沒有新認領就再接手', `${thread}/claim`, { expected_epoch: 6 }, randomUUID()],
+      ['已交還後接手 Work', `/v1/workbench/works/${host.work}/take-over`, { case_id: host.case, reason: 'inbox',
+        expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } }],
+      ['已交還後再恢復 AI', `/v1/workbench/works/${host.work}/return-to-ai`, { case_id: host.case, ai_proposal: {},
+        expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 5 } }],
+    ]) {
+      await post(page, path, body, key);
+      const entry = sent.at(-1);
+      await expect.poll(() => !!entry.response).toBe(true);
+      const { response } = entry;
+      found.push(...await compare(label, { status: response.status(), ...response.headers(), json: await response.json() },
+        'POST', path, key, body));
+    }
+    expect([...new Set(found)]).toEqual([]);
+  } finally {
+    await server.close();
   }
-  const thread = `/v1/threads/${host.thread}`;
-  const { key: transferKey } = sent.find(c => c.action === 'transfer');
-  const transferred = { case_id: host.voice_case, session_id: host.voice, attempt_id: transferKey };
-  const takeover = { case_id: host.case, work_id: host.work, attempt_id: host.attempt, owner_epoch: 4 };
-  for (const [label, path, body, key] of [
-    ['查核併入 Work', `${thread}/takeover-evidence`, takeover],
-    ['以別的 epoch 查核併入 Work', `${thread}/takeover-evidence`, { ...takeover, owner_epoch: 5 }],
-    ['以別的 attempt 查核併入 Work', `${thread}/takeover-evidence`, { ...takeover, attempt_id: randomUUID() }],
-    ['查核併入 Work 缺欄位', `${thread}/takeover-evidence`, { ...takeover, work_id: undefined }],
-    ['重送 claim', `${thread}/claim`, { expected_epoch: 3 }, claimKey],
-    ['重送 reply', `${thread}/reply`, { expected_epoch: 4, causation_id: host.inbound, text: '比對欄位' }, replyKey],
-    ['非標準 UUID 的鍵', `${thread}/claim`, { expected_epoch: 6 }, 'not-a-uuid'],
-    ['空白回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: ' ' }, replyKey],
-    ['轉接中再轉接', `${thread}/transfer`, { session_id: host.voice }, randomUUID()],
-    ['重送 transfer', `${thread}/transfer`, { session_id: host.voice }, transferKey],
-    ['轉接缺少鍵', `${thread}/transfer`, { session_id: host.voice }],
-    ['轉接使用非標準 UUID 的鍵', `${thread}/transfer`, { session_id: host.voice }, 'not-a-uuid'],
-    ['轉接未知會話', `${thread}/transfer`, { session_id: randomUUID() }, randomUUID()],
-    ['查核未知的轉接', `${thread}/transfer-evidence`, { ...transferred, attempt_id: randomUUID() }],
-    ['以別的 Case 查核轉接', `${thread}/transfer-evidence`, { ...transferred, case_id: host.case }],
-    ['查核轉接缺欄位', `${thread}/transfer-evidence`, { ...transferred, case_id: undefined }],
-    ['交還後回覆', `${thread}/reply`, { expected_epoch: 6, causation_id: host.inbound, text: '已交還' }, randomUUID()],
-    ['交還後再交還', `${thread}/release`, { expected_epoch: 6 }, randomUUID()],
-    ['交還後沒有新認領就再接手', `${thread}/claim`, { expected_epoch: 6 }, randomUUID()],
-    ['已交還後接手 Work', `/v1/workbench/works/${host.work}/take-over`, { case_id: host.case, reason: 'inbox',
-      expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 4 } }],
-    ['已交還後再恢復 AI', `/v1/workbench/works/${host.work}/return-to-ai`, { case_id: host.case, ai_proposal: {},
-      expected_lease: { thread_id: host.thread, attempt_id: host.attempt, owner_epoch: 5 } }],
-  ]) {
-    await post(page, path, body, key);
-    const entry = sent.at(-1);
-    await expect.poll(() => !!entry.response).toBe(true);
-    const { response } = entry;
-    found.push(...await compare(label, { status: response.status(), ...response.headers(), json: await response.json() },
-      'POST', path, key, body));
+});
+
+test('SHAPE-DECISION 合成伺服器決定 API 的 JSON 欄位與收據業務狀態和正式 API 一致', async ({ open, signIn }) => {
+  const server = await startServer(new Scenario());
+  try {
+    const found = [];
+    // 決定的清單、內容、收據與已處理狀態。quote 與 quote_id 沿用旅客確認的欄位，頁面不使用，不列入比對。
+    const { host: shop, user: manager } = await decisions({ open, signIn });
+    for (const kind of ['refund', 'booking']) {
+      await openDecision(manager, shop, kind);
+      await manager.page.check('#decision-option-0');
+      await manager.page.click('#choose-btn');
+      await expect(manager.page.locator('#decision-status')).toContainText('已同意');
+      await manager.page.click('#back-btn');
+    }
+    await expect(manager.page.locator('#decisions-empty')).toBeVisible();
+    const decide = async (method, path, headers = {}, body) => (await fetch(server.url + path, { method, headers, body: body && JSON.stringify(body) })).json();
+    const formal = async (action, part, at = 0) => {
+      const { quote, quote_id, ...json } = await manager.sent.filter(c => c.action === action && c.path.includes(part)).at(at).response.json();
+      return json;
+    };
+    const listed = await decide('GET', '/v1/decisions');
+    found.push(...differences((await formal('decisions', '')).items[0], listed.items[0], 'decisions.items'));
+    for (const kind of ['refund', 'booking']) {
+      const path = `/v1/${kind}s/${DECISION[kind]}`, [action, option] = deciding[kind];
+      const { nonce, ...card } = await decide('POST', `${path}/challenge`, {}, {});
+      found.push(...differences(await formal('challenge', shop[kind]), { ...card, nonce }, `${kind}.challenge`));
+      const receipt = await decide('POST', `${path}/${action}`, { 'Idempotency-Key': randomUUID(), 'X-Approval-Nonce': nonce },
+        { id: card.id, revision: card.revision, payload_hash: card.payload_hash, option });
+      const accepted = await formal(action, shop[kind]);
+      found.push(...differences(accepted, receipt, `${kind}.${action}`), ...(accepted.status === receipt.status ? [] : [`${kind} 收據狀態不同`]));
+      found.push(...differences(await formal('challenge', shop[kind], -1), await decide('POST', `${path}/challenge`, {}, {}), `${kind} 已處理`));
+    }
+    expect([...new Set(found)]).toEqual([]);
+  } finally {
+    await server.close();
   }
-  // 決定的清單、內容、收據與已處理狀態。quote 與 quote_id 沿用旅客確認的欄位，頁面不使用，不列入比對。
-  const { host: shop, user: manager } = await decisions({ open, signIn });
-  for (const kind of ['refund', 'booking']) {
-    await openDecision(manager, shop, kind);
-    await manager.page.check('#decision-option-0');
-    await manager.page.click('#choose-btn');
-    await expect(manager.page.locator('#decision-status')).toContainText('已同意');
-    await manager.page.click('#back-btn');
-  }
-  await expect(manager.page.locator('#decisions-empty')).toBeVisible();
-  const decide = async (method, path, headers = {}, body) => (await fetch(server.url + path, { method, headers, body: body && JSON.stringify(body) })).json();
-  const formal = async (action, part, at = 0) => {
-    const { quote, quote_id, ...json } = await manager.sent.filter(c => c.action === action && c.path.includes(part)).at(at).response.json();
-    return json;
-  };
-  const listed = await decide('GET', '/v1/decisions');
-  found.push(...differences((await formal('decisions', '')).items[0], listed.items[0], 'decisions.items'));
-  for (const kind of ['refund', 'booking']) {
-    const path = `/v1/${kind}s/${DECISION[kind]}`, [action, option] = deciding[kind];
-    const { nonce, ...card } = await decide('POST', `${path}/challenge`, {}, {});
-    found.push(...differences(await formal('challenge', shop[kind]), { ...card, nonce }, `${kind}.challenge`));
-    const receipt = await decide('POST', `${path}/${action}`, { 'Idempotency-Key': randomUUID(), 'X-Approval-Nonce': nonce },
-      { id: card.id, revision: card.revision, payload_hash: card.payload_hash, option });
-    const accepted = await formal(action, shop[kind]);
-    found.push(...differences(accepted, receipt, `${kind}.${action}`), ...(accepted.status === receipt.status ? [] : [`${kind} 收據狀態不同`]));
-    found.push(...differences(await formal('challenge', shop[kind], -1), await decide('POST', `${path}/challenge`, {}, {}), `${kind} 已處理`));
-  }
-  await server.close();
-  expect([...new Set(found)]).toEqual([]);
 });
 
 // 以下為窄螢幕觸控案例，由 playwright.api.config.mjs 的 -touch 專案執行。觸控由瀏覽器自動化介面送出，
@@ -2953,89 +3181,119 @@ test('TOUCH-ENV 窄螢幕觸控環境、事件來源與按鈕可操作範圍', a
   await test.step('窄螢幕續填交代，從原工作開啟對話與通知再返回', () => reviewProposalDraft(user, true, host));
 });
 
-test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核、交還與兩種決定，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {
-  const host = await open();
-  const user = await signIn(host, 'staff');
-  const { page, posts } = user;
-  await tapThread(user, host);
-  await tapRapidly(user, 'claim-btn', 'claim');
-  await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
-  await type(page, 'reply-text', '已為您查核保留');
-  await tapRapidly(user, 'reply-submit', 'reply');
-  await expect(page.locator('li.event')).toHaveCount(2);
-  await tapRapidly(user, 'transfer-submit', 'transfer');
-  await expect(app(page)).toContainText('已送出轉接請求');
-  await expect(app(page)).toContainText('尚未接通');
-  const reply = only(posts('reply')), { key, body } = only(posts('transfer'));
-  expect(key).toMatch(UUID);
-  expect(body).toEqual({ session_id: host.voice });
-  for (const [state, text] of [[null, '尚未接通（REQUESTED'], ['RINGING', '尚未接通（RINGING'], ['BRIDGED_CONNECTED', '接通']]) {
-    if (state) await host.send('pbx', { state });
-    await tapRapidly(user, 'check-transfer-btn', 'transfer-evidence');
-    await expect(app(page)).toContainText(`已查核${text}`);
-  }
-  for (const { body: checked } of posts('transfer-evidence')) {
-    expect(checked).toEqual({ case_id: host.voice_case, session_id: host.voice, attempt_id: key });
-  }
-  await type(page, 'return-summary', '已改期，待系統確認');
-  await tapRapidly(user, 'release-btn', 'release');
-  await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
-  expect(writes(posts)).toEqual(['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai']);
-  expect(posts().every(c => c.status === 200)).toBe(true);
-  const facts = await host.facts();
-  expect(facts).toMatchObject({ case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
-    replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]], queued: [[reply.key, 4, '已為您查核保留', true]],
-    transfers: [[key, 'CONNECTED', 'CLOSED']], links: [[key]] });
-  expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
-  expect(await host.send('provider')).toBe(1);
+test('TOUCH-FLOW 只用觸控接手、回覆、轉接查核與交還，每次寫入連點四下都只成立一筆', async ({ open, signIn }, testInfo) => {
+  const timer = createStepTimer(testInfo);
+  try {
+    const host = await timer.run('db_init', () => open());
+    const user = await timer.run('sign_in', () => signIn(host, 'staff'));
+    const { page, posts } = user;
+    let reply, key;
 
-  await test.step('退款與訂位決定', async () => {
-    const shop = await open({ kind: 'decisions' });
-    const manager = await signIn(shop, 'dev-merchant');
-    const { page: phone, posts: sentBy } = manager;
-    await watchTouch(phone);
-    await type(phone, 'login-owner', 'staff');
-    await tap(phone, 'login-btn');
-    await tap(phone, 'open-decisions-btn');
-    await expect(phone.locator('#decisions-list li')).toHaveCount(2);
-    for (const kind of ['refund', 'booking']) {
-      await tap(phone, `open-decision-${shop[kind]}`);
-      await expect(phone.locator('#choose-btn')).toBeVisible();
-      expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
-      await phone.tap('#decision-option-0');
-      await expect(phone.locator('#decision-option-0')).toBeChecked();
-      await tapRapidly(manager, 'choose-btn', deciding[kind][0]);
-      await expect(phone.locator('#decision-status')).toContainText('已同意');
-      await submitted(manager, shop, kind);
-      await tap(phone, 'back-btn');
-    }
-    await expect(phone.locator('#decisions-empty')).toBeVisible();
-    expect(sentBy().map(c => c.action).filter(action => action !== 'challenge')).toEqual(['decide', 'approve']);
-    expect(await shop.send('finish_refund')).toBe(200);
-    expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
-  });
-  await test.step('受管營運報表、方案交辦、改善決定、觀察期控制、原操作查核與支援票（320px 觸控）',
-    () => operationsFlow({ open, signIn }, { touch: true }));
+    await timer.run('login_thread', () => tapThread(user, host));
 
-  await test.step('訂位決策換成相同內容的第二版', async () => {
-    const shop = await open({ kind: 'decisions' });
-    const manager = await signIn(shop, 'dev-merchant');
-    const { page: phone } = manager;
-    await watchTouch(phone);
-    await type(phone, 'login-owner', 'staff');
-    await tap(phone, 'login-btn');
-    await tap(phone, 'open-decisions-btn');
-    await approveSecondVersion(manager, shop, id => id === 'decision-option-0' ? phone.tap(`#${id}`) : tap(phone, id));
+    await timer.run('claim', async () => {
+      await tapRapidly(user, 'claim-btn', 'claim');
+      await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
+    });
+
+    await timer.run('reply', async () => {
+      await type(page, 'reply-text', '已為您查核保留');
+      await tapRapidly(user, 'reply-submit', 'reply');
+      await expect(page.locator('li.event')).toHaveCount(2);
+    });
+
+    await timer.run('transfer_check', async () => {
+      await tapRapidly(user, 'transfer-submit', 'transfer');
+      await expect(app(page)).toContainText('已送出轉接請求');
+      await expect(app(page)).toContainText('尚未接通');
+      reply = only(posts('reply'));
+      const transfer = only(posts('transfer'));
+      key = transfer.key;
+      const { body } = transfer;
+      expect(key).toMatch(UUID);
+      expect(body).toEqual({ session_id: host.voice });
+      for (const [state, text] of [[null, '尚未接通（REQUESTED'], ['RINGING', '尚未接通（RINGING'], ['BRIDGED_CONNECTED', '接通']]) {
+        if (state) await host.send('pbx', { state });
+        await tapRapidly(user, 'check-transfer-btn', 'transfer-evidence');
+        await expect(app(page)).toContainText(`已查核${text}`);
+      }
+      for (const { body: checked } of posts('transfer-evidence')) {
+        expect(checked).toEqual({ case_id: host.voice_case, session_id: host.voice, attempt_id: key });
+      }
+    });
+
+    await timer.run('release', async () => {
+      await type(page, 'return-summary', '已改期，待系統確認');
+      await tapRapidly(user, 'release-btn', 'release');
+      await expect(app(page)).toContainText('AI_ACTIVE　epoch 6');
+      expect(writes(posts)).toEqual(['claim', 'take-over', 'reply', 'transfer', 'release', 'return-to-ai']);
+      expect(posts().every(c => c.status === 200)).toBe(true);
+      const facts = await host.facts();
+      expect(facts).toMatchObject({ case: ['AI_AGENT', host.ai, 2], work_events: [['work.taken_over', 1], ['work.returned_to_ai', 2]],
+        replies: [[reply.key, 4, host.staff]], reply_outbox: [[reply.key, true]], queued: [[reply.key, 4, '已為您查核保留', true]],
+        transfers: [[key, 'CONNECTED', 'CLOSED']], links: [[key]] });
+      expect(kinds(facts)).toEqual(['REQUEST', 'QUEUE', 'CLAIM', 'RETURN', 'RESUME']);
+      expect(await host.send('provider')).toBe(1);
+    });
+  } finally {
+    timer.finish();
+  }
+});
+
+test('TOUCH-DECISION-FLOW 只用觸控完成退款與訂位決定，每次寫入連點四下都只成立一筆', async ({ open, signIn }) => {
+  const shop = await open({ kind: 'decisions' });
+  const manager = await signIn(shop, 'dev-merchant');
+  const { page: phone, posts: sentBy } = manager;
+  await watchTouch(phone);
+  await type(phone, 'login-owner', 'staff');
+  await tap(phone, 'login-btn');
+  await tap(phone, 'open-decisions-btn');
+  await expect(phone.locator('#decisions-list li')).toHaveCount(2);
+  for (const kind of ['refund', 'booking']) {
+    await tap(phone, `open-decision-${shop[kind]}`);
+    await expect(phone.locator('#choose-btn')).toBeVisible();
     expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
-    await test.info().attach('TOUCH-FLOW-booking-v2-320.png',
-      { body: await phone.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png' });
-  });
-  await test.step('旅客本人與店長核對同一張訂單', async () => {
-    await travelerBooking({ open, signIn }, true);
-  });
-  await test.step('商家工作台設定、渠道連線與持續授權規則', async () => {
-    await merchantControls({ open, signIn }, true);
-  });
+    await phone.tap('#decision-option-0');
+    await expect(phone.locator('#decision-option-0')).toBeChecked();
+    await tapRapidly(manager, 'choose-btn', deciding[kind][0]);
+    await expect(phone.locator('#decision-status')).toContainText('已同意');
+    await submitted(manager, shop, kind);
+    await tap(phone, 'back-btn');
+  }
+  await expect(phone.locator('#decisions-empty')).toBeVisible();
+  expect(sentBy().map(c => c.action).filter(action => action !== 'challenge')).toEqual(['decide', 'approve']);
+  expect(await shop.send('finish_refund')).toBe(200);
+  expect((await shop.facts()).refunds).toEqual(['SUCCEEDED']);
+});
+
+test('TOUCH-OPS 受管營運報表、方案交辦、改善決定、觀察期控制、原操作查核與支援票（320px 觸控）', async ({ open, signIn }) => {
+  await operationsFlow({ open, signIn }, { touch: true });
+});
+
+test('TOUCH-DECISION-RENEW 只用觸控完成訂位決策換成相同內容的第二版', async ({ open, signIn }) => {
+  const shop = await open({ kind: 'decisions' });
+  const manager = await signIn(shop, 'dev-merchant');
+  const { page: phone } = manager;
+  await watchTouch(phone);
+  await type(phone, 'login-owner', 'staff');
+  await tap(phone, 'login-btn');
+  await tap(phone, 'open-decisions-btn');
+  await approveSecondVersion(manager, shop, id => id === 'decision-option-0' ? phone.tap(`#${id}`) : tap(phone, id));
+  expect(await phone.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await test.info().attach('TOUCH-DECISION-RENEW-booking-v2-320.png',
+    { body: await phone.screenshot({ fullPage: true, scale: 'css' }), contentType: 'image/png' });
+});
+
+test('TOUCH-TRAVELER 觸控旅客本人與店長核對同一張訂單', async ({ open, signIn }) => {
+  await travelerBooking({ open, signIn }, true);
+});
+
+test('TOUCH-MERCHANT-CONTROLS 觸控商家工作台設定、渠道連線、持續授權規則與導入', async ({ open, signIn }) => {
+  await merchantControls({ open, signIn }, true);
+});
+
+test('TOUCH-MERCHANT-DOCS 觸控商家受管文件對帳、題庫補測與撤回遺失回應', async ({ open, signIn }) => {
+  await merchantDocuments({ open, signIn }, true);
 });
 
 // 連點送出轉接後看到結果尚未確認。中斷方式由各案例事先安排。
@@ -3118,14 +3376,14 @@ async function stillQueryable({ page, posts }, host, landed, label) {
 }
 
 // 連點的最後一下可能晚於重繪，落在同一位置的新畫面上。落點與多送出的請求寫入結果檔。
-test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出第二筆寫入，結果不明時不登出', async ({ open, signIn }, testInfo) => {
-  for (const [label, id, action, done, setup] of [
-    ['回覆', 'reply-submit', 'reply', '尚未確認，不得顯示為已送出', 'claim'],
-    ['轉接', 'transfer-submit', 'transfer', '已送出轉接請求'],
-    ['轉接後中斷', 'transfer-submit', 'transfer', '上一個操作的結果尚未確認', 'cut'],
-    ['轉接未送達後查核', 'recheck-btn', undefined, '尚未查到這次轉接的紀錄', 'lost'],
-    ['再次送出轉接', 'resend-transfer-btn', 'transfer', '已送出轉接請求', 'missing'],
-  ]) {
+for (const [id, label, targetId, action, done, setup] of [
+  ['TOUCH-REPAINT-REPLY', '回覆', 'reply-submit', 'reply', '尚未確認，不得顯示為已送出', 'claim'],
+  ['TOUCH-REPAINT-TRANSFER', '轉接', 'transfer-submit', 'transfer', '已送出轉接請求'],
+  ['TOUCH-REPAINT-CUT', '轉接後中斷', 'transfer-submit', 'transfer', '上一個操作的結果尚未確認', 'cut'],
+  ['TOUCH-REPAINT-LOST', '轉接未送達後查核', 'recheck-btn', undefined, '尚未查到這次轉接的紀錄', 'lost'],
+  ['TOUCH-REPAINT-RESEND', '再次送出轉接', 'resend-transfer-btn', 'transfer', '已送出轉接請求', 'missing'],
+]) {
+  test(`${id} ${label}重繪後在同一位置再點一下，不送出第二筆寫入${setup === 'cut' ? '且不登出' : ''}`, async ({ open, signIn }, testInfo) => {
     const host = await open();
     const user = await signIn(host, 'staff');
     const { page, posts } = user;
@@ -3141,8 +3399,8 @@ test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出
       await expect(app(page)).toContainText('HUMAN_ACTIVE　epoch 4');
     }
     if (action === 'reply') await type(page, 'reply-text', '只送一次');
-    const [x, y] = await center(page, id);
-    touched(await touches(page, () => page.touchscreen.tap(x, y)), id);
+    const [x, y] = await center(page, targetId);
+    touched(await touches(page, () => page.touchscreen.tap(x, y)), targetId);
     await expect(app(page)).toContainText(done);
     const sent = posts().length, before = await host.facts(), accepted = await host.send('provider');
     // 落在文字或標籤上時不一定有 click，因此只等 touchend。
@@ -3156,10 +3414,12 @@ test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出
     expect.soft((await host.facts()).fingerprint, label).toEqual(before.fingerprint);
     expect.soft(await host.send('provider'), label).toBe(accepted);
     if (setup === 'cut') await stillQueryable(user, host, landed, label);
-  }
+  });
+}
 
-  // 自然落點隨版面而變。先在遠離其他按鈕的位置送出，量出結果不明畫面的登出位置，再讓轉接按鈕落在同一
-  // 高度送出，三種瀏覽器都核對最不利的位置。
+// 自然落點隨版面而變。先在遠離其他按鈕的位置送出，量出結果不明畫面的登出位置，再讓轉接按鈕落在同一
+// 高度送出，三種瀏覽器都核對最不利的位置。
+test('TOUCH-LATE 轉接後中斷重繪，依遠離登出實測高度對準登出再點一下不誤登出且仍可查核', async ({ open, signIn }, testInfo) => {
   let target = 540;
   for (const label of ['遠離登出', '對準登出']) {
     const host = await open();
@@ -3190,14 +3450,13 @@ test('TOUCH-LATE 回覆與轉接重繪後在同一位置再點一下，不送出
   }
 });
 
-test('TOUCH-AGAIN 接手或交還成立後重點原位置，仍在原 Thread 且該動作只有一筆請求', async ({ open, signIn }, testInfo) => {
-  const opened = {};
-  for (const [action, done, flow] of [
-    ['claim', 'HUMAN_ACTIVE　epoch 4', ['transfer', 'claim', 'take-over']],
-    ['release', 'AI_ACTIVE　epoch 6', ['transfer', 'claim', 'take-over', 'release', 'return-to-ai']],
-  ]) {
+for (const [id, label, action, done, flow] of [
+  ['TOUCH-AGAIN', '接手', 'claim', 'HUMAN_ACTIVE　epoch 4', ['transfer', 'claim', 'take-over']],
+  ['TOUCH-RELEASE-AGAIN', '交還', 'release', 'AI_ACTIVE　epoch 6', ['transfer', 'claim', 'take-over', 'release', 'return-to-ai']],
+]) {
+  test(`${id} ${label}成立後重點原位置，仍在原 Thread 且保留輸入與轉接收據`, async ({ open, signIn }, testInfo) => {
     const host = await open();
-    const user = opened[action] = await signIn(host, 'staff');
+    const user = await signIn(host, 'staff');
     const { page, posts } = user;
     await tapThread(user, host);
     await tap(page, 'transfer-submit');
@@ -3228,17 +3487,16 @@ test('TOUCH-AGAIN 接手或交還成立後重點原位置，仍在原 Thread 且
     await expect.soft(page.locator('#reply-text'), `${action} 後保留未送出的輸入`).toHaveValue('尚未送出的回覆', stays);
     await expect.soft(app(page), `${action} 後保留轉接收據`).toContainText('已送出轉接請求', stays);
     await unchanged(host, before, `${action} 重點原位置`);
-  }
-  // 保留下來的輸入與收據都還能繼續使用。
-  const { page, posts } = opened.claim;
-  await tap(page, 'reply-submit');
-  await expect(page.locator('li.event')).toHaveCount(2);
-  expect(only(posts('reply'))).toMatchObject({ status: 200, body: { expected_epoch: 4, text: '尚未送出的回覆' } });
-  for (const user of Object.values(opened)) {
-    await tap(user.page, 'check-transfer-btn');
-    await expect(app(user.page)).toContainText('已查核尚未接通（REQUESTED');
-  }
-});
+    // 保留下來的輸入與收據都還能繼續使用。
+    if (action === 'claim') {
+      await tap(page, 'reply-submit');
+      await expect(page.locator('li.event')).toHaveCount(2);
+      expect(only(posts('reply'))).toMatchObject({ status: 200, body: { expected_epoch: 4, text: '尚未送出的回覆' } });
+    }
+    await tap(page, 'check-transfer-btn');
+    await expect(app(page)).toContainText('已查核尚未接通（REQUESTED');
+  });
+}
 
 // 使用 scripts/run_full_v1.py phone-acceptance 的單一指令啟動固定埠同源工作台。
 // 不注入 Playwright extraHTTPHeaders；結果只屬於瀏覽器引擎模擬，不是實機證據。
