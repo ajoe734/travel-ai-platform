@@ -47,6 +47,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md"
@@ -56,7 +57,12 @@ DEFAULT_SCENARIOS = ROOT / "docs/verification/full-v1-evidence/cross-channel/sce
 DEFAULT_REPO = "ajoe734/travel-ai-platform"
 DEFAULT_WORKFLOW = "repository-validation.yml"
 # 這些事件的 head_sha 是分支 head，實際檢出的卻是與 base 合併後的提交或 base。
-PR_EVENTS = ("pull_request", "pull_request_target")
+PR_EVENTS = (
+    "pull_request",
+    "pull_request_target",
+    "pull_request_review",
+    "pull_request_review_comment",
+)
 EXTERNAL_ONLY_IDS = frozenset({"V1-AT-047", "V1-AT-059", "V1-AT-060"})
 EXTERNAL_OPERATIONS = ("read", "write", "verify", "transfer")
 DEVICE_EVIDENCE = {
@@ -615,77 +621,491 @@ def _gh_api(endpoint, *, raw=False):
     return result.stdout if raw else json.loads(result.stdout.decode("utf-8"))
 
 
+def _positive_int(value):
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        raw = value.strip()
+        if re.fullmatch(r"[1-9][0-9]*", raw, re.ASCII):
+            return int(raw)
+    return None
+
+
+def _api_positive_int(value):
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    return None
+
+
+MAX_GITHUB_API_PAGES = 20
+GITHUB_API_PER_PAGE = 100
+
+
+def _api_non_negative_int(value):
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _is_pr_event(event):
+    return present(event) and event.strip().casefold() in PR_EVENTS
+
+
+def _fetch_paginated_github_items(base_endpoint, *, list_key, context):
+    sep = "&" if "?" in base_endpoint else "?"
+    first_endpoint = f"{base_endpoint}{sep}per_page={GITHUB_API_PER_PAGE}"
+    doc = _gh_api(first_endpoint)
+    if not isinstance(doc, dict) or not isinstance(doc.get(list_key), list):
+        raise ValueError(f"{context} 回應無效")
+    items = list(doc[list_key])
+    if "total_count" not in doc:
+        if len(items) >= GITHUB_API_PER_PAGE:
+            raise ValueError(
+                f"{context} 缺少 total_count 且已達單頁上限 {GITHUB_API_PER_PAGE}，無法確認清單完整"
+            )
+        return {"total_count": len(items), list_key: items}
+    total_count = _api_non_negative_int(doc.get("total_count"))
+    if total_count is None:
+        raise ValueError(f"{context} 的 total_count 無效（total_count={doc.get('total_count')}）")
+    if len(items) > total_count:
+        raise ValueError(f"{context} 清單筆數超過 total_count（collected={len(items)}, total_count={total_count}）")
+    seen_ids = {
+        item_id for item in items
+        if isinstance(item, dict) and (item_id := _api_positive_int(item.get("id"))) is not None
+    }
+    page = 1
+    while len(items) < total_count:
+        page += 1
+        if page > MAX_GITHUB_API_PAGES:
+            raise ValueError(
+                f"{context} 清單不完整：超過分頁上限 {MAX_GITHUB_API_PAGES}"
+                f"（collected={len(items)}, total_count={total_count}）"
+            )
+        next_doc = _gh_api(f"{first_endpoint}&page={page}")
+        if not isinstance(next_doc, dict) or not isinstance(next_doc.get(list_key), list):
+            raise ValueError(f"{context} 第 {page} 頁回應無效")
+        if "total_count" in next_doc:
+            next_total = _api_non_negative_int(next_doc.get("total_count"))
+            if next_total != total_count:
+                raise ValueError(
+                    f"{context} 分頁期間 total_count 變動（expected={total_count}, actual={next_doc.get('total_count')}）"
+                )
+        page_items = next_doc[list_key]
+        if not page_items:
+            break
+        for item in page_items:
+            if isinstance(item, dict):
+                item_id = _api_positive_int(item.get("id"))
+                if item_id is not None:
+                    if item_id in seen_ids:
+                        raise ValueError(f"{context} 分頁出現重複項目 id={item_id}")
+                    seen_ids.add(item_id)
+        items.extend(page_items)
+        if len(items) > total_count:
+            raise ValueError(
+                f"{context} 清單筆數超過 total_count（collected={len(items)}, total_count={total_count}）"
+            )
+    if len(items) != total_count:
+        raise ValueError(f"{context} 清單不完整（collected={len(items)}, total_count={total_count}）")
+    return {"total_count": total_count, list_key: items}
+
+
+def _parse_repo(repo):
+    if not present(repo):
+        raise ValueError("缺少 repo 或 workflow")
+    raw = repo.strip()
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", raw):
+        raise ValueError(f"無效的 repo: {repo}")
+    owner, name = raw.split("/", 1)
+    if owner in (".", "..") or name in (".", ".."):
+        raise ValueError(f"無效的 repo: {repo}")
+    return raw
+
+
+def _is_valid_workflow_filename(filename):
+    if not isinstance(filename, str) or not filename or filename != filename.strip():
+        return False
+    if any(ch in filename for ch in ("/", "\\", "?", "#")) or ".." in filename:
+        return False
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or (ch.isspace() and ch != " ") for ch in filename):
+        return False
+    if not filename.lower().endswith((".yml", ".yaml")):
+        return False
+    stem = filename.rsplit(".", 1)[0]
+    return bool(stem) and bool(stem.strip())
+
+
+def _parse_workflow_identifier(workflow):
+    if isinstance(workflow, bool):
+        raise ValueError(f"無效的 workflow 識別: {workflow}")
+    if isinstance(workflow, int):
+        if workflow <= 0:
+            raise ValueError(f"無效的 workflow 識別: {workflow}")
+        return {"api_ref": str(workflow), "expected_id": workflow, "expected_path": None}
+    if isinstance(workflow, str):
+        if not workflow.strip():
+            raise ValueError("缺少 repo 或 workflow")
+        if workflow != workflow.strip():
+            raise ValueError(f"無效的 workflow 識別: {workflow}")
+        if re.fullmatch(r"[1-9][0-9]*", workflow, re.ASCII):
+            return {"api_ref": workflow, "expected_id": int(workflow), "expected_path": None}
+        prefix = ".github/workflows/"
+        filename = workflow[len(prefix):] if workflow.startswith(prefix) else workflow
+        if not _is_valid_workflow_filename(filename):
+            raise ValueError(f"無效的 workflow 識別: {workflow}")
+        return {
+            "api_ref": quote(filename, safe=""),
+            "expected_id": None,
+            "expected_path": f"{prefix}{filename}",
+        }
+    raise ValueError(f"無效的 workflow 識別: {workflow}")
+
+
+def _resolve_github_workflow(repo, workflow):
+    spec = _parse_workflow_identifier(workflow)
+    doc = _gh_api(f"repos/{repo}/actions/workflows/{spec['api_ref']}")
+    if not isinstance(doc, dict):
+        raise ValueError(f"無法辨識工作流 {workflow}")
+    wf_id = _api_positive_int(doc.get("id"))
+    wf_path = doc.get("path")
+    prefix = ".github/workflows/"
+    if (
+        wf_id is None
+        or not isinstance(wf_path, str)
+        or not wf_path.startswith(prefix)
+        or not _is_valid_workflow_filename(wf_path[len(prefix):])
+    ):
+        raise ValueError(f"工作流 {workflow} 缺少有效的正式識別（id={doc.get('id')}, path={wf_path}）")
+    if spec["expected_id"] is not None and wf_id != spec["expected_id"]:
+        raise ValueError(f"工作流 id 不符指定值（expected={spec['expected_id']}, actual={wf_id}）")
+    if spec["expected_path"] is not None and wf_path != spec["expected_path"]:
+        raise ValueError(f"工作流 path 不符指定值（expected={spec['expected_path']}, actual={wf_path}）")
+    return {"id": wf_id, "path": wf_path, "api_ref": spec["api_ref"]}
+
+
+def _is_full_hex_sha(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-fA-F]{40}", value, re.ASCII))
+
+
+def _is_valid_git_ref_name(ref):
+    """依 git-check-ref-format 規則檢核單一 git ref 名稱格式。"""
+    if not isinstance(ref, str) or not ref or ref == "@":
+        return False
+    if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ref):
+        return False
+    if ".." in ref or "//" in ref or "@{" in ref:
+        return False
+    if any(ch in ref for ch in ("\\", "?", "~", "^", ":", "*", "[")):
+        return False
+    if ref.startswith("/") or ref.endswith("/") or ref.endswith("."):
+        return False
+    segments = ref.split("/")
+    if any(not seg or seg.startswith(".") or seg.endswith(".lock") for seg in segments):
+        return False
+    return True
+
+
+def _extract_valid_branch_or_tag_refs(head_branch):
+    """由 head_branch 推導合法的分支／標籤 ref 集合，依 GitHub 限制排除 40 碼十六進位名稱。"""
+    if not _is_valid_git_ref_name(head_branch):
+        return set()
+    if head_branch.startswith("refs/"):
+        for ref_prefix in ("refs/heads/", "refs/tags/"):
+            if head_branch.startswith(ref_prefix):
+                short_name = head_branch[len(ref_prefix):]
+                if _is_valid_git_ref_name(short_name) and not _is_full_hex_sha(short_name):
+                    return {head_branch}
+        return set()
+    if _is_full_hex_sha(head_branch):
+        return set()
+    return {head_branch, f"refs/heads/{head_branch}", f"refs/tags/{head_branch}"}
+
+
+def _matches_workflow_path(record_path, expected_path, *, head_branch, sha):
+    """核對 run/attempt 的 workflow path，接受精確裸路徑或可核實的 @ref（不採寬鬆前綴比對）。"""
+    if not isinstance(record_path, str):
+        return False
+    if record_path == expected_path:
+        return True
+    prefix = f"{expected_path}@"
+    if not record_path.startswith(prefix):
+        return False
+    ref = record_path[len(prefix):]
+    if _is_full_hex_sha(ref):
+        return (
+            isinstance(sha, str)
+            and bool(re.fullmatch(r"[0-9a-f]{40}", sha, re.ASCII))
+            and ref == sha
+        )
+    if not _is_valid_git_ref_name(ref):
+        return False
+    return ref in _extract_valid_branch_or_tag_refs(head_branch)
+
+
+def _validate_workflow_run_record(
+    record,
+    *,
+    repo,
+    workflow_info,
+    sha,
+    expected_run_id=None,
+    expected_attempt=None,
+    require_completed_success=True,
+    allow_pr=False,
+):
+    if not isinstance(record, dict):
+        raise ValueError("無效的 run 回應")
+    rec_id = _api_positive_int(record.get("id"))
+    if rec_id is None or (expected_run_id is not None and rec_id != expected_run_id):
+        raise ValueError(f"run id 不符（expected={expected_run_id}, actual={record.get('id')}）")
+    rec_attempt = _api_positive_int(record.get("run_attempt"))
+    if rec_attempt is None or (expected_attempt is not None and rec_attempt != expected_attempt):
+        raise ValueError(
+            f"run {rec_id} 的 run_attempt 不符（expected={expected_attempt}, actual={record.get('run_attempt')}）"
+        )
+    repo_obj = record.get("repository")
+    full_name = repo_obj.get("full_name") if isinstance(repo_obj, dict) else None
+    if (
+        not isinstance(full_name, str)
+        or not full_name
+        or full_name != full_name.strip()
+        or full_name.casefold() != repo.casefold()
+    ):
+        raise ValueError(f"run {rec_id} 的來源 repository 不符（expected={repo}, actual={full_name}）")
+    if (
+        _api_positive_int(record.get("workflow_id")) != workflow_info["id"]
+        or not _matches_workflow_path(
+            record.get("path"),
+            workflow_info["path"],
+            head_branch=record.get("head_branch"),
+            sha=sha,
+        )
+    ):
+        raise ValueError(
+            f"run {rec_id} 不屬於指定工作流 {workflow_info['path']}"
+            f"（workflow_id={record.get('workflow_id')}, path={record.get('path')}）"
+        )
+    if record.get("head_sha") != sha:
+        raise ValueError(f"run {rec_id} 的 head_sha 不符 {sha}")
+    event = record.get("event")
+    if not present(event):
+        raise ValueError(f"run {rec_id} 缺少有效的 event")
+    normalized_event = event.strip().casefold()
+    is_pr_event = _is_pr_event(event)
+    if is_pr_event and not allow_pr:
+        raise ValueError(f"run {rec_id} 是 PR 執行，檢出的不是 {sha}。請改用合併後 dev 的 SHA")
+    if not is_pr_event and (
+        event != normalized_event or not re.fullmatch(r"[a-z][a-z0-9_]*", event, re.ASCII)
+    ):
+        raise ValueError(f"run {rec_id} 的 event 格式無效（event={event!r}）")
+    if require_completed_success:
+        if record.get("status") != "completed":
+            raise ValueError(f"run {rec_id} attempt {rec_attempt} 尚未完成（status={record.get('status')}）")
+        if record.get("conclusion") != "success":
+            raise ValueError(
+                f"run {rec_id} attempt {rec_attempt} 未成功完成（conclusion={record.get('conclusion')}）"
+            )
+    return rec_id, rec_attempt
+
+
+def _select_attempt_jobs(jobs_doc, *, run_id, run_attempt, sha):
+    if not isinstance(jobs_doc, dict) or not isinstance(jobs_doc.get("jobs"), list):
+        raise ValueError(f"run {run_id} attempt {run_attempt} 的 jobs 回應無效")
+    jobs = jobs_doc["jobs"]
+    if "total_count" in jobs_doc:
+        total_count = _api_non_negative_int(jobs_doc.get("total_count"))
+        if total_count != len(jobs):
+            raise ValueError(
+                f"run {run_id} attempt {run_attempt} 的 jobs 清單不完整"
+                f"（total_count={jobs_doc.get('total_count')}, actual={len(jobs)}）"
+            )
+    seen_ids = set()
+    for job in jobs:
+        if not isinstance(job, dict):
+            raise ValueError(f"run {run_id} attempt {run_attempt} 工作歸屬不符：job 項目不是物件")
+        job_id = _api_positive_int(job.get("id"))
+        if job_id is None or job_id in seen_ids:
+            raise ValueError(f"run {run_id} attempt {run_attempt} 工作歸屬不符：無效或重複的 job id {job.get('id')}")
+        seen_ids.add(job_id)
+        if _api_positive_int(job.get("run_id")) != run_id:
+            raise ValueError(
+                f"run {run_id} attempt {run_attempt} 工作歸屬不符：job {job_id} run_id={job.get('run_id')}"
+            )
+        if _api_positive_int(job.get("run_attempt")) != run_attempt:
+            raise ValueError(
+                f"run {run_id} attempt {run_attempt} 工作歸屬不符："
+                f"job {job_id} run_attempt={job.get('run_attempt')}"
+            )
+        if job.get("head_sha") != sha:
+            raise ValueError(
+                f"run {run_id} attempt {run_attempt} 工作歸屬不符：job {job_id} head_sha={job.get('head_sha')}"
+            )
+        if not present(job.get("name")):
+            raise ValueError(f"run {run_id} attempt {run_attempt} 工作歸屬不符：job {job_id} 缺少 name")
+
+    def pick_job(name, *, required=True):
+        named = [job for job in jobs if job["name"] == name]
+        if not named:
+            if required:
+                raise ValueError(f"run {run_id} attempt {run_attempt} 找不到 job: {name}")
+            return None
+        if len(named) != 1:
+            raise ValueError(f"run {run_id} attempt {run_attempt} 有多個同名 job: {name}")
+        job = named[0]
+        if job.get("status") != "completed":
+            raise ValueError(
+                f"run {run_id} attempt {run_attempt} 的 job {name} 尚未完成（status={job.get('status')}）"
+            )
+        if job.get("conclusion") == "success":
+            return job
+        if not required and job.get("conclusion") == "skipped":
+            return None
+        raise ValueError(
+            f"run {run_id} attempt {run_attempt} 的 job {name} 未成功完成"
+            f"（status={job.get('status')}, conclusion={job.get('conclusion')}）"
+        )
+
+    unit_job = pick_job("validate", required=True)
+    db_job = pick_job("db-repository-tests", required=True)
+    migration_job = pick_job("db-migration-lifecycle", required=False)
+    selected_ids = [job["id"] for job in (unit_job, db_job, migration_job) if job is not None]
+    if len(selected_ids) != len(set(selected_ids)):
+        raise ValueError(f"run {run_id} attempt {run_attempt} 選取的 job id 重複")
+    return unit_job, db_job, migration_job
+
+
 def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
     """唯讀取得指定完整 SHA 的 GitHub Actions 原始日誌。
 
+    自動與明示選取均先核實指定 workflow 的正式識別，再查證指定 attempt 的來源、
+    完整 SHA、事件、完成狀態、結論及全部 jobs 歸屬；所有驗證通過後才下載日誌。
     PR 執行沒有直接檢出 head_sha，不能當成該 SHA 的結果，因此不採用。"""
-    if not re.fullmatch("[0-9a-f]{40}", sha):
+    if not isinstance(sha, str) or not re.fullmatch("[0-9a-f]{40}", sha):
         raise ValueError("需完整候選 SHA")
-    if not present(repo) or not present(workflow):
-        raise ValueError("缺少 repo 或 workflow")
-    repo = repo.strip()
-    workflow = workflow.strip()
+    repo = _parse_repo(repo)
+    _parse_workflow_identifier(workflow)
+    explicit_run_id = None
+    if run_id is not None:
+        explicit_run_id = _positive_int(run_id)
+        if explicit_run_id is None:
+            raise ValueError("無效的 run_id")
+    explicit_attempt = None
+    if run_attempt is not None:
+        explicit_attempt = _positive_int(run_attempt)
+        if explicit_attempt is None:
+            raise ValueError("無效的 run_attempt")
 
-    if run_id is None:
-        runs_doc = _gh_api(f"repos/{repo}/actions/workflows/{workflow}/runs?head_sha={sha}&per_page=20")
-        candidates = [
-            run for run in runs_doc.get("workflow_runs", [])
-            if run.get("head_sha") == sha
-            and run.get("status") == "completed"
-            and run.get("conclusion") == "success"
-        ]
+    workflow_info = _resolve_github_workflow(repo, workflow)
+
+    attempt_validated = False
+    if explicit_run_id is None:
+        runs_doc = _fetch_paginated_github_items(
+            f"repos/{repo}/actions/workflows/{workflow_info['id']}/runs?head_sha={sha}",
+            list_key="workflow_runs",
+            context=f"workflow {workflow} runs",
+        )
+        candidates = []
+        for run in runs_doc["workflow_runs"]:
+            try:
+                _validate_workflow_run_record(
+                    run,
+                    repo=repo,
+                    workflow_info=workflow_info,
+                    sha=sha,
+                    require_completed_success=(explicit_attempt is None),
+                    allow_pr=True,
+                )
+            except ValueError:
+                continue
+            candidates.append(run)
         if not candidates:
             raise ValueError(f"找不到 {sha} 成功完成的 {workflow} run")
-        candidates = [run for run in candidates if run.get("event") not in PR_EVENTS]
+        candidates = [run for run in candidates if not _is_pr_event(run.get("event"))]
         if not candidates:
             raise ValueError(f"{sha} 只有 PR 執行，檢出的不是這個 SHA。請改用合併後 dev 的 SHA")
         candidates.sort(
             key=lambda run: (
                 run.get("event") == "push" and run.get("head_branch") == "dev",
                 run.get("event") == "push",
-                run.get("created_at") or "",
+                run.get("created_at") if isinstance(run.get("created_at"), str) else "",
                 run.get("id") or 0,
             ),
             reverse=True,
         )
-        info = candidates[0]
-        run_id = str(info["id"])
+        if explicit_attempt is None:
+            selected = candidates[0]
+            target_run_id = selected["id"]
+            target_attempt = selected["run_attempt"]
+        else:
+            target_run_id = None
+            target_attempt = None
+            first_attempt_error = None
+            for cand in candidates:
+                cand_id = cand["id"]
+                try:
+                    cand_attempt_info = _gh_api(
+                        f"repos/{repo}/actions/runs/{cand_id}/attempts/{explicit_attempt}"
+                    )
+                    _validate_workflow_run_record(
+                        cand_attempt_info,
+                        repo=repo,
+                        workflow_info=workflow_info,
+                        sha=sha,
+                        expected_run_id=cand_id,
+                        expected_attempt=explicit_attempt,
+                        require_completed_success=True,
+                        allow_pr=False,
+                    )
+                except ValueError as exc:
+                    if first_attempt_error is None:
+                        first_attempt_error = exc
+                    continue
+                target_run_id = cand_id
+                target_attempt = explicit_attempt
+                attempt_validated = True
+                break
+            if not attempt_validated:
+                raise first_attempt_error
+    elif explicit_attempt is None:
+        run_info = _gh_api(f"repos/{repo}/actions/runs/{explicit_run_id}")
+        target_run_id, target_attempt = _validate_workflow_run_record(
+            run_info,
+            repo=repo,
+            workflow_info=workflow_info,
+            sha=sha,
+            expected_run_id=explicit_run_id,
+            require_completed_success=True,
+            allow_pr=False,
+        )
     else:
-        norm_run_id = normalize_binding_field("run_id", str(run_id))
-        if norm_run_id is None:
-            raise ValueError("無效的 run_id")
-        run_id = norm_run_id
-        info = _gh_api(f"repos/{repo}/actions/runs/{run_id}")
-        if info.get("head_sha") != sha:
-            raise ValueError(f"run {run_id} 的 head_sha 不符 {sha}")
-        if info.get("event") in PR_EVENTS:
-            raise ValueError(f"run {run_id} 是 PR 執行，檢出的不是 {sha}。請改用合併後 dev 的 SHA")
-        if info.get("conclusion") != "success":
-            raise ValueError(f"run {run_id} 尚未成功完成（conclusion={info.get('conclusion')}）")
+        target_run_id, target_attempt = explicit_run_id, explicit_attempt
 
-    if run_attempt is None:
-        attempt = normalize_binding_field("run_attempt", info.get("run_attempt"))
-    else:
-        attempt = normalize_binding_field("run_attempt", run_attempt)
-    if attempt is None:
-        raise ValueError("無效的 run_attempt")
+    if not attempt_validated:
+        attempt_info = _gh_api(f"repos/{repo}/actions/runs/{target_run_id}/attempts/{target_attempt}")
+        _validate_workflow_run_record(
+            attempt_info,
+            repo=repo,
+            workflow_info=workflow_info,
+            sha=sha,
+            expected_run_id=target_run_id,
+            expected_attempt=target_attempt,
+            require_completed_success=True,
+            allow_pr=False,
+        )
 
-    jobs_doc = _gh_api(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs?per_page=100")
-    jobs = jobs_doc.get("jobs", [])
-
-    def pick_job(name, *, required=True):
-        matched = [job for job in jobs if job.get("name") == name and job.get("conclusion") == "success"]
-        if not matched:
-            if required:
-                raise ValueError(f"run {run_id} attempt {attempt} 找不到成功的 job: {name}")
-            return None
-        if len(matched) != 1:
-            raise ValueError(f"run {run_id} attempt {attempt} 有多個成功的 job: {name}")
-        return matched[0]
-
-    unit_job = pick_job("validate", required=True)
-    db_job = pick_job("db-repository-tests", required=True)
-    migration_job = pick_job("db-migration-lifecycle", required=False)
+    jobs_doc = _fetch_paginated_github_items(
+        f"repos/{repo}/actions/runs/{target_run_id}/attempts/{target_attempt}/jobs",
+        list_key="jobs",
+        context=f"run {target_run_id} attempt {target_attempt} jobs",
+    )
+    unit_job, db_job, migration_job = _select_attempt_jobs(
+        jobs_doc,
+        run_id=target_run_id,
+        run_attempt=target_attempt,
+        sha=sha,
+    )
 
     unit_raw = _gh_api(f"repos/{repo}/actions/jobs/{unit_job['id']}/logs", raw=True)
     db_raw = _gh_api(f"repos/{repo}/actions/jobs/{db_job['id']}/logs", raw=True)
@@ -694,8 +1114,8 @@ def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
         if migration_job is not None else None
     )
     return {
-        "run_id": run_id,
-        "run_attempt": int(attempt),
+        "run_id": str(target_run_id),
+        "run_attempt": target_attempt,
         "unit_job": str(unit_job["id"]),
         "unit_raw": unit_raw,
         "db_job": str(db_job["id"]),
