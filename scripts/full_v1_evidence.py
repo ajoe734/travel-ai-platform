@@ -47,6 +47,7 @@ import subprocess
 import sys
 from collections import Counter, defaultdict
 from pathlib import Path
+from urllib.parse import quote
 
 ROOT = Path(__file__).resolve().parents[1]
 MATRIX = ROOT / "docs/architecture/travel-ai-operating-heart/14-full-v1-acceptance.md"
@@ -724,11 +725,16 @@ def _parse_repo(repo):
 
 
 def _is_valid_workflow_filename(filename):
-    if not filename or any(ch in filename for ch in ("/", "\\", "?", "#")):
+    if not isinstance(filename, str) or not filename or filename != filename.strip():
         return False
-    if any(ch.isspace() for ch in filename) or ".." in filename:
+    if any(ch in filename for ch in ("/", "\\", "?", "#")) or ".." in filename:
         return False
-    return filename.lower().endswith((".yml", ".yaml"))
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F or (ch.isspace() and ch != " ") for ch in filename):
+        return False
+    if not filename.lower().endswith((".yml", ".yaml")):
+        return False
+    stem = filename.rsplit(".", 1)[0]
+    return bool(stem) and bool(stem.strip())
 
 
 def _parse_workflow_identifier(workflow):
@@ -739,16 +745,21 @@ def _parse_workflow_identifier(workflow):
             raise ValueError(f"無效的 workflow 識別: {workflow}")
         return {"api_ref": str(workflow), "expected_id": workflow, "expected_path": None}
     if isinstance(workflow, str):
-        raw = workflow.strip()
-        if not raw:
+        if not workflow.strip():
             raise ValueError("缺少 repo 或 workflow")
-        if re.fullmatch(r"[1-9][0-9]*", raw, re.ASCII):
-            return {"api_ref": raw, "expected_id": int(raw), "expected_path": None}
+        if workflow != workflow.strip():
+            raise ValueError(f"無效的 workflow 識別: {workflow}")
+        if re.fullmatch(r"[1-9][0-9]*", workflow, re.ASCII):
+            return {"api_ref": workflow, "expected_id": int(workflow), "expected_path": None}
         prefix = ".github/workflows/"
-        filename = raw[len(prefix):] if raw.startswith(prefix) else raw
+        filename = workflow[len(prefix):] if workflow.startswith(prefix) else workflow
         if not _is_valid_workflow_filename(filename):
             raise ValueError(f"無效的 workflow 識別: {workflow}")
-        return {"api_ref": filename, "expected_id": None, "expected_path": f"{prefix}{filename}"}
+        return {
+            "api_ref": quote(filename, safe=""),
+            "expected_id": None,
+            "expected_path": f"{prefix}{filename}",
+        }
     raise ValueError(f"無效的 workflow 識別: {workflow}")
 
 
@@ -774,20 +785,42 @@ def _resolve_github_workflow(repo, workflow):
     return {"id": wf_id, "path": wf_path, "api_ref": spec["api_ref"]}
 
 
+def _is_full_hex_sha(value):
+    return isinstance(value, str) and bool(re.fullmatch(r"[0-9a-fA-F]{40}", value, re.ASCII))
+
+
 def _is_valid_git_ref_name(ref):
-    """檢核單一 git ref 名稱格式，避免空白、控制字元或無效路徑片段。"""
-    if not isinstance(ref, str) or not ref or ref != ref.strip():
+    """依 git-check-ref-format 規則檢核單一 git ref 名稱格式。"""
+    if not isinstance(ref, str) or not ref or ref == "@":
         return False
     if any(ch.isspace() or ord(ch) < 0x20 or ord(ch) == 0x7F for ch in ref):
         return False
-    if ".." in ref or "//" in ref or any(ch in ref for ch in ("@", "\\", "?", "#", "~", "^", ":", "*", "[")):
+    if ".." in ref or "//" in ref or "@{" in ref:
         return False
-    if ref.startswith("/") or ref.endswith("/"):
+    if any(ch in ref for ch in ("\\", "?", "~", "^", ":", "*", "[")):
+        return False
+    if ref.startswith("/") or ref.endswith("/") or ref.endswith("."):
         return False
     segments = ref.split("/")
-    if any(seg in ("", ".", "..") for seg in segments):
+    if any(not seg or seg.startswith(".") or seg.endswith(".lock") for seg in segments):
         return False
     return True
+
+
+def _extract_valid_branch_or_tag_refs(head_branch):
+    """由 head_branch 推導合法的分支／標籤 ref 集合，依 GitHub 限制排除 40 碼十六進位名稱。"""
+    if not _is_valid_git_ref_name(head_branch):
+        return set()
+    if head_branch.startswith("refs/"):
+        for ref_prefix in ("refs/heads/", "refs/tags/"):
+            if head_branch.startswith(ref_prefix):
+                short_name = head_branch[len(ref_prefix):]
+                if _is_valid_git_ref_name(short_name) and not _is_full_hex_sha(short_name):
+                    return {head_branch}
+        return set()
+    if _is_full_hex_sha(head_branch):
+        return set()
+    return {head_branch, f"refs/heads/{head_branch}", f"refs/tags/{head_branch}"}
 
 
 def _matches_workflow_path(record_path, expected_path, *, head_branch, sha):
@@ -800,20 +833,15 @@ def _matches_workflow_path(record_path, expected_path, *, head_branch, sha):
     if not record_path.startswith(prefix):
         return False
     ref = record_path[len(prefix):]
+    if _is_full_hex_sha(ref):
+        return (
+            isinstance(sha, str)
+            and bool(re.fullmatch(r"[0-9a-f]{40}", sha, re.ASCII))
+            and ref == sha
+        )
     if not _is_valid_git_ref_name(ref):
         return False
-    allowed_refs = set()
-    if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha):
-        allowed_refs.add(sha)
-    if _is_valid_git_ref_name(head_branch):
-        if head_branch.startswith("refs/"):
-            if head_branch.startswith(("refs/heads/", "refs/tags/")) and len(head_branch.split("/", 2)[2]) > 0:
-                allowed_refs.add(head_branch)
-        else:
-            allowed_refs.add(head_branch)
-            allowed_refs.add(f"refs/heads/{head_branch}")
-            allowed_refs.add(f"refs/tags/{head_branch}")
-    return ref in allowed_refs
+    return ref in _extract_valid_branch_or_tag_refs(head_branch)
 
 
 def _validate_workflow_run_record(

@@ -11,7 +11,7 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, unquote
 
 import pytest
 
@@ -782,9 +782,14 @@ def _github(
     logs_by_job = logs_by_job or {}
 
     def resolve_workflow(ref):
+        if any(ch.isspace() for ch in ref):
+            raise ValueError(f"400 unencoded whitespace in workflow ref: {ref!r}")
+        decoded_ref = unquote(ref)
+        if "/" in decoded_ref or "\\" in decoded_ref:
+            raise ValueError(f"400 invalid path separator in workflow ref: {ref!r}")
         for wf in workflows:
             filename = wf["path"].rsplit("/", 1)[-1]
-            if ref in (str(wf["id"]), filename):
+            if decoded_ref in (str(wf["id"]), filename):
                 return wf
         raise ValueError(f"404 workflow not found: {ref}")
 
@@ -1153,6 +1158,17 @@ def test_fetch_accepts_legal_workflow_identifiers(monkeypatch, wf_ref, options):
         {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": "5", "run_attempt": "0"},
         {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": "5", "run_attempt": "01"},
         {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": "5", "run_attempt": False},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": " Release CI.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "Release CI.yml "},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": ".github/workflows/ Release CI.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "Release\tCI.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "Release\nCI.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": ".yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": ".github/workflows/../Release CI.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": ".github/workflows/sub/Release CI.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "Release CI.yml?x=1"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "Release CI.yml#frag"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "..%2fRelease CI.yml"},
     ],
 )
 def test_fetch_rejects_invalid_identifiers_without_api_calls(monkeypatch, kwargs):
@@ -1728,6 +1744,10 @@ def test_collect_cli_from_github_other_workflow_rejects_pr_review_events(
         ("main", f"{VALIDATION_WORKFLOW_PATH}@main"),
         ("dev", f"{VALIDATION_WORKFLOW_PATH}@dev"),
         ("release/v1.0", f"{VALIDATION_WORKFLOW_PATH}@release/v1.0"),
+        ("release/pkg@1.2.3", f"{VALIDATION_WORKFLOW_PATH}@release/pkg@1.2.3"),
+        ("release/pkg@1.2.3", f"{VALIDATION_WORKFLOW_PATH}@refs/heads/release/pkg@1.2.3"),
+        ("fix/#674", f"{VALIDATION_WORKFLOW_PATH}@fix/#674"),
+        ("fix/#674", f"{VALIDATION_WORKFLOW_PATH}@refs/heads/fix/#674"),
         ("main", f"{VALIDATION_WORKFLOW_PATH}@refs/heads/main"),
         ("v1.0.0", f"{VALIDATION_WORKFLOW_PATH}@refs/tags/v1.0.0"),
         ("main", f"{VALIDATION_WORKFLOW_PATH}@{SYNTHETIC_SHA}"),
@@ -1738,6 +1758,10 @@ def test_collect_cli_from_github_other_workflow_rejects_pr_review_events(
         "at_main",
         "at_dev",
         "at_release_branch",
+        "at_release_pkg_at_ver",
+        "at_refs_heads_release_pkg_at_ver",
+        "at_fix_hash_674",
+        "at_refs_heads_fix_hash_674",
         "at_refs_heads_main",
         "at_refs_tags_v1_0_0",
         "at_full_sha_with_branch",
@@ -1780,6 +1804,16 @@ def test_fetch_accepts_verifiable_workflow_path_refs(monkeypatch, target, head_b
         ("main", f"{VALIDATION_WORKFLOW_PATH}@refs/heads/dev"),
         ("main", f"{VALIDATION_WORKFLOW_PATH}@MAIN"),
         ("main", f"{VALIDATION_WORKFLOW_PATH}@{OTHER_SHA}"),
+        (OTHER_SHA, f"{VALIDATION_WORKFLOW_PATH}@{OTHER_SHA}"),
+        (OTHER_SHA.upper(), f"{VALIDATION_WORKFLOW_PATH}@{OTHER_SHA.upper()}"),
+        (OTHER_SHA, f"{VALIDATION_WORKFLOW_PATH}@refs/heads/{OTHER_SHA}"),
+        (f"refs/heads/{OTHER_SHA}", f"{VALIDATION_WORKFLOW_PATH}@refs/heads/{OTHER_SHA}"),
+        (f"refs/tags/{OTHER_SHA}", f"{VALIDATION_WORKFLOW_PATH}@refs/tags/{OTHER_SHA}"),
+        ("release/v1.lock", f"{VALIDATION_WORKFLOW_PATH}@release/v1.lock"),
+        ("release/.hidden", f"{VALIDATION_WORKFLOW_PATH}@release/.hidden"),
+        ("branch.", f"{VALIDATION_WORKFLOW_PATH}@branch."),
+        ("a@{1}", f"{VALIDATION_WORKFLOW_PATH}@a@{1}"),
+        ("@", f"{VALIDATION_WORKFLOW_PATH}@@"),
         ("refs/pull/1/merge", f"{VALIDATION_WORKFLOW_PATH}@refs/pull/1/merge"),
         ("main", f"{VALIDATION_WORKFLOW_PATH}@main "),
         ("main", f"{VALIDATION_WORKFLOW_PATH}@ main"),
@@ -1798,6 +1832,16 @@ def test_fetch_accepts_verifiable_workflow_path_refs(monkeypatch, target, head_b
         "wrong_refs_heads_ref",
         "case_mismatch_ref",
         "wrong_sha_ref",
+        "other_sha_as_branch",
+        "other_sha_upper_as_branch",
+        "other_sha_as_refs_heads_from_short",
+        "other_sha_refs_heads_both",
+        "other_sha_refs_tags_both",
+        "lock_suffix_ref",
+        "hidden_segment_ref",
+        "trailing_dot_ref",
+        "reflog_at_brace_ref",
+        "single_at_ref",
         "pr_merge_ref",
         "trailing_space_ref",
         "leading_space_ref",
@@ -1834,18 +1878,29 @@ def test_fetch_rejects_invalid_or_unverifiable_workflow_path_refs(
 
 
 @pytest.mark.parametrize(
+    "branch_name,ref_suffix",
+    [
+        ("main", "@main"),
+        ("release/pkg@1.2.3", "@release/pkg@1.2.3"),
+        ("fix/#674", "@fix/#674"),
+        ("main", "TARGET_SHA"),
+    ],
+    ids=["main", "release_pkg_at_ver", "fix_hash_674", "candidate_sha"],
+)
+@pytest.mark.parametrize(
     "selector_args",
     [["--run-id", "5", "--run-attempt", "1"], []],
     ids=["explicit_5_1", "auto"],
 )
 def test_collect_cli_from_github_with_workflow_path_ref_builds_72_row_receipts(
-    monkeypatch, tmp_path, capsys, selector_args
+    monkeypatch, tmp_path, capsys, branch_name, ref_suffix, selector_args
 ):
     template_rows, unit_cases, db_cases = _template_and_scenarios()
     repo, template_path, _, target_sha = _make_template_git_repo(tmp_path, template_rows)
     unit_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in unit_cases])
     db_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in db_cases])
-    run = _run(5, "push", "main", head_sha=target_sha, path=f"{VALIDATION_WORKFLOW_PATH}@main")
+    actual_suffix = f"@{target_sha}" if ref_suffix == "TARGET_SHA" else ref_suffix
+    run = _run(5, "push", branch_name, head_sha=target_sha, path=f"{VALIDATION_WORKFLOW_PATH}{actual_suffix}")
     jobs = [
         _job(50, "validate", run_id=5, run_attempt=1, head_sha=target_sha),
         _job(51, "db-repository-tests", run_id=5, run_attempt=1, head_sha=target_sha),
@@ -1890,3 +1945,239 @@ def test_collect_cli_from_github_with_workflow_path_ref_builds_72_row_receipts(
     assert report["counts"] == summary["audit_counts"]
     assert report["errors"] == []
     assert [gap["id"] for gap in report["gaps"]] == ["V1-AT-047", "V1-AT-059", "V1-AT-060"]
+
+
+@pytest.mark.parametrize("target", ["both", "attempt_only"], ids=["both", "attempt_only"])
+@pytest.mark.parametrize(
+    "bad_ref",
+    [OTHER_SHA, "release/v1.lock", "release/.hidden", "branch."],
+    ids=["other_sha_both", "lock_suffix", "hidden_segment", "trailing_dot"],
+)
+@pytest.mark.parametrize(
+    "selector_args",
+    [[], ["--run-id", "5", "--run-attempt", "1"]],
+    ids=["auto", "explicit_5_1"],
+)
+def test_collect_cli_from_github_rejects_invalid_workflow_path_refs(
+    monkeypatch, tmp_path, capsys, target, bad_ref, selector_args
+):
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
+    repo, template_path, _, target_sha = _make_template_git_repo(tmp_path, template_rows)
+    unit_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in unit_cases])
+    db_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in db_cases])
+    bare_run = _run(5, "push", bad_ref, head_sha=target_sha, path=VALIDATION_WORKFLOW_PATH)
+    bad_run = _run(5, "push", bad_ref, head_sha=target_sha, path=f"{VALIDATION_WORKFLOW_PATH}@{bad_ref}")
+    runs = [bad_run] if target == "both" else [bare_run]
+    jobs = [
+        _job(50, "validate", run_id=5, run_attempt=1, head_sha=target_sha),
+        _job(51, "db-repository-tests", run_id=5, run_attempt=1, head_sha=target_sha),
+    ]
+    calls = _github(
+        monkeypatch,
+        runs,
+        {5: target_sha},
+        attempts={(5, 1): bad_run},
+        workflow_runs=runs,
+        jobs_by_attempt={(5, 1): jobs},
+        logs_by_job={50: unit_raw, 51: db_raw},
+    )
+    out_dir = tmp_path / "out"
+    with pytest.raises(SystemExit) as excinfo:
+        evidence.collect_main([
+            "--sha", target_sha,
+            "--template", str(template_path),
+            "--repo-root", str(repo),
+            "--from-github",
+            "--workflow", str(VALIDATION_WORKFLOW_ID),
+            *selector_args,
+            "--output-dir", str(out_dir),
+        ])
+    assert excinfo.value.code == 2
+    stderr = capsys.readouterr().err
+    assert ("不屬於指定工作流" in stderr) or ("找不到" in stderr)
+    assert calls["log_downloads"] == []
+    assert not out_dir.exists()
+
+
+@pytest.mark.parametrize(
+    "wf_ref",
+    ["1001", 1001, "Release CI.yml", ".github/workflows/Release CI.yml"],
+    ids=["id_str", "id_int", "filename", "full_path"],
+)
+@pytest.mark.parametrize(
+    "path_kind",
+    ["bare", "at_dev", "at_sha"],
+)
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"run_attempt": "1"}, {"run_id": "5"}, {"run_id": "5", "run_attempt": "1"}],
+    ids=["auto", "auto_run_attempt", "explicit_run", "explicit_run_attempt"],
+)
+def test_fetch_accepts_workflow_filename_with_internal_spaces(monkeypatch, wf_ref, path_kind, options):
+    wf = {"id": VALIDATION_WORKFLOW_ID, "path": ".github/workflows/Release CI.yml"}
+    if path_kind == "bare":
+        run_path = wf["path"]
+    elif path_kind == "at_dev":
+        run_path = f"{wf['path']}@dev"
+    else:
+        run_path = f"{wf['path']}@{SYNTHETIC_SHA}"
+    run = _run(5, "push", "dev", path=run_path)
+    calls = _github(monkeypatch, [run], {5: SYNTHETIC_SHA}, workflows=[wf], workflow_runs=[run])
+    fetched = evidence.fetch_github_ci_logs(
+        sha=SYNTHETIC_SHA, repo=evidence.DEFAULT_REPO, workflow=wf_ref, **options
+    )
+    assert fetched["run_id"] == "5"
+    assert fetched["run_attempt"] == 1
+    assert calls["log_downloads"] == [50, 51]
+    assert not any(" " in ep for ep in calls["endpoints"])
+    if isinstance(wf_ref, str) and not wf_ref.isdigit():
+        assert any(ep.endswith("/actions/workflows/Release%20CI.yml") for ep in calls["endpoints"])
+
+
+@pytest.mark.parametrize(
+    "wf_ref,api_path,run_path",
+    [
+        ("1001", ".github/workflows/Release-CI.yml", ".github/workflows/Release CI.yml"),
+        ("Release CI.yml", ".github/workflows/Release-CI.yml", ".github/workflows/Release-CI.yml"),
+        ("1001", ".github/workflows/../Release CI.yml", ".github/workflows/../Release CI.yml"),
+        ("1001", ".github/workflows/sub/Release CI.yml", ".github/workflows/sub/Release CI.yml"),
+        ("1001", ".github/workflows/ Release CI.yml", ".github/workflows/ Release CI.yml"),
+        ("1001", ".github/workflows/Release CI.yml", ".github/workflows/Release-CI.yml"),
+        ("Release%20CI.yml", ".github/workflows/Release CI.yml", ".github/workflows/Release CI.yml"),
+    ],
+    ids=[
+        "id_run_path_mismatch",
+        "filename_api_returns_other_file",
+        "api_returns_parent_traversal",
+        "api_returns_subdir_path",
+        "api_returns_leading_space",
+        "run_path_other_file",
+        "pre_encoded_filename_double_encoded",
+    ],
+)
+def test_fetch_rejects_spaced_workflow_mismatches_and_traversal_responses(
+    monkeypatch, wf_ref, api_path, run_path
+):
+    wf = {"id": VALIDATION_WORKFLOW_ID, "path": api_path}
+    run = _run(5, "push", "dev", path=run_path)
+    calls = _github(monkeypatch, [run], {5: SYNTHETIC_SHA}, workflows=[wf], workflow_runs=[run])
+    with pytest.raises(ValueError):
+        evidence.fetch_github_ci_logs(
+            sha=SYNTHETIC_SHA,
+            repo=evidence.DEFAULT_REPO,
+            workflow=wf_ref,
+            run_id="5",
+            run_attempt="1",
+        )
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize(
+    "wf_arg",
+    ["1001", "Release CI.yml", ".github/workflows/Release CI.yml"],
+    ids=["id_str", "filename", "full_path"],
+)
+@pytest.mark.parametrize(
+    "selector_args",
+    [[], ["--run-id", "5", "--run-attempt", "1"]],
+    ids=["auto", "explicit_5_1"],
+)
+def test_collect_cli_from_github_workflow_with_internal_space_builds_72_row_receipts(
+    monkeypatch, tmp_path, capsys, wf_arg, selector_args
+):
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
+    repo, template_path, _, target_sha = _make_template_git_repo(tmp_path, template_rows)
+    unit_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in unit_cases])
+    db_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in db_cases])
+    wf = {"id": VALIDATION_WORKFLOW_ID, "path": ".github/workflows/Release CI.yml"}
+    run = _run(5, "push", "dev", head_sha=target_sha, path=wf["path"])
+    jobs = [
+        _job(50, "validate", run_id=5, run_attempt=1, head_sha=target_sha),
+        _job(51, "db-repository-tests", run_id=5, run_attempt=1, head_sha=target_sha),
+    ]
+    calls = _github(
+        monkeypatch,
+        [run],
+        {5: target_sha},
+        workflows=[wf],
+        workflow_runs=[run],
+        jobs_by_attempt={(5, 1): jobs},
+        logs_by_job={50: unit_raw, 51: db_raw},
+    )
+    out_dir = tmp_path / "out"
+    code = evidence.collect_main([
+        "--sha", target_sha,
+        "--template", str(template_path),
+        "--repo-root", str(repo),
+        "--from-github",
+        "--workflow", wf_arg,
+        *selector_args,
+        "--output-dir", str(out_dir),
+    ])
+    assert code == 1
+    assert calls["log_downloads"] == [50, 51]
+    assert not any(" " in ep for ep in calls["endpoints"])
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["run_id"] == "5"
+    assert summary["run_attempt"] == 1
+    assert summary["audit_counts"] == {
+        "passed": 69, "failed": 0, "skipped": 0, "not_run": 0, "external_pending": 3,
+    }
+    assert summary["audit_gap_ids"] == ["V1-AT-047", "V1-AT-059", "V1-AT-060"]
+    assert summary["audit_error_count"] == 0
+    assert summary["scenario_cases_checked"] == 32
+    assert summary["scenario_failures"] == []
+
+    audit_proc = _run_audit(target_sha, out_dir / "rows.json")
+    assert audit_proc.returncode == 1, audit_proc.stderr
+    report = json.loads(audit_proc.stdout)
+    assert report["complete"] is False
+    assert report["counts"] == summary["audit_counts"]
+    assert report["errors"] == []
+
+
+@pytest.mark.parametrize(
+    "api_path,run_path",
+    [
+        (".github/workflows/Release CI.yml", ".github/workflows/Release-CI.yml"),
+        (".github/workflows/../Release CI.yml", ".github/workflows/../Release CI.yml"),
+    ],
+    ids=["wrong_run_file", "traversal_api_path"],
+)
+def test_collect_cli_from_github_rejects_spaced_workflow_mismatch_and_traversal(
+    monkeypatch, tmp_path, capsys, api_path, run_path
+):
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
+    repo, template_path, _, target_sha = _make_template_git_repo(tmp_path, template_rows)
+    unit_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in unit_cases])
+    db_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in db_cases])
+    wf = {"id": VALIDATION_WORKFLOW_ID, "path": api_path}
+    run = _run(5, "push", "dev", head_sha=target_sha, path=run_path)
+    jobs = [
+        _job(50, "validate", run_id=5, run_attempt=1, head_sha=target_sha),
+        _job(51, "db-repository-tests", run_id=5, run_attempt=1, head_sha=target_sha),
+    ]
+    calls = _github(
+        monkeypatch,
+        [run],
+        {5: target_sha},
+        workflows=[wf],
+        workflow_runs=[run],
+        jobs_by_attempt={(5, 1): jobs},
+        logs_by_job={50: unit_raw, 51: db_raw},
+    )
+    out_dir = tmp_path / "out"
+    with pytest.raises(SystemExit) as excinfo:
+        evidence.collect_main([
+            "--sha", target_sha,
+            "--template", str(template_path),
+            "--repo-root", str(repo),
+            "--from-github",
+            "--workflow", "1001",
+            "--run-id", "5",
+            "--run-attempt", "1",
+            "--output-dir", str(out_dir),
+        ])
+    assert excinfo.value.code == 2
+    assert calls["log_downloads"] == []
+    assert not out_dir.exists()
