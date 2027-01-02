@@ -457,9 +457,70 @@ jobs:
                 if (hits !== 1) errs.push(`${key} 出現次數不符：預期 1，實際 ${hits}`);
               }
               const targetKey = `${project} ${failId}`;
-              const injectedMarker = `負測注入前段失敗：${failId}`;
+              const expectedInjectedMessage = `Error: 負測注入前段失敗：${failId}`;
+              const stripAnsi = s => s.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "");
+              const splitLines = s => s.replace(/\r\n/g, "\n").split("\n");
+              const isStackFrameLine = line => /^\s+at\s+\S/.test(line);
+              const isSnippetFrameLine = line => /^(?:>\s*\d+|\s+\d*|\d+)\s*\|/.test(line);
               const fmtErr = e => (typeof e?.message === "string" ? e.message : (e?.value !== undefined ? String(e.value) : JSON.stringify(e)));
-              const hasInjected = e => typeof e?.message === "string" && e.message.includes(injectedMarker);
+              const isExpectedRawError = e => {
+                if (!e || typeof e !== "object" || Array.isArray(e)) return false;
+                if (e.value !== undefined || e.cause != null) return false;
+                if (typeof e.message !== "string" || e.message !== expectedInjectedMessage) return false;
+                if (e.stack !== undefined) {
+                  if (typeof e.stack !== "string") return false;
+                  const lines = splitLines(stripAnsi(e.stack));
+                  if (lines[0] !== expectedInjectedMessage || !lines.slice(1).every(isStackFrameLine)) return false;
+                }
+                if (e.snippet !== undefined && typeof e.snippet !== "string") return false;
+                return true;
+              };
+              const expectedFormattedFromRaw = raw => {
+                const parts = [expectedInjectedMessage];
+                if (raw.stack || raw.location) {
+                  if (typeof raw.snippet === "string" && raw.snippet.length > 0) {
+                    parts.push("", stripAnsi(raw.snippet).replace(/\r\n/g, "\n"));
+                  }
+                  if (typeof raw.stack === "string") {
+                    const stackFrames = splitLines(stripAnsi(raw.stack)).slice(1);
+                    if (stackFrames.length > 0) parts.push(stackFrames.join("\n"));
+                  }
+                }
+                return parts.join("\n");
+              };
+              const isAllowedFormattedTail = tailLines => {
+                let i = 0;
+                if (tailLines[i] === "") {
+                  i += 1;
+                  if (i < tailLines.length && /^\s+at\s+.+:\d+(?::\d+)?$/.test(tailLines[i]) && tailLines[i + 1] === "") {
+                    i += 2;
+                  }
+                  const frameStart = i;
+                  while (i < tailLines.length && isSnippetFrameLine(tailLines[i])) i += 1;
+                  if (i === frameStart) return false;
+                }
+                while (i < tailLines.length && isStackFrameLine(tailLines[i])) i += 1;
+                return i === tailLines.length;
+              };
+              const isExpectedFormattedError = e => {
+                if (!e || typeof e !== "object" || Array.isArray(e)) return false;
+                if (e.value !== undefined || e.cause != null) return false;
+                if (typeof e.message !== "string") return false;
+                const lines = splitLines(stripAnsi(e.message));
+                return lines[0] === expectedInjectedMessage && isAllowedFormattedTail(lines.slice(1));
+              };
+              const matchesRawAndFormatted = (raw, formatted) => {
+                if (raw.location && formatted.location) {
+                  if (raw.location.file !== formatted.location.file
+                    || raw.location.line !== formatted.location.line
+                    || raw.location.column !== formatted.location.column) {
+                    return false;
+                  }
+                }
+                const hasRawDetails = typeof raw.stack === "string" || (Boolean(raw.location) && typeof raw.snippet === "string" && raw.snippet.length > 0);
+                if (!hasRawDetails) return true;
+                return stripAnsi(formatted.message).replace(/\r\n/g, "\n") === expectedFormattedFromRaw(raw);
+              };
               for (const item of seen) {
                 if (!expectedSet.has(item.key)) {
                   errs.push(`出現非預期項目：${item.key}`);
@@ -471,19 +532,20 @@ jobs:
                   }
                   if (item.results.length >= 1) {
                     const r = item.results[0];
-                    if (!r.error || typeof r.error !== "object") {
+                    const rawOk = isExpectedRawError(r.error);
+                    if (!r.error || typeof r.error !== "object" || Array.isArray(r.error)) {
                       errs.push(`${item.key} 缺少首錯 results[0].error`);
-                    } else if (!hasInjected(r.error)) {
+                    } else if (!rawOk) {
                       errs.push(`${item.key} 首錯 results[0].error 非注入失敗原因：${fmtErr(r.error)}`);
                     }
                     if (!Array.isArray(r.errors)) {
                       errs.push(`${item.key} results[0].errors 非陣列（${typeof r.errors}）`);
                     } else if (r.errors.length !== 1) {
                       errs.push(`${item.key} results[0].errors 應恰有 1 筆注入錯誤，實際 ${r.errors.length} 筆：${r.errors.map(fmtErr).join(" | ")}`);
-                    } else if (!hasInjected(r.errors[0])) {
+                    } else if (!isExpectedFormattedError(r.errors[0])) {
                       errs.push(`${item.key} results[0].errors[0] 非注入失敗原因：${fmtErr(r.errors[0])}`);
-                    } else if (hasInjected(r.error) && r.error.message !== r.errors[0].message) {
-                      errs.push(`${item.key} results[0].error 與 results[0].errors[0] 訊息不一致`);
+                    } else if (rawOk && !matchesRawAndFormatted(r.error, r.errors[0])) {
+                      errs.push(`${item.key} results[0].error 與 results[0].errors[0] 錯誤身分或格式不一致`);
                     }
                   }
                 } else {
@@ -523,6 +585,7 @@ jobs:
               for (const s of report.suites ?? []) collect(s);
               if (!specs.length) throw new Error("isolation report has no specs with tests");
               const findTarget = () => (specs.find(sp => (sp.tests ?? []).some(t => t.status === "unexpected")) ?? specs[0]).tests[0];
+              const findPassing = () => specs.find(sp => (sp.tests ?? []).some(t => t.status === "expected"))?.tests.find(t => t.status === "expected");
               if (mode === "drop_last") {
                 specs.at(-1).tests = [];
               } else if (mode === "duplicate_all") {
@@ -535,9 +598,38 @@ jobs:
                 last.tests.push(copy);
               } else if (mode === "report_errors") {
                 report.errors = [...(report.errors ?? []), { message: "synthetic runner error" }];
+              } else if (mode === "stack_only") {
+                const target = findTarget();
+                const firstResult = target.results?.[0] ?? {};
+                const firstLine = typeof firstResult.error?.message === "string"
+                  ? firstResult.error.message.split(/\r?\n/)[0]
+                  : "";
+                const stackLines = typeof firstResult.error?.stack === "string"
+                  ? firstResult.error.stack.replace(/\r\n/g, "\n").split("\n").slice(1)
+                  : [];
+                const stackLine = stackLines.find(l => /^\s+at\s+\S/.test(l))
+                  ?? "    at open (/repo/tests/full_v1_browser/api.spec.mjs:240:15)";
+                target.results = [{
+                  ...firstResult,
+                  error: { message: firstLine },
+                  errors: [{ message: `${firstLine}\n${stackLine}` }],
+                }];
               } else if (mode === "non_injected_fail") {
                 const target = findTarget();
                 target.results = [{ ...(target.results?.[0] ?? {}), status: "failed", error: { message: "unexpected non-injected assertion failure" }, errors: [{ message: "unexpected non-injected assertion failure" }] }];
+              } else if (mode === "wrapped_marker_error") {
+                const target = findTarget();
+                const firstResult = target.results?.[0] ?? {};
+                const firstLine = typeof firstResult.error?.message === "string"
+                  ? firstResult.error.message.split(/\r?\n/)[0]
+                  : "";
+                const wrapped = { message: `Error: got ${firstLine}-other` };
+                target.results = [{ ...firstResult, error: wrapped, errors: [wrapped] }];
+              } else if (mode === "missing_first_error") {
+                const target = findTarget();
+                const firstResult = { ...(target.results?.[0] ?? {}) };
+                delete firstResult.error;
+                target.results = [firstResult];
               } else if (mode === "extra_target_error") {
                 const target = findTarget();
                 const firstResult = target.results?.[0] ?? {};
@@ -546,10 +638,22 @@ jobs:
                   : (firstResult.error ? [firstResult.error] : []);
                 existingErrors.push({ message: "Error: fixture teardown failed" });
                 target.results = [{ ...firstResult, errors: existingErrors }];
+              } else if (mode === "duplicate_injected_error") {
+                const target = findTarget();
+                const firstResult = target.results?.[0] ?? {};
+                const existingErrors = Array.isArray(firstResult.errors)
+                  ? [...firstResult.errors]
+                  : (firstResult.error ? [firstResult.error] : []);
+                existingErrors.push(JSON.parse(JSON.stringify(existingErrors[0])));
+                target.results = [{ ...firstResult, errors: existingErrors }];
               } else if (mode === "mismatch_first_error") {
                 const target = findTarget();
                 const firstResult = target.results?.[0] ?? {};
                 target.results = [{ ...firstResult, error: { message: "Error: fixture teardown failed" } }];
+              } else if (mode === "passed_with_error") {
+                const passed = findPassing();
+                if (!passed) throw new Error("isolation report has no passing test");
+                passed.results = [{ ...(passed.results?.[0] ?? { status: "passed", duration: 1234 }), error: { message: "Error: late teardown warning" } }];
               } else {
                 throw new Error(`unknown mode: ${mode}`);
               }
@@ -570,7 +674,9 @@ jobs:
             --grep 'FLOW-01 |FLOW-DECISION |FLOW-OPS-DESKTOP |FLOW-OPS-NARROW |FLOW-SAME-CASE |FLOW-TRAVELER |FLOW-MERCHANT-CONTROLS |FLOW-MERCHANT-DOCS '
           cp "$results" "$RUNNER_TEMP/standalone/isolation-desktop-results.json"
           check_isolation "$RUNNER_TEMP/standalone/isolation-desktop-results.json" chromium FLOW-01 "$DESKTOP_FLOW_GROUP" desktop
-          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail extra_target_error mismatch_first_error; do
+          mutate_isolation "$RUNNER_TEMP/standalone/isolation-desktop-results.json" "$RUNNER_TEMP/isolation-desktop-stack_only.json" stack_only
+          check_isolation "$RUNNER_TEMP/isolation-desktop-stack_only.json" chromium FLOW-01 "$DESKTOP_FLOW_GROUP" desktop
+          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail wrapped_marker_error missing_first_error extra_target_error duplicate_injected_error mismatch_first_error passed_with_error; do
             mutate_isolation "$RUNNER_TEMP/standalone/isolation-desktop-results.json" "$RUNNER_TEMP/isolation-desktop-$mode.json" "$mode"
             must_fail '隔離錯誤：' check_isolation "$RUNNER_TEMP/isolation-desktop-$mode.json" chromium FLOW-01 "$DESKTOP_FLOW_GROUP" desktop
           done
@@ -581,7 +687,9 @@ jobs:
             --grep 'TOUCH-FLOW |TOUCH-DECISION-FLOW |TOUCH-OPS |TOUCH-DECISION-RENEW |TOUCH-TRAVELER |TOUCH-MERCHANT-CONTROLS |TOUCH-MERCHANT-DOCS '
           cp "$results" "$RUNNER_TEMP/standalone/isolation-touch-results.json"
           check_isolation "$RUNNER_TEMP/standalone/isolation-touch-results.json" chromium-touch TOUCH-FLOW "$TOUCH_FLOW_GROUP" touch
-          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail extra_target_error mismatch_first_error; do
+          mutate_isolation "$RUNNER_TEMP/standalone/isolation-touch-results.json" "$RUNNER_TEMP/isolation-touch-stack_only.json" stack_only
+          check_isolation "$RUNNER_TEMP/isolation-touch-stack_only.json" chromium-touch TOUCH-FLOW "$TOUCH_FLOW_GROUP" touch
+          for mode in drop_last duplicate_all append_skipped_last report_errors non_injected_fail wrapped_marker_error missing_first_error extra_target_error duplicate_injected_error mismatch_first_error passed_with_error; do
             mutate_isolation "$RUNNER_TEMP/standalone/isolation-touch-results.json" "$RUNNER_TEMP/isolation-touch-$mode.json" "$mode"
             must_fail '隔離錯誤：' check_isolation "$RUNNER_TEMP/isolation-touch-$mode.json" chromium-touch TOUCH-FLOW "$TOUCH_FLOW_GROUP" touch
           done
