@@ -11,6 +11,7 @@ import subprocess
 import sys
 from collections import defaultdict
 from pathlib import Path
+from urllib.parse import parse_qs
 
 import pytest
 
@@ -787,23 +788,40 @@ def _github(
                 return wf
         raise ValueError(f"404 workflow not found: {ref}")
 
+    def _paginate(items, qs):
+        per_page = int(qs.get("per_page", ["100"])[0])
+        page = int(qs.get("page", ["1"])[0])
+        start = (page - 1) * per_page
+        end = start + per_page
+        return {"total_count": len(items), "items": items[start:end]}
+
     def api(endpoint, *, raw=False):
         calls["endpoints"].append(endpoint)
         path = endpoint.split("/actions/", 1)[1]
-        clean_path = path.split("?", 1)[0]
+        if "?" in path:
+            clean_path, query = path.split("?", 1)
+            qs = parse_qs(query)
+        else:
+            clean_path, qs = path, {}
         parts = clean_path.split("/")
         if parts[0] == "workflows":
             wf = resolve_workflow(parts[1])
             if len(parts) == 2:
                 return dict(wf)
             if len(parts) == 3 and parts[2] == "runs":
+                if callable(workflow_runs):
+                    return workflow_runs(wf, qs)
+                if isinstance(workflow_runs, dict):
+                    return workflow_runs
                 if workflow_runs is not None:
-                    return {"workflow_runs": list(workflow_runs)}
+                    paged = _paginate(list(workflow_runs), qs)
+                    return {"total_count": paged["total_count"], "workflow_runs": paged["items"]}
                 matched = [
                     r for r in runs
                     if r.get("workflow_id") == wf["id"] and r.get("path") == wf["path"]
                 ]
-                return {"workflow_runs": matched}
+                paged = _paginate(matched, qs)
+                return {"total_count": paged["total_count"], "workflow_runs": paged["items"]}
         if parts[0] == "jobs" and len(parts) == 3 and parts[2] == "logs":
             job_id = int(parts[1])
             calls["log_downloads"].append(job_id)
@@ -832,15 +850,21 @@ def _github(
                     return matches[0]
                 if len(parts) == 5 and parts[4] == "jobs":
                     if key in jobs_by_attempt:
-                        return {"jobs": list(jobs_by_attempt[key])}
+                        spec = jobs_by_attempt[key]
+                        if callable(spec):
+                            return spec(qs)
+                        if isinstance(spec, dict):
+                            return spec
+                        paged = _paginate(list(spec), qs)
+                        return {"total_count": paged["total_count"], "jobs": paged["items"]}
                     run_record = attempts.get(key) or next((r for r in runs if r["id"] == run_id), {})
                     job_sha = run_record.get("head_sha", SYNTHETIC_SHA)
-                    return {
-                        "jobs": [
-                            _job(run_id * 10 + n, name, run_id=run_id, run_attempt=attempt_num, head_sha=job_sha)
-                            for n, name in enumerate(("validate", "db-repository-tests"))
-                        ]
-                    }
+                    default_jobs = [
+                        _job(run_id * 10 + n, name, run_id=run_id, run_attempt=attempt_num, head_sha=job_sha)
+                        for n, name in enumerate(("validate", "db-repository-tests"))
+                    ]
+                    paged = _paginate(default_jobs, qs)
+                    return {"total_count": paged["total_count"], "jobs": paged["items"]}
         raise AssertionError(f"unexpected gh endpoint: {endpoint}")
 
     monkeypatch.setattr(evidence, "_gh_api", api)
@@ -905,24 +929,113 @@ def test_fetch_reports_missing_success_before_pr_runs(monkeypatch):
         {"workflow_id": None},
         {"path": None},
         {"repository": {"full_name": "other-org/travel-ai-platform"}},
+        {"repository": None},
+        {"repository": {}},
+        {"repository": {"full_name": f" {evidence.DEFAULT_REPO} "}},
+        "delete_repository",
     ],
-    ids=["other_yml", "wrong_wf_id", "wrong_wf_path", "missing_wf_id", "missing_wf_path", "wrong_repo"],
+    ids=[
+        "other_yml",
+        "wrong_wf_id",
+        "wrong_wf_path",
+        "missing_wf_id",
+        "missing_wf_path",
+        "wrong_repo",
+        "null_repo",
+        "empty_repo_obj",
+        "padded_repo",
+        "deleted_repo_key",
+    ],
 )
 @pytest.mark.parametrize(
     "options",
-    [{}, {"run_id": "5"}, {"run_id": "5", "run_attempt": "1"}],
-    ids=["auto", "explicit_run", "explicit_run_attempt"],
+    [{}, {"run_attempt": "1"}, {"run_id": "5"}, {"run_id": "5", "run_attempt": "1"}],
+    ids=["auto", "auto_run_attempt", "explicit_run", "explicit_run_attempt"],
 )
 def test_fetch_rejects_workflow_and_source_mismatch(monkeypatch, override, options):
-    bad_run = _run(5, "push", "dev", **override)
+    if override == "delete_repository":
+        bad_run = _run(5, "push", "dev")
+        del bad_run["repository"]
+    else:
+        bad_run = _run(5, "push", "dev", **override)
     calls = _github(
         monkeypatch,
         [bad_run],
         {5: SYNTHETIC_SHA},
-        workflow_runs=[bad_run] if not options else None,
+        workflow_runs=[bad_run] if "run_id" not in options else None,
     )
     with pytest.raises(ValueError):
         _fetch(**options)
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize("target", ["run_and_attempt", "attempt_only"], ids=["both", "attempt_only"])
+@pytest.mark.parametrize(
+    "event",
+    ["pull_request_target ", " pull_request", "PULL_REQUEST", "Pull_Request_Target "],
+    ids=["pr_target_trailing_space", "pr_leading_space", "pr_upper", "pr_target_mixed_padded"],
+)
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"run_attempt": "1"}, {"run_id": "5"}, {"run_id": "5", "run_attempt": "1"}],
+    ids=["auto", "auto_run_attempt", "explicit_run", "explicit_run_attempt"],
+)
+def test_fetch_rejects_malformed_pr_events(monkeypatch, target, event, options):
+    good_run = _run(5, "push", "dev")
+    bad_run = _run(5, event, "claude/task")
+    runs_list = [good_run] if target == "attempt_only" else [bad_run]
+    calls = _github(
+        monkeypatch,
+        runs_list,
+        {5: OTHER_SHA},
+        attempts={(5, 1): bad_run},
+    )
+    with pytest.raises(ValueError, match="PR 執行"):
+        _fetch(**options)
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize("target", ["run_and_attempt", "attempt_only"], ids=["both", "attempt_only"])
+@pytest.mark.parametrize(
+    "event",
+    ["push ", " push", "PUSH", "", "   ", None],
+    ids=["push_trailing_space", "push_leading_space", "push_upper", "empty", "whitespace", "null"],
+)
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"run_attempt": "1"}, {"run_id": "5"}, {"run_id": "5", "run_attempt": "1"}],
+    ids=["auto", "auto_run_attempt", "explicit_run", "explicit_run_attempt"],
+)
+def test_fetch_rejects_malformed_non_pr_events(monkeypatch, target, event, options):
+    good_run = _run(5, "push", "dev")
+    bad_run = _run(5, event, "dev")
+    runs_list = [good_run] if target == "attempt_only" else [bad_run]
+    calls = _github(
+        monkeypatch,
+        runs_list,
+        {5: SYNTHETIC_SHA},
+        attempts={(5, 1): bad_run},
+    )
+    with pytest.raises(ValueError):
+        _fetch(**options)
+    assert calls["log_downloads"] == []
+
+
+def test_fetch_rejects_repository_key_deleted_on_attempt_only(monkeypatch):
+    good_run = _run(5, "push", "dev")
+    bad_attempt = _run(5, "push", "dev")
+    del bad_attempt["repository"]
+    calls = _github(
+        monkeypatch,
+        [good_run],
+        {5: SYNTHETIC_SHA},
+        attempts={(5, 1): bad_attempt},
+    )
+    with pytest.raises(ValueError, match="repository"):
+        _fetch(run_attempt="1")
+    assert calls["log_downloads"] == []
+    with pytest.raises(ValueError, match="repository"):
+        _fetch(run_id="5", run_attempt="1")
     assert calls["log_downloads"] == []
 
 
@@ -1061,7 +1174,12 @@ def test_fetch_rejects_non_passing_attempt_even_when_latest_succeeded(monkeypatc
     ],
     ids=["latest_failed", "latest_in_progress"],
 )
-def test_fetch_reverse_attempt_uses_specified_passing_attempt(monkeypatch, latest_override):
+@pytest.mark.parametrize(
+    "options",
+    [{"run_id": "5", "run_attempt": "1"}, {"run_attempt": "1"}],
+    ids=["explicit_run_attempt", "auto_run_attempt"],
+)
+def test_fetch_reverse_attempt_uses_specified_passing_attempt(monkeypatch, latest_override, options):
     latest = _run(5, "push", "dev", run_attempt=2, **latest_override)
     attempt_1 = _run(5, "push", "dev", run_attempt=1, status="completed", conclusion="success")
     unit_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/u.py::test_a1 PASSED"])
@@ -1082,7 +1200,8 @@ def test_fetch_reverse_attempt_uses_specified_passing_attempt(monkeypatch, lates
         jobs_by_attempt={(5, 1): jobs_1, (5, 2): jobs_2},
         logs_by_job={510: unit_raw, 511: db_raw},
     )
-    fetched = _fetch(run_id="5", run_attempt="1")
+    fetched = _fetch(**options)
+    assert any(ep.endswith("/runs/5/attempts/1") for ep in calls["endpoints"])
     assert fetched["run_id"] == "5"
     assert fetched["run_attempt"] == 1
     assert fetched["unit_job"] == "510"
@@ -1096,6 +1215,45 @@ def test_fetch_reverse_attempt_uses_specified_passing_attempt(monkeypatch, lates
     with pytest.raises(ValueError):
         _fetch(run_id="5")
     assert calls["log_downloads"] == []
+    with pytest.raises(ValueError):
+        _fetch()
+    assert calls["log_downloads"] == []
+
+
+def test_fetch_auto_run_attempt_preserves_pr_exclusion_priority_and_fallback(monkeypatch):
+    pr_run = _run(9, "pull_request", "dev", run_attempt=2, status="completed", conclusion="failure")
+    main_run = _run(8, "push", "main", run_attempt=2, status="completed", conclusion="failure")
+    newer_dev = _run(7, "push", "dev", run_attempt=2, status="completed", conclusion="failure")
+    older_dev = _run(6, "push", "dev", run_attempt=2, status="in_progress", conclusion=None)
+    newer_dev_att1 = _run(7, "push", "dev", run_attempt=1, status="completed", conclusion="failure")
+    older_dev_att1 = _run(6, "push", "dev", run_attempt=1, status="completed", conclusion="success")
+    main_att1 = _run(8, "push", "main", run_attempt=1, status="completed", conclusion="success")
+    unit_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/u.py::test_ok PASSED"])
+    db_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/d.py::test_ok PASSED"])
+    calls = _github(
+        monkeypatch,
+        [pr_run, main_run, newer_dev, older_dev],
+        {6: SYNTHETIC_SHA, 7: SYNTHETIC_SHA, 8: SYNTHETIC_SHA, 9: OTHER_SHA},
+        attempts={(7, 1): newer_dev_att1, (6, 1): older_dev_att1, (8, 1): main_att1},
+        jobs_by_attempt={
+            (6, 1): [
+                _job(610, "validate", run_id=6, run_attempt=1),
+                _job(611, "db-repository-tests", run_id=6, run_attempt=1),
+            ],
+        },
+        logs_by_job={610: unit_raw, 611: db_raw},
+    )
+    fetched = _fetch(run_attempt="1")
+    assert fetched["run_id"] == "6"
+    assert fetched["run_attempt"] == 1
+    assert fetched["unit_job"] == "610"
+    assert fetched["db_job"] == "611"
+    assert calls["log_downloads"] == [610, 611]
+    assert not any("/runs/9/" in ep for ep in calls["endpoints"])
+    assert sum(1 for ep in calls["endpoints"] if ep.endswith("/runs/6/attempts/1")) == 1
+    attempt_eps = [ep for ep in calls["endpoints"] if "/attempts/1" in ep and "/jobs" not in ep]
+    assert attempt_eps[0].endswith("/runs/7/attempts/1")
+    assert attempt_eps[1].endswith("/runs/6/attempts/1")
 
 
 @pytest.mark.parametrize(
@@ -1151,9 +1309,142 @@ def test_fetch_rejects_job_ownership_and_status_mismatch(monkeypatch, jobs_build
     assert calls["log_downloads"] == []
 
 
+def test_fetch_paginates_jobs_across_pages(monkeypatch):
+    unit_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/u.py::test_ok PASSED"])
+    db_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/d.py::test_ok PASSED"])
+    jobs = [
+        _job(501, "validate", run_id=5, run_attempt=1),
+        _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+    ] + [_job(2000 + i, f"extra-{i}", run_id=5, run_attempt=1) for i in range(99)]
+    assert len(jobs) == 101
+    calls = _github(
+        monkeypatch,
+        [_run(5, "push", "dev")],
+        {5: SYNTHETIC_SHA},
+        jobs_by_attempt={(5, 1): jobs},
+        logs_by_job={501: unit_raw, 502: db_raw},
+    )
+    fetched = _fetch(run_id="5", run_attempt="1")
+    assert fetched["unit_job"] == "501"
+    assert fetched["db_job"] == "502"
+    assert calls["log_downloads"] == [501, 502]
+    assert any("page=2" in ep for ep in calls["endpoints"])
+
+
+@pytest.mark.parametrize(
+    "page2_job",
+    [
+        _job(9999, "validate", run_id=5, run_attempt=1),
+        _job(9999, "extra-98", run_id=5, run_attempt=2),
+        _job(9999, "extra-98", run_id=9, run_attempt=1),
+        _job(9999, "extra-98", run_id=5, run_attempt=1, head_sha=OTHER_SHA),
+    ],
+    ids=["dup_validate_on_page2", "wrong_attempt_on_page2", "wrong_run_id_on_page2", "wrong_sha_on_page2"],
+)
+def test_fetch_rejects_bad_job_on_later_page(monkeypatch, page2_job):
+    jobs = [
+        _job(501, "validate", run_id=5, run_attempt=1),
+        _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+    ] + [_job(2000 + i, f"extra-{i}", run_id=5, run_attempt=1) for i in range(98)] + [page2_job]
+    assert len(jobs) == 101
+    calls = _github(
+        monkeypatch,
+        [_run(5, "push", "dev")],
+        {5: SYNTHETIC_SHA},
+        jobs_by_attempt={(5, 1): jobs},
+    )
+    with pytest.raises(ValueError):
+        _fetch(run_id="5", run_attempt="1")
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize(
+    "jobs_spec",
+    [
+        lambda qs: {
+            "total_count": 101,
+            "jobs": (
+                [
+                    _job(501, "validate", run_id=5, run_attempt=1),
+                    _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+                ] + [_job(2000 + i, f"extra-{i}", run_id=5, run_attempt=1) for i in range(98)]
+            ) if qs.get("page", ["1"])[0] == "1" else [],
+        },
+        lambda qs: {
+            "jobs": [
+                _job(501, "validate", run_id=5, run_attempt=1),
+                _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+            ] + [_job(2000 + i, f"extra-{i}", run_id=5, run_attempt=1) for i in range(98)],
+        },
+    ],
+    ids=["truncated_total_count_101", "missing_total_count_full_page"],
+)
+def test_fetch_rejects_incomplete_jobs_pagination(monkeypatch, jobs_spec):
+    calls = _github(
+        monkeypatch,
+        [_run(5, "push", "dev")],
+        {5: SYNTHETIC_SHA},
+        jobs_by_attempt={(5, 1): jobs_spec},
+    )
+    with pytest.raises(ValueError, match="不完整|total_count"):
+        _fetch(run_id="5", run_attempt="1")
+    assert calls["log_downloads"] == []
+
+
+def test_select_attempt_jobs_rejects_incomplete_total_count():
+    jobs_100 = [
+        _job(501, "validate", run_id=5, run_attempt=1),
+        _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+    ] + [_job(2000 + i, f"extra-{i}", run_id=5, run_attempt=1) for i in range(98)]
+    with pytest.raises(ValueError, match="不完整"):
+        evidence._select_attempt_jobs(
+            {"total_count": 101, "jobs": jobs_100},
+            run_id=5,
+            run_attempt=1,
+            sha=SYNTHETIC_SHA,
+        )
+
+
+def test_fetch_paginates_workflow_runs_and_rejects_truncated(monkeypatch):
+    pr_runs = [_run(1000 + i, "pull_request", "dev") for i in range(100)]
+    target_run = _run(5, "push", "dev")
+    calls = _github(
+        monkeypatch,
+        pr_runs + [target_run],
+        {5: SYNTHETIC_SHA},
+    )
+    fetched = _fetch()
+    assert fetched["run_id"] == "5"
+    assert any("page=2" in ep for ep in calls["endpoints"])
+
+    calls_trunc = _github(
+        monkeypatch,
+        [target_run],
+        {5: SYNTHETIC_SHA},
+        workflow_runs=lambda wf, qs: (
+            {"total_count": 101, "workflow_runs": pr_runs}
+            if qs.get("page", ["1"])[0] == "1"
+            else {"total_count": 101, "workflow_runs": []}
+        ),
+    )
+    with pytest.raises(ValueError, match="不完整"):
+        _fetch()
+    assert calls_trunc["log_downloads"] == []
+
+
 @pytest.mark.parametrize(
     "scenario",
-    ["other_yml", "failed_attempt", "job_ownership"],
+    [
+        "other_yml",
+        "failed_attempt",
+        "failed_attempt_auto",
+        "job_ownership",
+        "missing_repo_auto",
+        "missing_repo_explicit",
+        "padded_pr_auto",
+        "padded_pr_explicit",
+        "incomplete_jobs_pagination",
+    ],
 )
 def test_collect_cli_from_github_rejects_without_writing_receipts(monkeypatch, tmp_path, capsys, scenario):
     out_dir = tmp_path / "out"
@@ -1173,6 +1464,47 @@ def test_collect_cli_from_github_rejects_without_writing_receipts(monkeypatch, t
         )
         extra = ["--run-id", "5", "--run-attempt", "1"]
         expected_text = "未成功完成"
+    elif scenario == "failed_attempt_auto":
+        latest = _run(5, "push", "dev", run_attempt=2, status="completed", conclusion="success")
+        attempt_1 = _run(5, "push", "dev", run_attempt=1, status="completed", conclusion="failure")
+        calls = _github(
+            monkeypatch,
+            [latest],
+            {5: SYNTHETIC_SHA},
+            attempts={(5, 1): attempt_1, (5, 2): latest},
+        )
+        extra = ["--run-attempt", "1"]
+        expected_text = "未成功完成"
+    elif scenario in ("missing_repo_auto", "missing_repo_explicit"):
+        run = _run(5, "push", "dev")
+        del run["repository"]
+        calls = _github(monkeypatch, [run], {5: SYNTHETIC_SHA})
+        extra = [] if scenario == "missing_repo_auto" else ["--run-id", "5"]
+        expected_text = "找不到" if scenario == "missing_repo_auto" else "repository"
+    elif scenario in ("padded_pr_auto", "padded_pr_explicit"):
+        run = _run(5, "pull_request_target ", "claude/task")
+        calls = _github(monkeypatch, [run], {5: OTHER_SHA})
+        extra = [] if scenario == "padded_pr_auto" else ["--run-id", "5"]
+        expected_text = "PR 執行"
+    elif scenario == "incomplete_jobs_pagination":
+        run = _run(5, "push", "dev")
+        jobs_100 = [
+            _job(501, "validate", run_id=5, run_attempt=1),
+            _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+        ] + [_job(2000 + i, f"extra-{i}", run_id=5, run_attempt=1) for i in range(98)]
+        calls = _github(
+            monkeypatch,
+            [run],
+            {5: SYNTHETIC_SHA},
+            jobs_by_attempt={
+                (5, 1): lambda qs: {
+                    "total_count": 101,
+                    "jobs": jobs_100 if qs.get("page", ["1"])[0] == "1" else [],
+                }
+            },
+        )
+        extra = ["--run-id", "5", "--run-attempt", "1"]
+        expected_text = "不完整"
     else:
         run = _run(5, "push", "dev")
         jobs = [
@@ -1199,7 +1531,12 @@ def test_collect_cli_from_github_rejects_without_writing_receipts(monkeypatch, t
     assert not out_dir.exists()
 
 
-def test_collect_cli_from_github_reverse_attempt_builds_72_row_receipts(monkeypatch, tmp_path, capsys):
+@pytest.mark.parametrize(
+    "selector_args",
+    [["--run-id", "7", "--run-attempt", "1"], ["--run-attempt", "1"]],
+    ids=["explicit_run_attempt", "auto_run_attempt"],
+)
+def test_collect_cli_from_github_reverse_attempt_builds_72_row_receipts(monkeypatch, tmp_path, capsys, selector_args):
     template_rows, unit_cases, db_cases = _template_and_scenarios()
     repo, template_path, _, target_sha = _make_template_git_repo(tmp_path, template_rows)
     unit_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in unit_cases])
@@ -1229,8 +1566,7 @@ def test_collect_cli_from_github_reverse_attempt_builds_72_row_receipts(monkeypa
         "--repo-root", str(repo),
         "--from-github",
         "--workflow", ".github/workflows/repository-validation.yml",
-        "--run-id", "7",
-        "--run-attempt", "1",
+        *selector_args,
         "--output-dir", str(out_dir),
     ])
     assert code == 1

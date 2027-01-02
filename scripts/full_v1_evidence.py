@@ -633,6 +633,79 @@ def _api_positive_int(value):
     return None
 
 
+MAX_GITHUB_API_PAGES = 20
+GITHUB_API_PER_PAGE = 100
+
+
+def _api_non_negative_int(value):
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    return None
+
+
+def _is_pr_event(event):
+    return present(event) and event.strip().casefold() in PR_EVENTS
+
+
+def _fetch_paginated_github_items(base_endpoint, *, list_key, context):
+    sep = "&" if "?" in base_endpoint else "?"
+    first_endpoint = f"{base_endpoint}{sep}per_page={GITHUB_API_PER_PAGE}"
+    doc = _gh_api(first_endpoint)
+    if not isinstance(doc, dict) or not isinstance(doc.get(list_key), list):
+        raise ValueError(f"{context} 回應無效")
+    items = list(doc[list_key])
+    if "total_count" not in doc:
+        if len(items) >= GITHUB_API_PER_PAGE:
+            raise ValueError(
+                f"{context} 缺少 total_count 且已達單頁上限 {GITHUB_API_PER_PAGE}，無法確認清單完整"
+            )
+        return {"total_count": len(items), list_key: items}
+    total_count = _api_non_negative_int(doc.get("total_count"))
+    if total_count is None:
+        raise ValueError(f"{context} 的 total_count 無效（total_count={doc.get('total_count')}）")
+    if len(items) > total_count:
+        raise ValueError(f"{context} 清單筆數超過 total_count（collected={len(items)}, total_count={total_count}）")
+    seen_ids = {
+        item_id for item in items
+        if isinstance(item, dict) and (item_id := _api_positive_int(item.get("id"))) is not None
+    }
+    page = 1
+    while len(items) < total_count:
+        page += 1
+        if page > MAX_GITHUB_API_PAGES:
+            raise ValueError(
+                f"{context} 清單不完整：超過分頁上限 {MAX_GITHUB_API_PAGES}"
+                f"（collected={len(items)}, total_count={total_count}）"
+            )
+        next_doc = _gh_api(f"{first_endpoint}&page={page}")
+        if not isinstance(next_doc, dict) or not isinstance(next_doc.get(list_key), list):
+            raise ValueError(f"{context} 第 {page} 頁回應無效")
+        if "total_count" in next_doc:
+            next_total = _api_non_negative_int(next_doc.get("total_count"))
+            if next_total != total_count:
+                raise ValueError(
+                    f"{context} 分頁期間 total_count 變動（expected={total_count}, actual={next_doc.get('total_count')}）"
+                )
+        page_items = next_doc[list_key]
+        if not page_items:
+            break
+        for item in page_items:
+            if isinstance(item, dict):
+                item_id = _api_positive_int(item.get("id"))
+                if item_id is not None:
+                    if item_id in seen_ids:
+                        raise ValueError(f"{context} 分頁出現重複項目 id={item_id}")
+                    seen_ids.add(item_id)
+        items.extend(page_items)
+        if len(items) > total_count:
+            raise ValueError(
+                f"{context} 清單筆數超過 total_count（collected={len(items)}, total_count={total_count}）"
+            )
+    if len(items) != total_count:
+        raise ValueError(f"{context} 清單不完整（collected={len(items)}, total_count={total_count}）")
+    return {"total_count": total_count, list_key: items}
+
+
 def _parse_repo(repo):
     if not present(repo):
         raise ValueError("缺少 repo 或 workflow")
@@ -717,11 +790,15 @@ def _validate_workflow_run_record(
         raise ValueError(
             f"run {rec_id} 的 run_attempt 不符（expected={expected_attempt}, actual={record.get('run_attempt')}）"
         )
-    if "repository" in record:
-        repo_obj = record.get("repository")
-        full_name = repo_obj.get("full_name") if isinstance(repo_obj, dict) else None
-        if not present(full_name) or full_name.strip().casefold() != repo.casefold():
-            raise ValueError(f"run {rec_id} 的來源 repository 不符（expected={repo}, actual={full_name}）")
+    repo_obj = record.get("repository")
+    full_name = repo_obj.get("full_name") if isinstance(repo_obj, dict) else None
+    if (
+        not isinstance(full_name, str)
+        or not full_name
+        or full_name != full_name.strip()
+        or full_name.casefold() != repo.casefold()
+    ):
+        raise ValueError(f"run {rec_id} 的來源 repository 不符（expected={repo}, actual={full_name}）")
     if (
         _api_positive_int(record.get("workflow_id")) != workflow_info["id"]
         or record.get("path") != workflow_info["path"]
@@ -735,8 +812,14 @@ def _validate_workflow_run_record(
     event = record.get("event")
     if not present(event):
         raise ValueError(f"run {rec_id} 缺少有效的 event")
-    if not allow_pr and event in PR_EVENTS:
+    normalized_event = event.strip().casefold()
+    is_pr_event = normalized_event in PR_EVENTS
+    if is_pr_event and not allow_pr:
         raise ValueError(f"run {rec_id} 是 PR 執行，檢出的不是 {sha}。請改用合併後 dev 的 SHA")
+    if not is_pr_event and (
+        event != normalized_event or not re.fullmatch(r"[a-z][a-z0-9_]*", event, re.ASCII)
+    ):
+        raise ValueError(f"run {rec_id} 的 event 格式無效（event={event!r}）")
     if require_completed_success:
         if record.get("status") != "completed":
             raise ValueError(f"run {rec_id} attempt {rec_attempt} 尚未完成（status={record.get('status')}）")
@@ -751,6 +834,13 @@ def _select_attempt_jobs(jobs_doc, *, run_id, run_attempt, sha):
     if not isinstance(jobs_doc, dict) or not isinstance(jobs_doc.get("jobs"), list):
         raise ValueError(f"run {run_id} attempt {run_attempt} 的 jobs 回應無效")
     jobs = jobs_doc["jobs"]
+    if "total_count" in jobs_doc:
+        total_count = _api_non_negative_int(jobs_doc.get("total_count"))
+        if total_count != len(jobs):
+            raise ValueError(
+                f"run {run_id} attempt {run_attempt} 的 jobs 清單不完整"
+                f"（total_count={jobs_doc.get('total_count')}, actual={len(jobs)}）"
+            )
     seen_ids = set()
     for job in jobs:
         if not isinstance(job, dict):
@@ -829,12 +919,13 @@ def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
 
     workflow_info = _resolve_github_workflow(repo, workflow)
 
+    attempt_validated = False
     if explicit_run_id is None:
-        runs_doc = _gh_api(
-            f"repos/{repo}/actions/workflows/{workflow_info['id']}/runs?head_sha={sha}&per_page=100"
+        runs_doc = _fetch_paginated_github_items(
+            f"repos/{repo}/actions/workflows/{workflow_info['id']}/runs?head_sha={sha}",
+            list_key="workflow_runs",
+            context=f"workflow {workflow} runs",
         )
-        if not isinstance(runs_doc, dict) or not isinstance(runs_doc.get("workflow_runs"), list):
-            raise ValueError(f"找不到 {sha} 成功完成的 {workflow} run")
         candidates = []
         for run in runs_doc["workflow_runs"]:
             try:
@@ -843,7 +934,7 @@ def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
                     repo=repo,
                     workflow_info=workflow_info,
                     sha=sha,
-                    require_completed_success=True,
+                    require_completed_success=(explicit_attempt is None),
                     allow_pr=True,
                 )
             except ValueError:
@@ -851,21 +942,52 @@ def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
             candidates.append(run)
         if not candidates:
             raise ValueError(f"找不到 {sha} 成功完成的 {workflow} run")
-        candidates = [run for run in candidates if run.get("event") not in PR_EVENTS]
+        candidates = [run for run in candidates if not _is_pr_event(run.get("event"))]
         if not candidates:
             raise ValueError(f"{sha} 只有 PR 執行，檢出的不是這個 SHA。請改用合併後 dev 的 SHA")
         candidates.sort(
             key=lambda run: (
                 run.get("event") == "push" and run.get("head_branch") == "dev",
                 run.get("event") == "push",
-                run.get("created_at") or "",
+                run.get("created_at") if isinstance(run.get("created_at"), str) else "",
                 run.get("id") or 0,
             ),
             reverse=True,
         )
-        selected = candidates[0]
-        target_run_id = selected["id"]
-        target_attempt = explicit_attempt if explicit_attempt is not None else selected["run_attempt"]
+        if explicit_attempt is None:
+            selected = candidates[0]
+            target_run_id = selected["id"]
+            target_attempt = selected["run_attempt"]
+        else:
+            target_run_id = None
+            target_attempt = None
+            first_attempt_error = None
+            for cand in candidates:
+                cand_id = cand["id"]
+                try:
+                    cand_attempt_info = _gh_api(
+                        f"repos/{repo}/actions/runs/{cand_id}/attempts/{explicit_attempt}"
+                    )
+                    _validate_workflow_run_record(
+                        cand_attempt_info,
+                        repo=repo,
+                        workflow_info=workflow_info,
+                        sha=sha,
+                        expected_run_id=cand_id,
+                        expected_attempt=explicit_attempt,
+                        require_completed_success=True,
+                        allow_pr=False,
+                    )
+                except ValueError as exc:
+                    if first_attempt_error is None:
+                        first_attempt_error = exc
+                    continue
+                target_run_id = cand_id
+                target_attempt = explicit_attempt
+                attempt_validated = True
+                break
+            if not attempt_validated:
+                raise first_attempt_error
     elif explicit_attempt is None:
         run_info = _gh_api(f"repos/{repo}/actions/runs/{explicit_run_id}")
         target_run_id, target_attempt = _validate_workflow_run_record(
@@ -880,19 +1002,24 @@ def fetch_github_ci_logs(*, sha, repo, workflow, run_id=None, run_attempt=None):
     else:
         target_run_id, target_attempt = explicit_run_id, explicit_attempt
 
-    attempt_info = _gh_api(f"repos/{repo}/actions/runs/{target_run_id}/attempts/{target_attempt}")
-    _validate_workflow_run_record(
-        attempt_info,
-        repo=repo,
-        workflow_info=workflow_info,
-        sha=sha,
-        expected_run_id=target_run_id,
-        expected_attempt=target_attempt,
-        require_completed_success=True,
-        allow_pr=False,
-    )
+    if not attempt_validated:
+        attempt_info = _gh_api(f"repos/{repo}/actions/runs/{target_run_id}/attempts/{target_attempt}")
+        _validate_workflow_run_record(
+            attempt_info,
+            repo=repo,
+            workflow_info=workflow_info,
+            sha=sha,
+            expected_run_id=target_run_id,
+            expected_attempt=target_attempt,
+            require_completed_success=True,
+            allow_pr=False,
+        )
 
-    jobs_doc = _gh_api(f"repos/{repo}/actions/runs/{target_run_id}/attempts/{target_attempt}/jobs?per_page=100")
+    jobs_doc = _fetch_paginated_github_items(
+        f"repos/{repo}/actions/runs/{target_run_id}/attempts/{target_attempt}/jobs",
+        list_key="jobs",
+        context=f"run {target_run_id} attempt {target_attempt} jobs",
+    )
     unit_job, db_job, migration_job = _select_attempt_jobs(
         jobs_doc,
         run_id=target_run_id,
