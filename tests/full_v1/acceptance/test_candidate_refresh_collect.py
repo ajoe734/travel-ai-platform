@@ -729,27 +729,139 @@ def test_voice_gate_fixed_vs_dev_baseline():
     assert voice_verifier.voice_gate_in(DEV_BASELINE_SHA) is True
 
 
-def _github(monkeypatch, runs, checked_out):
-    """只替換 gh 的回應。檢出 SHA 由 checked_out 依 run id 決定，與 head_sha 分開。"""
+VALIDATION_WORKFLOW_ID = 1001
+VALIDATION_WORKFLOW_PATH = ".github/workflows/repository-validation.yml"
+OTHER_WORKFLOW_ID = 2002
+OTHER_WORKFLOW_PATH = ".github/workflows/other.yml"
+DEFAULT_WORKFLOWS = (
+    {"id": VALIDATION_WORKFLOW_ID, "path": VALIDATION_WORKFLOW_PATH},
+    {"id": OTHER_WORKFLOW_ID, "path": OTHER_WORKFLOW_PATH},
+)
+
+
+def _job(
+    job_id,
+    name,
+    *,
+    run_id,
+    run_attempt=1,
+    head_sha=SYNTHETIC_SHA,
+    status="completed",
+    conclusion="success",
+    **changes,
+):
+    job = {
+        "id": job_id,
+        "name": name,
+        "run_id": run_id,
+        "run_attempt": run_attempt,
+        "head_sha": head_sha,
+        "status": status,
+        "conclusion": conclusion,
+    }
+    job.update(changes)
+    return job
+
+
+def _github(
+    monkeypatch,
+    runs,
+    checked_out,
+    *,
+    workflows=DEFAULT_WORKFLOWS,
+    attempts=None,
+    jobs_by_attempt=None,
+    logs_by_job=None,
+    workflow_runs=None,
+):
+    """只替換 gh 的回應，分開提供 workflow、run、attempt、jobs 與 log 下載。"""
+    calls = {"endpoints": [], "log_downloads": []}
+    attempts = attempts or {}
+    jobs_by_attempt = jobs_by_attempt or {}
+    logs_by_job = logs_by_job or {}
+
+    def resolve_workflow(ref):
+        for wf in workflows:
+            filename = wf["path"].rsplit("/", 1)[-1]
+            if ref in (str(wf["id"]), filename):
+                return wf
+        raise ValueError(f"404 workflow not found: {ref}")
+
     def api(endpoint, *, raw=False):
+        calls["endpoints"].append(endpoint)
         path = endpoint.split("/actions/", 1)[1]
-        if path.startswith("workflows/"):
-            return {"workflow_runs": runs}
-        parts = path.split("/")
-        if parts[0] == "jobs":
-            return _make_raw_ci_log(checked_out[int(parts[1]) // 10], ["tests/x.py::t PASSED"])
-        run, = [r for r in runs if str(r["id"]) == parts[1]]
-        if len(parts) == 2:
-            return run
-        return {"jobs": [{"id": run["id"] * 10 + n, "name": name, "conclusion": "success"}
-                         for n, name in enumerate(("validate", "db-repository-tests"))]}
+        clean_path = path.split("?", 1)[0]
+        parts = clean_path.split("/")
+        if parts[0] == "workflows":
+            wf = resolve_workflow(parts[1])
+            if len(parts) == 2:
+                return dict(wf)
+            if len(parts) == 3 and parts[2] == "runs":
+                if workflow_runs is not None:
+                    return {"workflow_runs": list(workflow_runs)}
+                matched = [
+                    r for r in runs
+                    if r.get("workflow_id") == wf["id"] and r.get("path") == wf["path"]
+                ]
+                return {"workflow_runs": matched}
+        if parts[0] == "jobs" and len(parts) == 3 and parts[2] == "logs":
+            job_id = int(parts[1])
+            calls["log_downloads"].append(job_id)
+            if job_id in logs_by_job:
+                return logs_by_job[job_id]
+            return _make_raw_ci_log(checked_out[job_id // 10], ["tests/x.py::t PASSED"])
+        if parts[0] == "runs":
+            run_id = int(parts[1])
+            if len(parts) == 2:
+                matches = [r for r in runs if r["id"] == run_id]
+                if not matches:
+                    raise ValueError(f"404 run not found: {run_id}")
+                return matches[0]
+            if len(parts) >= 4 and parts[2] == "attempts":
+                attempt_num = int(parts[3])
+                key = (run_id, attempt_num)
+                if len(parts) == 4:
+                    if key in attempts:
+                        record = attempts[key]
+                        if record is None:
+                            raise ValueError(f"404 attempt not found: {run_id}/{attempt_num}")
+                        return record
+                    matches = [r for r in runs if r["id"] == run_id and r.get("run_attempt") == attempt_num]
+                    if not matches:
+                        raise ValueError(f"404 attempt not found: {run_id}/{attempt_num}")
+                    return matches[0]
+                if len(parts) == 5 and parts[4] == "jobs":
+                    if key in jobs_by_attempt:
+                        return {"jobs": list(jobs_by_attempt[key])}
+                    run_record = attempts.get(key) or next((r for r in runs if r["id"] == run_id), {})
+                    job_sha = run_record.get("head_sha", SYNTHETIC_SHA)
+                    return {
+                        "jobs": [
+                            _job(run_id * 10 + n, name, run_id=run_id, run_attempt=attempt_num, head_sha=job_sha)
+                            for n, name in enumerate(("validate", "db-repository-tests"))
+                        ]
+                    }
+        raise AssertionError(f"unexpected gh endpoint: {endpoint}")
 
     monkeypatch.setattr(evidence, "_gh_api", api)
+    return calls
 
 
 def _run(number, event, branch, **changes):
-    return {"id": number, "event": event, "head_branch": branch, "head_sha": SYNTHETIC_SHA, "run_attempt": 1,
-            "status": "completed", "conclusion": "success", "created_at": f"2026-12-27T00:0{number}:00Z", **changes}
+    return {
+        "id": number,
+        "workflow_id": VALIDATION_WORKFLOW_ID,
+        "path": VALIDATION_WORKFLOW_PATH,
+        "repository": {"full_name": evidence.DEFAULT_REPO},
+        "event": event,
+        "head_branch": branch,
+        "head_sha": SYNTHETIC_SHA,
+        "run_attempt": 1,
+        "status": "completed",
+        "conclusion": "success",
+        "created_at": f"2026-12-27T00:0{number}:00Z",
+        **changes,
+    }
 
 
 def _fetch(**options):
@@ -768,15 +880,393 @@ def test_fetch_picks_dev_push_over_newer_pr_run(monkeypatch):
 
 
 @pytest.mark.parametrize("event", ["pull_request", "pull_request_target"])
-@pytest.mark.parametrize("options", [{}, {"run_id": "1"}])
+@pytest.mark.parametrize("options", [{}, {"run_id": "1"}, {"run_id": "1", "run_attempt": "1"}])
 def test_fetch_never_uses_pr_run_as_head_result(monkeypatch, event, options):
     # head_sha 與候選相同，實際檢出的卻是合併提交。
-    _github(monkeypatch, [_run(1, event, "claude/task")], {1: OTHER_SHA})
+    calls = _github(monkeypatch, [_run(1, event, "claude/task")], {1: OTHER_SHA})
     with pytest.raises(ValueError, match="PR 執行"):
         _fetch(**options)
+    assert calls["log_downloads"] == []
 
 
 def test_fetch_reports_missing_success_before_pr_runs(monkeypatch):
-    _github(monkeypatch, [_run(1, "push", "dev", conclusion="cancelled")], {1: SYNTHETIC_SHA})
+    calls = _github(monkeypatch, [_run(1, "push", "dev", conclusion="cancelled")], {1: SYNTHETIC_SHA})
     with pytest.raises(ValueError, match="找不到"):
         _fetch()
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"workflow_id": OTHER_WORKFLOW_ID, "path": OTHER_WORKFLOW_PATH},
+        {"workflow_id": OTHER_WORKFLOW_ID},
+        {"path": OTHER_WORKFLOW_PATH},
+        {"workflow_id": None},
+        {"path": None},
+        {"repository": {"full_name": "other-org/travel-ai-platform"}},
+    ],
+    ids=["other_yml", "wrong_wf_id", "wrong_wf_path", "missing_wf_id", "missing_wf_path", "wrong_repo"],
+)
+@pytest.mark.parametrize(
+    "options",
+    [{}, {"run_id": "5"}, {"run_id": "5", "run_attempt": "1"}],
+    ids=["auto", "explicit_run", "explicit_run_attempt"],
+)
+def test_fetch_rejects_workflow_and_source_mismatch(monkeypatch, override, options):
+    bad_run = _run(5, "push", "dev", **override)
+    calls = _github(
+        monkeypatch,
+        [bad_run],
+        {5: SYNTHETIC_SHA},
+        workflow_runs=[bad_run] if not options else None,
+    )
+    with pytest.raises(ValueError):
+        _fetch(**options)
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize("bad_sha", [OTHER_SHA, None], ids=["other_sha", "missing_sha"])
+@pytest.mark.parametrize("options", [{"run_id": "5"}, {"run_id": "5", "run_attempt": "1"}],
+                         ids=["explicit_run", "explicit_run_attempt"])
+def test_fetch_rejects_sha_mismatch_on_explicit_run(monkeypatch, bad_sha, options):
+    calls = _github(monkeypatch, [_run(5, "push", "dev", head_sha=bad_sha)], {5: SYNTHETIC_SHA})
+    with pytest.raises(ValueError, match="head_sha"):
+        _fetch(**options)
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize(
+    "wf_ref",
+    [
+        "repository-validation.yml",
+        ".github/workflows/repository-validation.yml",
+        str(VALIDATION_WORKFLOW_ID),
+        VALIDATION_WORKFLOW_ID,
+    ],
+    ids=["filename", "full_path", "id_str", "id_int"],
+)
+@pytest.mark.parametrize("options", [{}, {"run_id": "5", "run_attempt": "1"}], ids=["auto", "explicit"])
+def test_fetch_accepts_legal_workflow_identifiers(monkeypatch, wf_ref, options):
+    unit_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/u.py::test_ok PASSED"])
+    db_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/d.py::test_ok PASSED"])
+    jobs = [
+        _job(501, "validate", run_id=5, run_attempt=1),
+        _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+    ]
+    calls = _github(
+        monkeypatch,
+        [_run(5, "push", "dev")],
+        {5: SYNTHETIC_SHA},
+        jobs_by_attempt={(5, 1): jobs},
+        logs_by_job={501: unit_raw, 502: db_raw},
+    )
+    fetched = evidence.fetch_github_ci_logs(
+        sha=SYNTHETIC_SHA, repo=evidence.DEFAULT_REPO, workflow=wf_ref, **options
+    )
+    assert fetched["run_id"] == "5"
+    assert fetched["run_attempt"] == 1
+    assert fetched["unit_job"] == "501"
+    assert fetched["db_job"] == "502"
+    assert fetched["migration_job"] is None
+    assert fetched["migration_raw"] is None
+    assert hashlib.sha256(fetched["unit_raw"]).hexdigest() == hashlib.sha256(unit_raw).hexdigest()
+    assert hashlib.sha256(fetched["db_raw"]).hexdigest() == hashlib.sha256(db_raw).hexdigest()
+    assert calls["log_downloads"] == [501, 502]
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"sha": "deadbeef", "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": "../bad", "workflow": "repository-validation.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": "owner/.", "workflow": "repository-validation.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": ""},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "sub/dir/workflow.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "workflow.txt"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "../other.yml"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": True},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": 0},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": "0"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": "01"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": True},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": "5", "run_attempt": "0"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": "5", "run_attempt": "01"},
+        {"sha": SYNTHETIC_SHA, "repo": evidence.DEFAULT_REPO, "workflow": "repository-validation.yml", "run_id": "5", "run_attempt": False},
+    ],
+)
+def test_fetch_rejects_invalid_identifiers_without_api_calls(monkeypatch, kwargs):
+    calls = _github(monkeypatch, [_run(5, "push", "dev")], {5: SYNTHETIC_SHA})
+    with pytest.raises(ValueError):
+        evidence.fetch_github_ci_logs(**kwargs)
+    assert calls["endpoints"] == []
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize(
+    "attempt_override",
+    [
+        {"conclusion": "failure"},
+        {"conclusion": "cancelled"},
+        {"conclusion": "timed_out"},
+        {"conclusion": "skipped"},
+        {"status": "in_progress", "conclusion": None},
+        {"status": "in_progress", "conclusion": "success"},
+        {"status": "queued", "conclusion": None},
+        {"status": None},
+        {"conclusion": None},
+        None,
+        {"run_attempt": 2},
+    ],
+    ids=[
+        "failure",
+        "cancelled",
+        "timed_out",
+        "skipped",
+        "in_progress_none",
+        "in_progress_success",
+        "queued",
+        "missing_status",
+        "missing_conclusion",
+        "missing_attempt_404",
+        "mismatched_attempt_num",
+    ],
+)
+@pytest.mark.parametrize("options", [{"run_id": "5", "run_attempt": "1"}, {"run_attempt": "1"}],
+                         ids=["explicit_run_attempt", "auto_run_attempt"])
+def test_fetch_rejects_non_passing_attempt_even_when_latest_succeeded(monkeypatch, attempt_override, options):
+    latest = _run(5, "push", "dev", run_attempt=2, status="completed", conclusion="success")
+    attempt_1 = None if attempt_override is None else _run(5, "push", "dev", **{"run_attempt": 1, **attempt_override})
+    jobs_1 = [
+        _job(510, "validate", run_id=5, run_attempt=1),
+        _job(511, "db-repository-tests", run_id=5, run_attempt=1),
+    ]
+    calls = _github(
+        monkeypatch,
+        [latest],
+        {5: SYNTHETIC_SHA},
+        attempts={(5, 1): attempt_1, (5, 2): latest},
+        jobs_by_attempt={(5, 1): jobs_1},
+    )
+    with pytest.raises(ValueError):
+        _fetch(**options)
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize(
+    "latest_override",
+    [
+        {"status": "completed", "conclusion": "failure"},
+        {"status": "in_progress", "conclusion": None},
+    ],
+    ids=["latest_failed", "latest_in_progress"],
+)
+def test_fetch_reverse_attempt_uses_specified_passing_attempt(monkeypatch, latest_override):
+    latest = _run(5, "push", "dev", run_attempt=2, **latest_override)
+    attempt_1 = _run(5, "push", "dev", run_attempt=1, status="completed", conclusion="success")
+    unit_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/u.py::test_a1 PASSED"])
+    db_raw = _make_raw_ci_log(SYNTHETIC_SHA, ["tests/d.py::test_a1 PASSED"])
+    jobs_1 = [
+        _job(510, "validate", run_id=5, run_attempt=1),
+        _job(511, "db-repository-tests", run_id=5, run_attempt=1),
+    ]
+    jobs_2 = [
+        _job(520, "validate", run_id=5, run_attempt=2),
+        _job(521, "db-repository-tests", run_id=5, run_attempt=2),
+    ]
+    calls = _github(
+        monkeypatch,
+        [latest],
+        {5: SYNTHETIC_SHA},
+        attempts={(5, 1): attempt_1, (5, 2): latest},
+        jobs_by_attempt={(5, 1): jobs_1, (5, 2): jobs_2},
+        logs_by_job={510: unit_raw, 511: db_raw},
+    )
+    fetched = _fetch(run_id="5", run_attempt="1")
+    assert fetched["run_id"] == "5"
+    assert fetched["run_attempt"] == 1
+    assert fetched["unit_job"] == "510"
+    assert fetched["db_job"] == "511"
+    assert fetched["unit_raw"] == unit_raw
+    assert fetched["db_raw"] == db_raw
+    assert calls["log_downloads"] == [510, 511]
+
+    # 未指定 run_attempt 時沿用最新輪次（第 2 輪），必須拒絕且不得下載任何日誌。
+    calls["log_downloads"].clear()
+    with pytest.raises(ValueError):
+        _fetch(run_id="5")
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize(
+    "jobs_builder",
+    [
+        lambda: [_job(501, "validate", run_id=9, run_attempt=1), _job(502, "db-repository-tests", run_id=5, run_attempt=1)],
+        lambda: [_job(501, "validate", run_id=5, run_attempt=2), _job(502, "db-repository-tests", run_id=5, run_attempt=1)],
+        lambda: [_job(501, "validate", run_id=5, run_attempt=1, head_sha=OTHER_SHA), _job(502, "db-repository-tests", run_id=5, run_attempt=1)],
+        lambda: [_job(501, "validate", run_id=None, run_attempt=1), _job(502, "db-repository-tests", run_id=5, run_attempt=1)],
+        lambda: [_job(501, "validate", run_id=5, run_attempt=None), _job(502, "db-repository-tests", run_id=5, run_attempt=1)],
+        lambda: [_job(501, "validate", run_id=5, run_attempt=1, head_sha=None), _job(502, "db-repository-tests", run_id=5, run_attempt=1)],
+        lambda: [_job(501, "validate", run_id=5, run_attempt=1, status="in_progress"), _job(502, "db-repository-tests", run_id=5, run_attempt=1)],
+        lambda: [_job(501, "validate", run_id=5, run_attempt=1, conclusion="failure"), _job(502, "db-repository-tests", run_id=5, run_attempt=1)],
+        lambda: [
+            _job(501, "validate", run_id=5, run_attempt=1),
+            _job(503, "validate", run_id=5, run_attempt=1),
+            _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+        ],
+        lambda: [
+            _job(501, "validate", run_id=5, run_attempt=1),
+            _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+            _job(503, "db-migration-lifecycle", run_id=5, run_attempt=2),
+        ],
+        lambda: [
+            _job(501, "validate", run_id=5, run_attempt=1),
+            _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+            _job(503, "db-migration-lifecycle", run_id=5, run_attempt=1, conclusion="failure"),
+        ],
+    ],
+    ids=[
+        "wrong_run_id",
+        "wrong_run_attempt",
+        "wrong_head_sha",
+        "missing_run_id",
+        "missing_run_attempt",
+        "missing_head_sha",
+        "required_in_progress",
+        "required_failure",
+        "duplicate_validate",
+        "optional_wrong_attempt",
+        "optional_failure",
+    ],
+)
+def test_fetch_rejects_job_ownership_and_status_mismatch(monkeypatch, jobs_builder):
+    calls = _github(
+        monkeypatch,
+        [_run(5, "push", "dev")],
+        {5: SYNTHETIC_SHA},
+        jobs_by_attempt={(5, 1): jobs_builder()},
+    )
+    with pytest.raises(ValueError):
+        _fetch(run_id="5", run_attempt="1")
+    assert calls["log_downloads"] == []
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["other_yml", "failed_attempt", "job_ownership"],
+)
+def test_collect_cli_from_github_rejects_without_writing_receipts(monkeypatch, tmp_path, capsys, scenario):
+    out_dir = tmp_path / "out"
+    if scenario == "other_yml":
+        run = _run(5, "push", "dev", workflow_id=OTHER_WORKFLOW_ID, path=OTHER_WORKFLOW_PATH)
+        calls = _github(monkeypatch, [run], {5: SYNTHETIC_SHA})
+        extra = ["--run-id", "5"]
+        expected_text = "工作流"
+    elif scenario == "failed_attempt":
+        latest = _run(5, "push", "dev", run_attempt=2, status="completed", conclusion="success")
+        attempt_1 = _run(5, "push", "dev", run_attempt=1, status="completed", conclusion="failure")
+        calls = _github(
+            monkeypatch,
+            [latest],
+            {5: SYNTHETIC_SHA},
+            attempts={(5, 1): attempt_1, (5, 2): latest},
+        )
+        extra = ["--run-id", "5", "--run-attempt", "1"]
+        expected_text = "未成功完成"
+    else:
+        run = _run(5, "push", "dev")
+        jobs = [
+            _job(501, "validate", run_id=5, run_attempt=2),
+            _job(502, "db-repository-tests", run_id=5, run_attempt=1),
+        ]
+        calls = _github(monkeypatch, [run], {5: SYNTHETIC_SHA}, jobs_by_attempt={(5, 1): jobs})
+        extra = ["--run-id", "5", "--run-attempt", "1"]
+        expected_text = "工作歸屬不符"
+
+    with pytest.raises(SystemExit) as excinfo:
+        evidence.collect_main([
+            "--sha", SYNTHETIC_SHA,
+            "--from-github",
+            "--workflow", "repository-validation.yml",
+            *extra,
+            "--no-scenarios",
+            "--output-dir", str(out_dir),
+        ])
+    assert excinfo.value.code == 2
+    stderr = capsys.readouterr().err
+    assert expected_text in stderr
+    assert calls["log_downloads"] == []
+    assert not out_dir.exists()
+
+
+def test_collect_cli_from_github_reverse_attempt_builds_72_row_receipts(monkeypatch, tmp_path, capsys):
+    template_rows, unit_cases, db_cases = _template_and_scenarios()
+    repo, template_path, _, target_sha = _make_template_git_repo(tmp_path, template_rows)
+    unit_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in unit_cases])
+    db_raw = _make_raw_ci_log(target_sha, [f"{c} PASSED [ 50%]" for c in db_cases])
+    migration_raw = _make_raw_ci_log(target_sha, ["migration ok"])
+
+    latest = _run(7, "push", "dev", head_sha=target_sha, run_attempt=2, status="completed", conclusion="failure")
+    attempt_1 = _run(7, "push", "dev", head_sha=target_sha, run_attempt=1, status="completed", conclusion="success")
+    jobs_1 = [
+        _job(710, "validate", run_id=7, run_attempt=1, head_sha=target_sha),
+        _job(711, "db-repository-tests", run_id=7, run_attempt=1, head_sha=target_sha),
+        _job(712, "db-migration-lifecycle", run_id=7, run_attempt=1, head_sha=target_sha),
+    ]
+    calls = _github(
+        monkeypatch,
+        [latest],
+        {7: target_sha},
+        attempts={(7, 1): attempt_1, (7, 2): latest},
+        jobs_by_attempt={(7, 1): jobs_1},
+        logs_by_job={710: unit_raw, 711: db_raw, 712: migration_raw},
+    )
+
+    out_dir = tmp_path / "out"
+    code = evidence.collect_main([
+        "--sha", target_sha,
+        "--template", str(template_path),
+        "--repo-root", str(repo),
+        "--from-github",
+        "--workflow", ".github/workflows/repository-validation.yml",
+        "--run-id", "7",
+        "--run-attempt", "1",
+        "--output-dir", str(out_dir),
+    ])
+    assert code == 1
+    assert calls["log_downloads"] == [710, 711, 712]
+    summary = json.loads(capsys.readouterr().out)
+    assert summary["run_id"] == "7"
+    assert summary["run_attempt"] == 1
+    assert summary["audit_counts"] == {
+        "passed": 69, "failed": 0, "skipped": 0, "not_run": 0, "external_pending": 3,
+    }
+    assert summary["audit_gap_ids"] == ["V1-AT-047", "V1-AT-059", "V1-AT-060"]
+    assert summary["audit_error_count"] == 0
+    assert summary["scenario_cases_checked"] == 32
+    assert summary["scenario_failures"] == []
+    assert summary["jobs"]["validate"]["job"] == "710"
+    assert summary["jobs"]["validate"]["original_log_sha256"] == hashlib.sha256(unit_raw).hexdigest()
+    assert summary["jobs"]["db-repository-tests"]["job"] == "711"
+    assert summary["jobs"]["db-repository-tests"]["original_log_sha256"] == hashlib.sha256(db_raw).hexdigest()
+    assert summary["jobs"]["db-migration-lifecycle"]["job"] == "712"
+    assert summary["jobs"]["db-migration-lifecycle"]["original_log_sha256"] == hashlib.sha256(migration_raw).hexdigest()
+
+    unit_receipt = json.loads((out_dir / "unit.json").read_text(encoding="utf-8"))
+    db_receipt = json.loads((out_dir / "db.json").read_text(encoding="utf-8"))
+    assert unit_receipt["run_id"] == "7"
+    assert unit_receipt["run_attempt"] == 1
+    assert unit_receipt["job"] == "710"
+    assert unit_receipt["original_log_sha256"] == hashlib.sha256(unit_raw).hexdigest()
+    assert db_receipt["run_id"] == "7"
+    assert db_receipt["run_attempt"] == 1
+    assert db_receipt["job"] == "711"
+    assert db_receipt["original_log_sha256"] == hashlib.sha256(db_raw).hexdigest()
+
+    audit_proc = _run_audit(target_sha, out_dir / "rows.json")
+    assert audit_proc.returncode == 1, audit_proc.stderr
+    report = json.loads(audit_proc.stdout)
+    assert report["complete"] is False
+    assert report["counts"] == summary["audit_counts"]
+    assert report["errors"] == []
+    assert [gap["id"] for gap in report["gaps"]] == ["V1-AT-047", "V1-AT-059", "V1-AT-060"]
